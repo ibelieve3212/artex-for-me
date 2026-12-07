@@ -38,6 +38,7 @@ import type {
   TaskConstraint,
   TaskGoal,
   TaskNode,
+  PendingScopeRow,
   TaskScopeRow,
 } from "@/lib/types";
 
@@ -53,6 +54,14 @@ function cacheHitRate(cacheRead: number, input: number): string {
   if (input <= 0) return "—";
   return Math.round((cacheRead / input) * 100) + "%";
 }
+
+// 待授权条目的 kind 中文名（后端只给 cidr/root_domain/subdomain/ip 四种）。
+const PENDING_KIND_LABELS: Record<string, string> = {
+  cidr: "网段",
+  root_domain: "根域",
+  subdomain: "子域",
+  ip: "IP",
+};
 
 // 测试范围一条的显示值：域名 / 网段 / 公司。
 function scopeValue(row: TaskScopeRow): string {
@@ -118,6 +127,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   } | null>(null);
   // 正在重跑的意图 id（含 "__all__" 表示批量），用于禁用按钮 + 转圈。
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
+  // 待授权范围：跨域/跨网段扩容要人批才生效。
+  const [pendingScope, setPendingScope] = React.useState<PendingScopeRow[]>([]);
+  const [pendingScopeErr, setPendingScopeErr] = React.useState("");
+  const [pendingBusy, setPendingBusy] = React.useState<number | null>(null);
+
   // 测试范围列表 + 新增表单状态。
   const [scope, setScope] = React.useState<TaskScopeRow[]>([]);
   const [scopeKind, setScopeKind] = React.useState<TaskScopeRow["kind"]>("root_domain");
@@ -162,6 +176,30 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       // 忽略：无 asset store 时接口 503，范围卡片自然为空
     }
   }, [taskId]);
+
+  const loadPendingScope = React.useCallback(async () => {
+    try {
+      const resp = await api.pendingScope(taskId);
+      setPendingScope(resp.pending ?? []);
+      setPendingScopeErr("");
+    } catch {
+      // 忽略：无 asset store 时接口 503，卡片自然不显示
+    }
+  }, [taskId]);
+
+  const decidePending = async (row: PendingScopeRow, action: "approve" | "dismiss") => {
+    setPendingBusy(row.id);
+    setPendingScopeErr("");
+    try {
+      await api.decidePendingScope(row.id, action);
+      // 批准会往 task_scope 写一行，范围和待授权都得重拉。
+      await Promise.all([loadPendingScope(), loadScope()]);
+    } catch (e) {
+      setPendingScopeErr(e instanceof Error ? e.message : "操作失败");
+    } finally {
+      setPendingBusy(null);
+    }
+  };
 
   const loadGoals = React.useCallback(async () => {
     try {
@@ -296,7 +334,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.addTaskScope(taskId, scopeKind, value);
       setScopeValueInput("");
-      await loadScope();
+      // 跨域/跨网段的添加会被分流进待授权队列，两个列表都要刷新。
+      await Promise.all([loadScope(), loadPendingScope()]);
     } catch (e) {
       setScopeErr(e instanceof Error ? e.message : "添加失败");
     } finally {
@@ -397,6 +436,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
     void load();
     void loadScope();
+    void loadPendingScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
@@ -891,6 +931,57 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
+      {/* 待授权范围：跨域/跨网段的扩容不自动生效，等人批。
+          没有这块的话，planner 和 worker 摸到的范围外目标会静默消失。 */}
+      {(pendingScope.length > 0 || pendingScopeErr) && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldAlertIcon className="size-4 text-amber-500" /> 待授权范围
+              <span className="bg-amber-500/15 text-amber-600 rounded px-1.5 py-0.5 text-xs">
+                {pendingScope.length}
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            <p className="text-muted-foreground text-xs">
+              这些目标被发现但不在当前测试范围内（跨根域 / 跨网段）。批准后才会纳入范围，资产本身一直可查可分析。
+            </p>
+            {pendingScopeErr && <span className="text-xs text-red-500">{pendingScopeErr}</span>}
+            {pendingScope.map((row) => (
+              <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
+                <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
+                  {PENDING_KIND_LABELS[row.kind] ?? row.kind}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-xs">{row.value}</span>
+                {row.hits > 1 && (
+                  <span className="text-muted-foreground shrink-0 text-xs" title="被重复发现的次数">
+                    ×{row.hits}
+                  </span>
+                )}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 shrink-0 px-1.5 text-emerald-600"
+                  disabled={pendingBusy === row.id}
+                  onClick={() => void decidePending(row, "approve")}
+                >
+                  批准
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 shrink-0 px-1.5 text-red-500"
+                  disabled={pendingBusy === row.id}
+                  onClick={() => void decidePending(row, "dismiss")}
+                >
+                  驳回
+                </Button>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
       {/* Heartbeat */}
       <Card>
         <CardHeader>

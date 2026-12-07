@@ -1064,6 +1064,38 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
+	// 归属校验：意图绑定的资产必须归属于本任务基线（治「打着打着打到别的网站去」）。
+	//
+	// 这是第二道，和 db 层「自动入范围要不要写 task_scope」是两回事：资产图是
+	// 全局共享的，范围外的资产照样在 assets 表里看得见，planner 可以指名道姓
+	// 把它塞进 asset_ids 派活。不在这里再查一次，漂移照样复现。
+	//
+	// 拦下来是硬错误而不是静默丢弃：planner 需要知道这条方向不合法，否则它
+	// 会换个写法反复重试。提示里给出可做的下一步（先加范围）。
+	if t.as != nil && t.taskID > 0 && len(anchors) > 0 {
+		out, err := t.as.AssetsOutsideScope(t.taskID, anchors)
+		if err != nil {
+			// 读不到判据时不能放行也不能硬拦 —— 放行等于没校验，硬拦会让
+			// 一次 DB 抖动卡死整个任务。这里按「放行」处理并让错误可见。
+			return 0, fmt.Errorf("范围归属校验失败（本次未拦截）：%w", err)
+		}
+		if len(out) > 0 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "意图「%s」绑定的资产不归属于本任务的测试范围，已拒绝下发：", it.Summary)
+			for _, a := range out {
+				label := a.Domain
+				if label == "" {
+					label = a.IP
+				}
+				fmt.Fprintf(&b, "\n - #%d %s %s", a.ID, a.Type, label)
+			}
+			b.WriteString("\n\n这些是第三方基础设施或范围外主机（CDN/统计/外链/旁站）。它们留在资产库里可查可分析，但不是本任务的目标。")
+			b.WriteString("\n要继续打它们，先调 add_task_scope 申请扩范围（跨界扩容会进人工审批队列）；" +
+				"否则请把 asset_ids 换成范围内的资产，或改成不绑定资产的全局侦察方向。")
+			return 0, fmt.Errorf("%s", b.String())
+		}
+	}
+
 	payload := map[string]any{"summary": it.Summary}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors

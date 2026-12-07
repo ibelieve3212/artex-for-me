@@ -364,6 +364,21 @@ export interface TaskScopeRow {
   reason?: string;
 }
 
+// 待授权范围：跨根域/跨网段的扩容不在 add_task_scope 里直接生效，等人批。
+// hits 是同一网段被重复发现的次数（内网扫描每轮都能摸到同一段）。
+export interface PendingScopeRow {
+  id: number;
+  task_id: number;
+  kind: "cidr" | "root_domain" | "subdomain" | "ip";
+  value: string;
+  status: "pending" | "approved" | "dismissed";
+  hits: number;
+  reason?: string;
+  first_seen: string;
+  last_seen: string;
+  decided_at?: string;
+}
+
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
 
 // 新增企业时提交的结构化资产范围规则。

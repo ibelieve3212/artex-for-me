@@ -760,6 +760,35 @@ CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
 
+-- 待授权范围（治「planner 自己给自己发通行证」+「被动侦察摸到范围外网段」）。
+--
+--   add_task_scope 想加一条【不归属于现有基线】的范围时（跨根域、跨网段），
+--   不直接写 task_scope，而是登记到这里等人批。理由：agent 来源的 scope 行
+--   正是自动入范围认定的「可信基线」，不分流的话 planner 一句话就能给自己
+--   发通行证，归属校验形同虚设。
+--
+--   内网被动侦察发现基线之外的新网段时也按 /24 聚合登记到这里
+--   （见 server.reconRegisterPendingScope）。
+--
+-- 批准 = 人工以 source='manual' 写进 task_scope；驳回 = 只翻状态。
+-- hits 是同一网段被重复发现的次数，用来排序谁更值得先看。
+CREATE TABLE IF NOT EXISTS pending_scope (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL CHECK (kind IN ('cidr','root_domain','subdomain','ip')),
+    value      TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending'
+                 CHECK (status IN ('pending','approved','dismissed')),
+    hits       INTEGER NOT NULL DEFAULT 1,
+    reason     TEXT,                      -- 登记理由（agent 提的会带上）
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    decided_at TIMESTAMPTZ,
+    UNIQUE (task_id, kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_pending_scope_task
+    ON pending_scope(task_id, status);
+
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录
 -- =====================================================================

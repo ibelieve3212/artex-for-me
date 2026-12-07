@@ -94,6 +94,7 @@ import type {
   TaskConstraint,
   TaskGoal,
   TaskLLMResolutions,
+  PendingScopeRow,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
@@ -491,6 +492,12 @@ export const api = {
     post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
   // 删除本任务的一条测试范围。
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
+
+  // 待授权范围：跨域/跨网段的扩容要人批。all=true 连已处置的一起给。
+  pendingScope: (id: string, all = false) =>
+    get<{ pending: PendingScopeRow[] }>(`/tasks/${id}/pending-scope${all ? "?all=1" : ""}`),
+  decidePendingScope: (id: number, action: "approve" | "dismiss") =>
+    post<PendingScopeRow>(`/pending-scope/${id}/decide`, { action }),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 

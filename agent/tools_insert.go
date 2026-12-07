@@ -464,16 +464,48 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				items = []scopeEntry{a.scopeEntry}
 			}
 			var added []map[string]any
+			var pending []map[string]any
 			errs := map[string]string{}
 			for i, e := range items {
-				ts, err := t.as.AddAgentScope(t.taskID, strings.TrimSpace(e.Kind), e.Value, a.Reason, "agent")
+				kind := strings.TrimSpace(e.Kind)
+				val := strings.TrimSpace(e.Value)
+
+				// 分流：归属于现有基线的（同根域的子域、基线网段内的 IP）直接写；
+				// 跨根域 / 跨网段 的扩展走人工审批。
+				//
+				// 为什么：agent 来源的 scope 行正是自动入范围认定的「可信基线」，
+				// 不分流的话 planner 一句 add_task_scope 就能给自己发通行证，
+				// 归属校验（scope_guard.go）形同虚设。
+				//
+				// 例外：任务还没有任何基线时放行 —— 那是任务的第一次划范围，
+				// 不放行的话新任务永远建不了基线。
+				if t.as.ScopeBelongsToBase(t.taskID, kind, val) {
+					ts, err := t.as.AddAgentScope(t.taskID, kind, val, a.Reason, "agent")
+					if err != nil {
+						errs[strconv.Itoa(i)] = err.Error()
+						continue
+					}
+					added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+					continue
+				}
+				created, err := t.as.UpsertPendingScope(t.taskID, kind, val, a.Reason)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
-				added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
+				if created {
+					// 首次登记推一张卡到任务动态，人不用翻任务详情也知道有东西在等。
+					_ = t.as.InsertPendingScopeActivity(t.taskID, []string{val})
+				}
+				pending = append(pending, map[string]any{
+					"kind": kind, "value": val, "new": created,
+					"note": "不在现有范围内，已提交人工审批（任务详情 → 测试范围 → 待授权）。批准后才会生效。",
+				})
 			}
 			out := map[string]any{"added": added}
+			if len(pending) > 0 {
+				out["pending"] = pending
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

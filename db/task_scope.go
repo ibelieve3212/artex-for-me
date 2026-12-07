@@ -109,6 +109,32 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	if taskID <= 0 {
 		return nil
 	}
+
+	// 归属校验（治「打着打着打到别的网站去了」，见 scope_guard.go）。
+	//
+	// 拦下来的典型：worker 在页面里顺手看到的第三方域名（min.io 的 JS、
+	// CDN、外链文档）、证书 SAN 或同 IP 旁站摸出来的无关域名、公共基础设施。
+	// 这些资产照样留在 assets 表（可引用、可分析），只是不进 task_scope，
+	// planner 就不会把它们当「目标」派意图去打。
+	if !s.autoScopeAllowed(taskID, assetType, domain, rawURL, ip) {
+		// 被拦下的 IP 顺手登记成待授权网段：worker 摸到范围外的主机是正常
+		// 现象，问题只在于「自动进范围」。登记成待授权，人看一眼再决定，
+		// 比静默丢弃有用 —— 静默丢弃的话人永远不知道漏了什么。
+		// 域名类不登记：跨域的域名已经在 add_task_scope 那条路上有审批，
+		// 这里再登记一遍会重复刷。
+		if strings.TrimSpace(ip) != "" {
+			if seg := cSegment24(ip); seg != "" {
+				created, err := s.UpsertPendingScope(taskID, "cidr", seg, "自动入范围时被归属校验拦下")
+				if err == nil && created {
+					// 首次登记才推卡：重复发现只累计 hits，不然扫描每轮都刷一条。
+					// 推卡失败不影响主流程 —— 登记已经落表了。
+					_ = s.InsertPendingScopeActivity(taskID, []string{seg})
+				}
+			}
+		}
+		return nil
+	}
+
 	switch assetType {
 	case "root_domain":
 		if d := DomainKey(domain); d != "" {
