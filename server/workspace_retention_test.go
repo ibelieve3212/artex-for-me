@@ -40,15 +40,15 @@ func TestPruneWorkspaceDirRemovesCachesKeepsOutput(t *testing.T) {
 	root := t.TempDir()
 	old := 48 * time.Hour
 	mkFiles(t, root, old,
-		"node_modules/left-pad/index.js",          // 缓存：npm install 可重建
-		"repo/.git/objects/pack/pack-abc.pack",    // git 打包对象：fetch 可重建
-		"build/blobs/sha256/deadbeef",             // 镜像层：docker pull 可重建
-		"playwright-browsers/chromium/chrome",     // 浏览器：npx playwright install
-		"cmd-output/scan.xml",                     // 产出：绝不能碰
-		"screenshots/login.png",                   // 产出：绝不能碰
-		"report.md",                               // 产出：绝不能碰
-		"exploit.py",                              // 产出：绝不能碰
-		"output/blobs-are-not-layers-here.txt",    // 名字不含白名单 → 保留
+		"node_modules/left-pad/index.js",       // 缓存：npm install 可重建
+		"repo/.git/objects/pack/pack-abc.pack", // git 打包对象：fetch 可重建
+		"build/blobs/sha256/deadbeef",          // 镜像层：docker pull 可重建
+		"playwright-browsers/chromium/chrome",  // 浏览器：npx playwright install
+		"cmd-output/scan.xml",                  // 产出：绝不能碰
+		"screenshots/login.png",                // 产出：绝不能碰
+		"report.md",                            // 产出：绝不能碰
+		"exploit.py",                           // 产出：绝不能碰
+		"output/blobs-are-not-layers-here.txt", // 名字不含白名单 → 保留
 	)
 
 	cacheCutoff := time.Now().Add(-6 * time.Hour)

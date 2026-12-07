@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,7 +118,7 @@ func runDoctor(args []string) int {
 	// 5. 共享内存 vs shared_buffers。这段报错文字指向磁盘（"No space left on device"），
 	//    实际缺的是 /dev/shm，把人带偏过很多次。
 	if dbOK {
-		checkSharedMemory(pg, check)
+		checkSharedMemory(pg, dsn, check)
 	} else {
 		check(docSkip, "共享内存", "DB 不可达，跳过")
 	}
@@ -198,7 +199,7 @@ func countDirs(dir string) int {
 // checkSharedMemory 把 shared_buffers 与 /dev/shm 放在一起看。
 // 判据是 2×shared_buffers：并行查询/VACUUM 的共享内存段按 shared_buffers 比例
 // 申请，留一倍余量才不会等并发上来才炸。
-func checkSharedMemory(pg *db.DB, check func(doctorStatus, string, string)) {
+func checkSharedMemory(pg *db.DB, dsn string, check func(doctorStatus, string, string)) {
 	var sbRaw, unit string
 	if err := pg.QueryRow(`SELECT setting, COALESCE(unit,'') FROM pg_settings WHERE name='shared_buffers'`).Scan(&sbRaw, &unit); err != nil {
 		check(docSkip, "共享内存", "读 shared_buffers 失败: "+err.Error())
@@ -206,24 +207,47 @@ func checkSharedMemory(pg *db.DB, check func(doctorStatus, string, string)) {
 	}
 	var dst string
 	_ = pg.QueryRow(`SELECT setting FROM pg_settings WHERE name='dynamic_shared_memory_type'`).Scan(&dst)
+	total, shmOK := shmBytes("/dev/shm")
+	st, note := shmVerdict(sbRaw, unit, dst, dsn, int64(total), shmOK)
+	check(st, "共享内存", note)
+}
+
+// shmVerdict 是共享内存检查的全部判断，纯函数：不连库、不读盘。
+//
+// 抽出来的理由是可测性。这条检查原本只能连上一个真的 PG 才能跑到，于是
+// 「PG 在别的容器时别乱报」这个分支在开发机上永远执行不到 —— 正是它被漏掉、
+// 让镜像里的 doctor 对着一篇无关的 /dev/shm 报 WARN 的原因。纯函数能把
+// 同机/异机、够/不够 四种组合都在本地钉死。
+//
+// 参数：shared_buffers 的裸值与单位（pg_settings.setting/unit）、
+// dynamic_shared_memory_type、DSN、本进程看到的 /dev/shm 大小与其可读性。
+func shmVerdict(sbRaw, unit, dst, dsn string, shmTotal int64, shmOK bool) (doctorStatus, string) {
 	if dst != "" && dst != "posix" {
-		check(docOK, "共享内存", fmt.Sprintf("dynamic_shared_memory_type=%s，不使用 /dev/shm", dst))
-		return
+		return docOK, fmt.Sprintf("dynamic_shared_memory_type=%s，不使用 /dev/shm", dst)
 	}
-	total, ok := shmBytes("/dev/shm")
-	if !ok {
-		check(docSkip, "共享内存", "/dev/shm 不可读（非 Linux 或非本机 PG）")
-		return
+	if !shmOK {
+		return docSkip, "/dev/shm 不可读（非 Linux）"
 	}
-	need := int64(parsePGBytes(sbRaw, unit)) * 2
-	if int64(total) < need {
-		check(docWarn, "共享内存", fmt.Sprintf(
-			"/dev/shm=%s < shared_buffers(%s) 的两倍 %s —— 并行 VACUUM/查询会报 「could not resize shared memory segment ... No space left on device」（缺的是共享内存，不是磁盘）。容器部署修法：compose 的 postgres 服务加 shm_size: 512m",
-			humanBytes(int64(total)), humanBytes(int64(parsePGBytes(sbRaw, unit))), humanBytes(need)))
-		return
+	sb := int64(parsePGBytes(sbRaw, unit))
+	need := sb * 2
+
+	// 关键在于「本进程的 /dev/shm 是否代表 PG 的」。
+	// PG 跑在别的容器/主机时（compose 里常见：app 与 pg 两个服务），本进程看到的是
+	// 自己容器的 64MB，和 PG 无关 —— 这时报 WARN 只会制造噪音，还会让人去改错地方。
+	// 与 db.CheckSharedMemory 同一口径：只有同机才断言。
+	if host, local := dsnHost(dsn); !local {
+		return docOK, fmt.Sprintf(
+			"shared_buffers=%s → PG 侧 /dev/shm 需 ≥ %s。PG 不在本机（host=%s），本进程的 /dev/shm=%s 与它无关；检查：docker exec <pg容器> df -h /dev/shm（compose 部署请在 postgres 服务加 shm_size: 512m）",
+			humanBytes(sb), humanBytes(need), host, humanBytes(shmTotal))
 	}
-	check(docOK, "共享内存", fmt.Sprintf("/dev/shm=%s ≥ 需求 %s",
-		humanBytes(int64(total)), humanBytes(need)))
+
+	if shmTotal < need {
+		return docWarn, fmt.Sprintf(
+			"/dev/shm=%s < shared_buffers(%s) 的两倍 %s —— 并行 VACUUM/查询会报 「could not resize shared memory segment ... No space left on device」（缺的是共享内存，不是磁盘）。容器部署修法：compose 的 postgres 服务加 shm_size: 512m，或本机部署时放大 /dev/shm",
+			humanBytes(shmTotal), humanBytes(sb), humanBytes(need))
+	}
+	return docOK, fmt.Sprintf("/dev/shm=%s ≥ 需求 %s（shared_buffers=%s）",
+		humanBytes(shmTotal), humanBytes(need), humanBytes(sb))
 }
 
 // doctorLoopback 判定监听地址是否只绑回环。空 host(:8787) = 全网卡，不算回环。
@@ -241,4 +265,27 @@ func doctorLoopback(addr string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// dsnHost 从 DSN 里取 host，并判断 PG 是否与本进程同机。
+//
+// 同机 = localhost / 回环 / unix socket / 空 host。空 host 按同机处理是保守选择：
+// 那时 PG 一定在本地（默认 unix socket），断言不会误伤。
+func dsnHost(dsn string) (string, bool) {
+	if strings.TrimSpace(dsn) == "" {
+		return "", true
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return "", true
+	}
+	h := strings.ToLower(u.Hostname())
+	switch h {
+	case "", "localhost", "127.0.0.1", "::1":
+		return h, true
+	}
+	if strings.HasPrefix(h, "/") { // unix socket 路径
+		return h, true
+	}
+	return h, false
 }
