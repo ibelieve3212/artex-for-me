@@ -12,6 +12,12 @@ import type {
   Agent,
   AgentDetail,
   AgentTrigger,
+  ArmorConfig,
+  ArmorPreset,
+  ArmorRefusalSample,
+  ArmorRule,
+  ArmorRulesPayload,
+  ArmorStatus,
   ArchiveBatchItem,
   Asset,
   AssetInterceptRule,
@@ -264,6 +270,34 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+
+  // ---- 破甲（模型拒答处理） ----
+  // 三层防线：词表改写 → 拒答嗅探+梯度重试 → 兜底模型。
+  // 状态里的计数是进程级的，服务重启归零；规则数才是持久状态。
+  armorStatus: () => get<ArmorStatus>("/armor/status"),
+  armorConfig: () => get<ArmorConfig>("/armor/config"),
+  armorSaveConfig: (patch: { enabled?: boolean; prompt?: string }) =>
+    put<{ ok: boolean; enabled: boolean; prompt: string }>("/armor/config", patch),
+  armorRules: () => get<ArmorRulesPayload>("/armor/rules"),
+  armorSaveRule: (rule: ArmorRule) => post<{ ok: boolean; extra_rules: number }>("/armor/rules", rule),
+  armorDeleteRule: (from: string) =>
+    del<{ ok: boolean; extra_rules: number }>(`/armor/rules/${encodeURIComponent(from)}`),
+  // 改写预览：给一段文本，看它会变成什么。调规则时用它，不用真跑任务。
+  armorNormalize: (text: string) => post<{ input: string; output: string }>("/armor/normalize", { text }),
+  armorSamples: (limit = 50) =>
+    get<{ samples: ArmorRefusalSample[]; today: number }>(`/armor/samples?limit=${limit}`),
+  armorPresets: () => get<{ items: ArmorPreset[] }>("/armor/presets").then((r) => arr(r.items)),
+  armorPreset: (id: number) => get<ArmorPreset>(`/armor/presets/${id}`),
+  saveArmorPreset: (name: string, text: string) => post<ArmorPreset>("/armor/presets", { name, text }),
+  updateArmorPreset: (id: number, name: string, text: string) =>
+    put<ArmorPreset>(`/armor/presets/${id}`, { name, text }),
+  deleteArmorPreset: (id: number) => del<{ ok: boolean }>(`/armor/presets/${id}`),
+  applyArmorPreset: (id: number) =>
+    post<{ ok: boolean; armor_prompt: string; armor_preset_active: string; name: string }>(
+      `/armor/presets/${id}/apply`,
+    ),
+  armorFallback: () => get<{ profile_id: number }>("/armor/fallback"),
+  saveArmorFallback: (profileId: number) => post<{ ok: boolean }>("/armor/fallback", { profile_id: profileId }),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),

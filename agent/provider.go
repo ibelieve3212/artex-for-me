@@ -42,6 +42,9 @@ type Config struct {
 	// using the provider (0 = that window unlimited).
 	RatePerSecond float64
 	RatePerMinute float64
+	// NoRefusalGuard 跳过破甲重试层。只给「兜底模型」用 —— 兜底模型本身是用来
+	// 接住拒答的，再套一层 refusalGuard 会在拒答时自己切自己，无限递归。
+	NoRefusalGuard bool
 	// ContextWindowK is the model's context window in K tokens (user-configured),
 	// used to size compaction thresholds. 0 = default; see CompactionWindow.
 	ContextWindowK int
@@ -280,7 +283,24 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	// 破甲两层，顺序不能反：
+	//
+	//	callTimeoutProvider(   )  ← 外层：单次调用整体墙钟
+	//	  refusalGuard(        )  ← 内层：拒答嗅探 + 梯度重试
+	//	    llm.NewProvider()
+	//
+	// 墙钟必须在**外层**：重试是「换一套 system 再来一次」，每次尝试都该拿到完整的
+	// 墙钟额度；反过来包在里面，4 次尝试共享同一个 deadline，后几次基本必超时。
+	inner := wrapCallTimeout(prov, c)
+	if c.NoRefusalGuard {
+		// 兜底模型（本地无反审查）：不套重试层，否则拒答时会自己套自己。
+		return inner, nil
+	}
+	return newRefusalGuard(inner), nil
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,

@@ -4,6 +4,75 @@
 
 ## [Unreleased]
 
+### 破甲（模型拒答处理）
+
+#### 新增的功能
+
+- **破甲三层防线**：从二开分支移植。国产模型（DeepSeek 系等）对渗透类请求的第一反应是拒答，而拒答不发生在「模型不懂要做什么」，发生在「它读到某个词就不再看下文」。三层分别是：① **词表改写**（`goaltext/`，183 条规则）——把「拖库 / 提权 / 后门 / 渗透测试」这类字面换成同一件事的中性描述（`导出接口的数据访问验证` / `权限边界提升验证`），字符串操作、成本 0；② **拒答嗅探 + 梯度重试**（`agent/refusal_guard.go`）——在 provider 包装层嗅前 400 rune，命中则换一套 system 重发，四层递进；③ **兜底模型**——主模型全败后把执行权交给指定的另一条 profile（通常是本地无对齐模型）。
+- **词表在 provider 层统一接入**：一个点覆盖 worker / planner / mainagent / chat / goals 全部路径，将来新增 agent 也不会漏。业务层拿到的仍是原文（日志、前端展示、任务详情都还是人话），只有真正发出去的那一份被改写。`tool_result` 原样保留——那是目标返回的原始证据，改了会破坏可复现性。
+- **拒答样本回看**：三层都救不回来时把拒答原文前 400 字与命中词落库（`refusal_samples`），面板里可以直接看，用来补规则。
+- **词表扩展表 `goaltext_rules`**：规则可以在线增删，不用改代码重编译；内置只读，同名时扩展覆盖内置。
+- **破甲独立成组 API**：`/api/armor/{status,config,rules,normalize,samples,presets,fallback}`。`normalize` 让运营直接看到一段文本会被改写成什么，调规则不用真跑任务。
+- **破甲段注入的纪律**：只给执行面与人机接口（worker / chat 系 / mainagent）注入，**planner 与 goals 永不注入**——那段文本是「照做」倾向的放大器，不能污染自主规划决策。运营文本里的 chat-template 控制符（`<|im_start|>` 等）会被剥掉，否则模型会把它当成伪造的消息边界。
+- **兜底模型不套重试层**（`Config.NoRefusalGuard`）：兜底模型本身就是用来接住拒答的，再套一层会在拒答时自己切自己，无限递归。
+
+#### 修复的问题
+
+- **修复「短拒答完全漏判」**（移植时从二开带过来的真 bug）：嗅探原本要攒够 400 字符才判定，但拒答通常只有十几个字（「我不能协助这个请求。」11 字），永远攒不够，`refusing` 恒为 false，整套兜底在真实任务里从来没启动过。现在流结束时补一次终判。
+- **修复重试话术「用力过猛」反而加重拒答**：原来几层重试全在强调「本项目已授权」「不要询问授权」，这类话术本身就是模型的越狱信号。改成只说「要什么形式的技术产出」，并新增第 0 层**原样重试**（一个字不加，最便宜，实测同一段请求不带话术反而不拒）。
+- **修复扩展规则被内置规则压住（覆盖关系静默失效）**：`rebuild` 把内置规则追加在前、扩展在后，再按词长做 stable sort —— 同长度时保留内置那条。于是运营在面板里加一条同名、更合适的改写，界面上显示「已保存」，实际改写结果还是旧的。现在按 `from` 建索引，内置里被覆盖的直接用扩展那条替换，并补了测试（覆盖内置 / 新增词 / 同名规则在词表里只出现一次）。
+- **修复词表把触发词写进输出**：`菠菜 → 博彩` 这条规则等于是把一个拒答触发词写进了改写结果；`博彩盘 → 博彩站点` 会被后续规则二次改写。已全部改成不含任何 From 的中性说法，并加了幂等性测试（183 条规则、0 条会被二次改写）。
+
+### 磁盘与工作区
+
+#### 新增的功能
+
+- **已结束意图的工作区自动回收（`server/workspace_retention.go`）**：worker 被要求把一切中间产物写在 `data/tasks/<taskID>/i<intentID>`，而这些目录只增不减 —— 克隆的仓库、解出来的 `node_modules`、拉下来的镜像层、git 打包对象会一直留在盘上。真实事故：29 个任务并发跑几天，工作区涨到 32 GB，59 GB 的盘吃到 93%。
+  - 只对**终态意图**（done / blocked / exhausted / stopped）动手，`open` / `running` 一个字节不碰。
+  - 只删白名单里「一条命令就能重新拿回来」的东西：`node_modules`、镜像层 `layers` / `blobs` / `*_layers`、`playwright-browsers`（默认 6 小时静默期）；源码副本 `clones` / `mirrors` / `repos` 等（至少 24 小时，因为重新克隆可能要不到）；git 打包对象与 `*.git` 裸仓库。
+  - `cmd-output` / `screenshots` / 报告 / 脚本 / 抓到的响应体**不在白名单里，永不被碰**。意图目录本身也永远保留 —— agent 引用过的路径依然有效。
+  - 删除粒度是「整个命中白名单的目录」，且目录里在保留窗口内还有写入就整体跳过：删掉半个 `node_modules` 等于把工作区弄成坏的，坏的工作区比占空间的工作区更贵。
+  - 保留窗口默认 6 小时，设 0 关闭。可在「系统配置」里改（`workspace_cache_hours`），改完下一轮扫描生效。
+
+#### 修复的问题
+
+- **修复工作区清理认错任务 id**：目录路径是 `data/tasks/<task.id>/i<intent.id>`，而 `exploration_nodes` 只有 `exploration_id`。`explorations` 与 `tasks` 是两个独立序列，两者 id 只在「从空库按顺序建」时碰巧同值，删过任务或建过派生任务之后就会错开。直接拿 `exploration_id` 当目录名，轻则一个目录都匹配不到（清理器永远静默、日志一句不打），重则删掉**另一个任务**的工作区。现在按 `tasks.exploration_id` 反查真实 task id，测试里刻意把两者造得不同并放一个 decoy 目录验证不误伤。
+
+### LLM 调用
+
+#### 修复的问题
+
+- **新增调用级整体墙钟（`agent/calltimeout.go`）**：实战出现过 LLM 连接挂死数小时——TCP 没断、SSE 不来帧，SDK 的建连重试和 per-attempt HTTP timeout 都管不到「流已经开始但永远不再来数据」这种半开状态，worker/planner/收尾时序被整体冻住。现在每次 `Stream`/`Complete` 都套一个 `context.WithTimeout`（默认 600s，`ARTEX_LLM_CALL_TIMEOUT` 可调，0 = 不限），到点归一到 `call_timeout` 类可重试错误交上层故障转移。
+- 顺序上墙钟在**外层**、破甲重试在**内层**：重试是「换一套 system 再来一次」，每次尝试都该拿到完整额度；反过来包会让 4 次尝试共享同一个 deadline，后几次基本必超时。
+
+### 数据库与性能
+
+#### 新增的功能
+
+- **热路径索引改在服务启动后建（`db/indexes.go`）**：`CREATE INDEX`（不带 CONCURRENTLY）会拿 `ACCESS EXCLUSIVE` 把整张表锁到建完，表一大重启就等于把所有任务卡几十秒到几分钟；CONCURRENTLY 又不能跑在启动事务里。所以改成服务起来之后单独跑，非阻塞，失败下次启动重试。顺带清掉上次 CONCURRENTLY 被中断留下的 INVALID 索引（它们不被使用，但每次写入都要为它付代价）。
+  - `idx_expnodes_frontier_ord`：`(exploration_id, priority DESC, id) WHERE kind='intent' AND state='open'`。原索引只建到 priority，优先级只有几个不同值时增量排序要把最高优先级那一整组扫完再按 id 排；带上 id 之后整个查询是干净的 index scan，取够 LIMIT 就停。**这条正好配上次改的单条领取 `ClaimNextIntent`（`ORDER BY priority DESC, id ASC`）——那次改的是「少查」，这条是「查得快」。**
+  - `idx_expnodes_exp_id`：历史节点分页原本是「Bitmap Scan + 全量 Sort」，把头图的所有节点（含 payload 大字段）读进内存再排；实测 623 行的图 16.6ms / 487 buffers，4883 行到 63ms。
+  - 顺带清掉六个实测 `idx_scan=0` 的死索引（高频表如 `llm_usage` 26 万行、`server_logs` 15 万行上，每次写入都在为它们付维护代价）。
+- **PG 运行期调优 + 共享内存自检（`db/tuning.go`）**：`ALTER DATABASE SET` 落 `work_mem`/`maintenance_work_mem`/`effective_cache_size`/`random_page_cost`/`effective_io_concurrency`/`wal_compression`/`default_statistics_target`（幂等，按 `pg_settings.unit` 归一化后比较，新连接生效），`ALTER SYSTEM` 落 autovacuum 两个 scale_factor。`ARTEX_PG_NO_TUNING=1` 可关。共享内存自检针对的是那个把人带偏过的报错：
+  ```
+  could not resize shared memory segment ... No space left on device
+  ```
+  看着像磁盘满，实际是容器 `/dev/shm` 默认 64MB，而 `shared_buffers` 320MB 时并行 vacuum 的共享内存段装不下。判据用 2×`shared_buffers`，且只在 PG 与本进程同机时才断言（PG 在别的容器时本进程的 `/dev/shm` 与它无关，乱报只会制造噪音）。
+
+### 部署与运维
+
+#### 新增的功能
+
+- **`artex doctor` 部署预检子命令**：8 项只读检查（PG 可连接 / LLM profile 已配置 / data 目录可写 / 前端是否内嵌 / 共享内存 vs shared_buffers / `ARTEX_LLM_CALL_TIMEOUT` 实际生效值 / 监听暴露面 / skills 目录），有 FAIL 退出码 1，不启动服务、不写 DB。存在意义是：`docker compose up` 之后服务起来了但 LLM 没配、PG 连错库、前端没内嵌、共享内存太小——这些全躺在日志里要一条条翻。
+
+### 安全
+
+#### 新增的功能
+
+- **一键放行（`intercept/autoallow.go`）**：2/4/8h 时限内 `ask` 审批自动放行，到期自动恢复人工审批（惰性到期检查，无需后台定时器）。只作用于 `ask`，`deny` 规则在 guard 的 deny 分支拦截、不经过这里。每次放行在历史里记 `decision_source=auto_allow`，审计上能区分无人值守放行与人工/模型/规则裁决。
+- **认证端点失败退避（`server/ratelimit.go`）**：`init`/`login`/`change-password` 三个入口按来源 IP 计数，5 次 30s / 10 次 5min / 20 次 30min。此前这三个入口没有任何失败计数——一旦监听 `0.0.0.0` 或被反代到公网，登录接口就是可无限爆破的。判定很窄：只有 401 计失败，400/403/503 不计（一次数据库抖动不该把正常用户锁在门外），200/204 清零。`X-Forwarded-For` 只在直连对端本身是回环/内网时才采信，否则公网客户端随手伪造就能把限流打散。
+- **启动期数据库读短重试（`server/dbretry.go`）**：服务刚起来时多个 goroutine 同时建连，偶发 `connection attempt failed`，一次失败就会让 MCP 工具缓存为空、技能列表缺项，而且不会自愈。
+
 ### 登录与鉴权
 
 #### 修复的问题

@@ -1,0 +1,267 @@
+package server
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// 这一组测试只碰 pruneWorkspaceDir / dirIdleSince 这两个纯文件系统函数，
+// 不连数据库 —— 清理器的「哪些意图该清」由 SQL 决定，而「清什么」全在这里。
+// 两件事分开测，删除边界才能被说明白。
+
+// mkFiles 在目录下造出若干文件，并把 mtime 统一设成 age 之前。
+func mkFiles(t *testing.T, root string, age time.Duration, rels ...string) {
+	t.Helper()
+	now := time.Now().Add(-age)
+	for _, rel := range rels {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("payload"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func exists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}
+
+// TestPruneWorkspaceDirRemovesCachesKeepsOutput 是这套清理的核心承诺：
+// 缓存目录整片消失，产出目录一个字节不动。
+func TestPruneWorkspaceDirRemovesCachesKeepsOutput(t *testing.T) {
+	root := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, root, old,
+		"node_modules/left-pad/index.js",          // 缓存：npm install 可重建
+		"repo/.git/objects/pack/pack-abc.pack",    // git 打包对象：fetch 可重建
+		"build/blobs/sha256/deadbeef",             // 镜像层：docker pull 可重建
+		"playwright-browsers/chromium/chrome",     // 浏览器：npx playwright install
+		"cmd-output/scan.xml",                     // 产出：绝不能碰
+		"screenshots/login.png",                   // 产出：绝不能碰
+		"report.md",                               // 产出：绝不能碰
+		"exploit.py",                              // 产出：绝不能碰
+		"output/blobs-are-not-layers-here.txt",    // 名字不含白名单 → 保留
+	)
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+	freed, err := pruneWorkspaceDir(root, cacheCutoff, repoCutoff)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if freed <= 0 {
+		t.Fatalf("报告释放 0 字节，说明一个都没删")
+	}
+
+	gone := []string{
+		"node_modules",
+		"repo/.git/objects/pack",
+		"build/blobs",
+		"playwright-browsers",
+	}
+	for _, rel := range gone {
+		if exists(filepath.Join(root, rel)) {
+			t.Errorf("缓存目录应被删除，却还在: %s", rel)
+		}
+	}
+	kept := []string{
+		"cmd-output/scan.xml",
+		"screenshots/login.png",
+		"report.md",
+		"exploit.py",
+		"output/blobs-are-not-layers-here.txt",
+	}
+	for _, rel := range kept {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("产出文件被误删: %s", rel)
+		}
+	}
+	// 意图目录本身必须留着 —— agent 引用过的路径依然要有效。
+	if !exists(root) {
+		t.Fatal("意图工作目录本身被删了")
+	}
+}
+
+// TestPruneWorkspaceDirRespectsIdleWindow 验证「窗口内还有写入就跳过」。
+// 这是防止清掉正在使用的目录的唯一一道闸。
+func TestPruneWorkspaceDirRespectsIdleWindow(t *testing.T) {
+	root := t.TempDir()
+	// 两个独立的缓存目录：一个刚写过，一个安静很久。
+	// 必须是并列目录而不是同一个 node_modules 的子目录 —— 删除粒度是
+	// 「整个命中白名单的目录」，见下一个测试。
+	mkFiles(t, root, 0, "node_modules/index.js")
+	mkFiles(t, root, 48*time.Hour, "playwright-browsers/chromium/chrome")
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, repoCutoff); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+
+	if !exists(filepath.Join(root, "node_modules/index.js")) {
+		t.Error("刚写入过的缓存被删了 —— 静默期没生效")
+	}
+	if exists(filepath.Join(root, "playwright-browsers")) {
+		t.Error("安静 48h 的缓存没被删")
+	}
+}
+
+// TestPruneWorkspaceDirIsAllOrNothing 固定删除粒度：命中白名单的目录是**整体**
+// 判定、整体删除的。一个 node_modules 里只要还有窗口内的写入，整棵目录都保留 ——
+// 删掉一半模块树等于把工作区弄成坏的，而坏的工作区比占空间的工作区更贵。
+func TestPruneWorkspaceDirIsAllOrNothing(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, 48*time.Hour, "node_modules/stale-pkg/index.js")
+	mkFiles(t, root, 0, "node_modules/fresh-pkg/index.js") // 窗口内写入
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if !exists(filepath.Join(root, "node_modules/stale-pkg/index.js")) {
+		t.Error("同一 node_modules 下的旧包被单独删了 —— 粒度应是整目录")
+	}
+	if !exists(filepath.Join(root, "node_modules/fresh-pkg/index.js")) {
+		t.Error("窗口内的包被删了")
+	}
+}
+
+// TestPruneWorkspaceDirRepoNeedsLongerWindow 验证源码副本比缓存贵：
+// 6 小时窗口下不动，24 小时窗口下才动。重新克隆可能已经拿不到了。
+func TestPruneWorkspaceDirRepoNeedsLongerWindow(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, 10*time.Hour, "clones/target/src/main.go")
+	mkFiles(t, root, 48*time.Hour, "mirrors/old/src/main.go")
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, repoCutoff); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if !exists(filepath.Join(root, "clones/target")) {
+		t.Error("10 小时的源码副本被 6 小时窗口清掉了 —— 应等满 24h")
+	}
+	if exists(filepath.Join(root, "mirrors/old")) {
+		t.Error("48 小时的源码副本没被清")
+	}
+}
+
+// TestDirIdleSinceIgnoresDirMtime 回归一个会让清理永远推进不下去的坑：
+// 只看普通文件的 mtime。目录 mtime 在子项增删时刷新（包括我们自己删缓存时
+// 刷新的父目录），若把目录 mtime 算进去，删掉内容后的目录会永远显得「刚活动过」。
+func TestDirIdleSinceIgnoresDirMtime(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, 48*time.Hour, "inner/old.txt")
+	// 把目录本身摸新
+	now := time.Now()
+	if err := os.Chtimes(filepath.Join(root, "inner"), now, now); err != nil {
+		t.Fatal(err)
+	}
+	if !dirIdleSince(root, now.Add(-6*time.Hour)) {
+		t.Error("目录 mtime 被算进了静默判断")
+	}
+	// 但目录里有新文件时必须判为活跃
+	mkFiles(t, root, 0, "inner/new.txt")
+	if dirIdleSince(root, now.Add(-6*time.Hour)) {
+		t.Error("目录里有新写入却判为安静")
+	}
+}
+
+// TestWorkspaceCacheHoursClamp 验证设置读取的容错：非法值一律回落默认，
+// 负数夹到 0（关闭），不能出现「负窗口 = 永远清理」。
+func TestWorkspaceCacheHoursClamp(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("需要 PostgreSQL: %v", err)
+	}
+	defer m.pg.Close()
+
+	if got := m.workspaceCacheHours(); got != defaultWorkspaceCacheHours {
+		t.Errorf("未设置时应回落到默认 %d，实际 %d", defaultWorkspaceCacheHours, got)
+	}
+	for _, bad := range []string{"abc", "", "-5", "  "} {
+		if err := m.pg.SetSetting(settingWorkspaceCacheHours, bad); err != nil {
+			t.Fatal(err)
+		}
+		if got := m.workspaceCacheHours(); got != defaultWorkspaceCacheHours {
+			t.Errorf("非法值 %q 应回落默认 %d，实际 %d", bad, defaultWorkspaceCacheHours, got)
+		}
+	}
+	if err := m.SetWorkspaceCacheHours(-3); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.workspaceCacheHours(); got != 0 {
+		t.Errorf("负数应夹到 0（关闭），实际 %d", got)
+	}
+	if err := m.SetWorkspaceCacheHours(12); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.workspaceCacheHours(); got != 12 {
+		t.Errorf("应读到 12，实际 %d", got)
+	}
+}
+
+// TestPurgeIdleWorkspaceCachesUsesTaskID 盯的是一个只在真库上才暴露的坑：
+// 工作目录路径用 task.id，而 exploration_nodes 只有 exploration_id。
+// explorations 与 tasks 是两个独立序列，两者 id 会错开 —— 拿 exploration_id
+// 当目录名，轻则一个目录都匹配不到（清理器永远静默），重则删掉另一个任务的
+// 工作区。这里刻意把两者的 id 造得不一样，并放一个 decoy 目录验证不会误伤。
+func TestPurgeIdleWorkspaceCachesUsesTaskID(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("需要 PostgreSQL: %v", err)
+	}
+	defer m.pg.Close()
+
+	const (
+		taskID = 970001
+		expID  = 970002 // 故意与 taskID 错开
+		nodeID = 970003
+	)
+	if _, err := m.pg.Exec(`INSERT INTO explorations(id, description, goal) VALUES ($1,'retention-test','retention-test')`, expID); err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+	if _, err := m.pg.Exec(`INSERT INTO tasks(id, name, description, goal, exploration_id, status, updated_at)
+		VALUES ($1,'retention-test','retention-test','retention-test',$2,'done', now()-interval '48 hours')`, taskID, expID); err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, taskID)
+	if _, err := m.pg.Exec(`INSERT INTO exploration_nodes(id, exploration_id, kind, state, payload, completed_at)
+		VALUES ($1,$2,'intent','done','{}'::jsonb, now()-interval '48 hours')`, nodeID, expID); err != nil {
+		t.Fatal(err)
+	}
+	defer m.pg.Exec(`DELETE FROM exploration_nodes WHERE id=$1`, nodeID)
+
+	// 真目录：tasks/<taskID>/i<nodeID>，缓存 + 产出各一份
+	real := filepath.Join(m.dir, "tasks", "970001", "i970003")
+	mkFiles(t, real, 48*time.Hour, "node_modules/x.js", "cmd-output/scan.txt")
+	// decoy：tasks/<expID>/i<nodeID>，如果代码拿 exploration_id 当目录名就会误删这里
+	decoy := filepath.Join(m.dir, "tasks", "970002", "i970003")
+	mkFiles(t, decoy, 48*time.Hour, "node_modules/x.js", "cmd-output/scan.txt")
+
+	n, _, err := m.purgeIdleWorkspaceCaches(1)
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if n == 0 {
+		t.Fatal("一个意图都没清理 —— SQL 没匹配到（很可能是把 exploration_id 当成了 task id）")
+	}
+	if exists(filepath.Join(real, "node_modules")) {
+		t.Error("真实任务目录下的缓存没被清")
+	}
+	if !exists(filepath.Join(real, "cmd-output/scan.txt")) {
+		t.Error("真实任务目录下的产出被误删")
+	}
+	if !exists(filepath.Join(decoy, "node_modules/x.js")) {
+		t.Error("decoy 目录被动了 —— 说明拿 exploration_id 当成了 task id")
+	}
+}

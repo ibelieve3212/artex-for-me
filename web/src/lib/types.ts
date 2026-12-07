@@ -1610,3 +1610,63 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+// ---- 破甲（模型拒答处理） ----
+
+/** /api/armor/status —— 三层防线的实时计数。
+ *
+ * 读法：detected 高但 rescued 也高 = 词表有漏网、但重试兜住了，可以慢慢补规则；
+ * detected 高且 gave_up 也高 = 光靠重试救不回来，词表必须补。 */
+export interface ArmorStatus {
+  enabled: boolean;
+  prompt_set: boolean;
+  builtin_rules: number;
+  extra_rules: number;
+  total_rules: number;
+  detected: number;
+  rescued: number;
+  gave_up: number;
+  fallback_hit: number;
+  fallback_saved: number;
+}
+
+/** /api/armor/config */
+export interface ArmorConfig {
+  enabled: boolean;
+  prompt: string;
+  preset_active: string;
+  fallback_profile: number;
+}
+
+/** 一条改写规则。builtin 为只读（编译进二进制），extra 存在 DB 里可改。 */
+export interface ArmorRule {
+  from: string;
+  to: string;
+  note?: string;
+}
+
+export interface ArmorRulesPayload {
+  builtin: ArmorRule[];
+  extra: ArmorRule[];
+}
+
+/** 破甲文本预设。列表接口不回传正文（可能很长）。 */
+export interface ArmorPreset {
+  id: number;
+  name: string;
+  preset_active?: boolean;
+  created_at?: number;
+  updated_at?: number;
+  /** 仅详情接口有。 */
+  text?: string;
+}
+
+/** 三层都救不回来时落库的拒答原文，用来补规则。 */
+export interface ArmorRefusalSample {
+  id: number;
+  agent_key: string;
+  model: string;
+  hit: string;
+  sample: string;
+  created_at: number;
+}

@@ -45,6 +45,9 @@ type Server struct {
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
+	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
+	authLimit authLimiter
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -152,6 +155,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
+	// 破甲运行时：建预设/样本/词表三张表，注入 resolver（系统提示末尾追加）、
+	// 拒答样本 sink 与兜底模型。失败不阻断启动 —— 缺表只是退化到只用内置词表。
+	if err := s.InstallArmorRuntime(); err != nil {
+		log.Printf("[armor] 初始化失败（破甲面板/预设不可用，词表仍生效）: %v", err)
+	}
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -653,9 +661,11 @@ func (s *Server) Handler() http.Handler {
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
-	mux.HandleFunc("POST /api/auth/init", s.authInit)
-	mux.HandleFunc("POST /api/auth/login", s.authLogin)
-	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
+	// 三个认证入口都套失败退避：5 次 30s / 10 次 5min / 20 次 30min。
+	// 401 计失败，200/204 清零，400/403/503 不计（防数据库抖动把正常用户锁在外面）。
+	mux.HandleFunc("POST /api/auth/init", s.rateLimitAuth(s.authInit))
+	mux.HandleFunc("POST /api/auth/login", s.rateLimitAuth(s.authLogin))
+	mux.HandleFunc("POST /api/auth/change-password", s.rateLimitAuth(s.authChangePassword))
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -799,6 +809,23 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	// 破甲：总开关/文本、词表预览、预设、拒答样本、兜底模型。
+	mux.HandleFunc("GET /api/armor/status", s.armorStatus)
+	mux.HandleFunc("GET /api/armor/config", s.armorConfig)
+	mux.HandleFunc("PUT /api/armor/config", s.armorConfigUpdate)
+	mux.HandleFunc("GET /api/armor/rules", s.armorRules)
+	mux.HandleFunc("POST /api/armor/rules", s.armorRuleSave)
+	mux.HandleFunc("DELETE /api/armor/rules/{from}", s.armorRuleDelete)
+	mux.HandleFunc("POST /api/armor/normalize", s.armorNormalizePreview)
+	mux.HandleFunc("GET /api/armor/samples", s.armorRefusalSamples)
+	mux.HandleFunc("GET /api/armor/presets", s.armorPresetsList)
+	mux.HandleFunc("POST /api/armor/presets", s.armorPresetSave)
+	mux.HandleFunc("GET /api/armor/presets/{id}", s.armorPresetGet)
+	mux.HandleFunc("PUT /api/armor/presets/{id}", s.armorPresetUpdate)
+	mux.HandleFunc("DELETE /api/armor/presets/{id}", s.armorPresetDelete)
+	mux.HandleFunc("POST /api/armor/presets/{id}/apply", s.armorPresetApply)
+	mux.HandleFunc("GET /api/armor/fallback", s.armorFallbackGet)
+	mux.HandleFunc("POST /api/armor/fallback", s.armorFallbackSet)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
 	mux.HandleFunc("GET /api/notify/meta", s.notifyMeta)
@@ -906,6 +933,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/models", s.pgListModels)
 
 	// 拦截规则管理
+	// 一键放行（guard auto-allow）：带时限的 ask 审批自动放行开关。
+	mux.HandleFunc("GET /api/guard/auto-allow", s.guardAutoAllowGet)
+	mux.HandleFunc("PUT /api/guard/auto-allow", s.guardAutoAllowSet)
 	mux.HandleFunc("GET /api/intercept/rules", s.interceptListRules)
 	mux.HandleFunc("POST /api/intercept/rules", s.interceptCreateRule)
 	mux.HandleFunc("PUT /api/intercept/rules/{id}", s.interceptUpdateRule)
@@ -3315,6 +3345,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"noa_compaction": s.m.NoaCompactionEnabled(),
 		// 漏洞 IM 推送的全局项。渠道本身是独立资源，走 /api/notify/* 管理；
 		// 这里只放「作用于全部渠道」的三项。
+		// 已结束意图工作区的缓存保留窗口（小时）。0 = 关闭自动清理。
+		// 回显生效值而不是原始存储值，UI 才能把当前真正在用的数字填进输入框。
+		"workspace_cache_hours":      s.m.workspaceCacheHours(),
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
@@ -3387,9 +3420,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// 已结束意图工作区的缓存保留窗口（小时）。0 = 关闭。改完下一轮扫描生效，
+		// 不需要重启（清理器每轮重读）。
+		WorkspaceCacheHours *int    `json:"workspace_cache_hours"`
+		NotifyEnabled       *bool   `json:"notify_enabled"`
+		NotifyBaseURL       *string `json:"notify_public_base_url"`
+		NotifyDigestMins    *int    `json:"notify_digest_interval_min"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3415,6 +3451,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
+	if req.WorkspaceCacheHours != nil {
+		// 负数夹到 0（=关闭），避免 UI 传 -1 时把整块功能变成「永远清理」。
+		if err := s.m.SetWorkspaceCacheHours(*req.WorkspaceCacheHours); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
 			writeErr(w, 500, err.Error())

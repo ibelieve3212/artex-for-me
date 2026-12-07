@@ -574,3 +574,29 @@ func (s *Server) interceptExecution(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"conversation_id": target.ConversationID, "task_id": target.TaskID, "session": target.Session, "seq": target.Seq, "items": activityDTOs(target.Items)})
 }
+
+// --- guard auto-allow (一键放行) ---
+
+// guardAutoAllowGet 返回当前一键放行状态，含剩余有效秒数。
+// 到期检查是惰性的：每次读取时判定，过期即自动关闭，不需要后台定时器。
+func (s *Server) guardAutoAllowGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.m.interceptor.AutoAllowStatus())
+}
+
+// guardAutoAllowSet 开启/关闭一键放行。开启时 hours 夹逼到 {2,4,8}；
+// 关闭时忽略 hours。
+func (s *Server) guardAutoAllowSet(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+		Hours   int  `json:"hours"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := s.m.interceptor.SetAutoAllow(req.Enabled, req.Hours); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, s.m.interceptor.AutoAllowStatus())
+}

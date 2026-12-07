@@ -62,7 +62,7 @@ jobs:
         run: |
           mkdir -p dist/${{ matrix.arch }}
           go build -tags embedui -trimpath \
-            -ldflags "-s -w -X main.version=${{ github.ref_name }}" \
+            -ldflags "-s -w -X main.version=${{ github.sha }}" \
             -o dist/${{ matrix.arch }}/artex ./cmd/artex
           ls -lh dist/${{ matrix.arch }}/artex
       - name: smoke test (amd64)

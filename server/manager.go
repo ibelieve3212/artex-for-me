@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -440,9 +441,23 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// 热路径索引：不走 schema.sql。CREATE INDEX(CONCURRENTLY 不适用) 会拿
+	// ACCESS EXCLUSIVE 锁，表一大重启就等于把所有任务卡几分钟；CONCURRENTLY
+	// 又不能在事务里（schema.sql 是跑在事务里的）。所以等服务起来后单独跑，
+	// 非阻塞，失败下次启动重试。顺带清掉 CONCURRENTLY 被中断留下的 INVALID 索引。
+	m.pg.EnsureHotPathIndexes(context.Background())
+	// PG 运行期调优 + 共享内存自检。前者把实测过的参数用 ALTER DATABASE SET 落到
+	// 当前库（幂等，新连接生效）；后者在 shared_buffers 超出 /dev/shm 时提前把
+	// 「could not resize shared memory segment」这个看似磁盘故障的报错说清楚。
+	// 设 ARTEX_PG_NO_TUNING=1 可跳过调优（自检不受影响）。
+	m.pg.EnsurePgTuning(context.Background())
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
+	// 工作区自动回收：对已结束的意图目录删掉「一条命令就能重建」的缓存
+	// （node_modules / 镜像层 / git 打包对象 / playwright 浏览器），产出目录一律不碰。
+	// 默认保留 6 小时，设 0 关闭。和磁盘满到起不来相比，这条是兜底。
+	m.startWorkspaceRetention()
 	return m, nil
 }
 

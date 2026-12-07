@@ -51,6 +51,13 @@ func main() {
 }
 
 func run() int {
+	// 子命令在 flag 解析之前拦：`artex doctor` 的 -addr/-data 与主程序同名但语义
+	// 不同（分别是「门控判定用的监听地址」与「预检的数据目录」），混在一起解析
+	// 会让两边都变模糊。
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		return runDoctor(os.Args[2:])
+	}
+
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
