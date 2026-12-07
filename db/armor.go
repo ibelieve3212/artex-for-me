@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -145,8 +146,13 @@ INSERT INTO refusal_samples(text_head, hits, rounds, model, agent_key) VALUES($1
 }
 
 func (d *DB) ListRefusalSamples(limit int) ([]RefusalSampleRow, error) {
+	// hits 是 TEXT[]。database/sql + pgx 的 stdlib 把数组当字符串给出来，
+	// 直接扫进 []string 会报 unsupported Scan，而且只有表里有行时才触发
+	// （空结果集根本不会调 Scan），所以这个错一直藏着，直到库里真的攒下样本
+	// 才炸出来。按本仓库既有约定（见 assetSelectCols）改成 array_to_json 取
+	// 文本再反序列化，不依赖驱动的数组实现。
 	rows, err := d.Query(`
-SELECT id, text_head, hits, rounds, model, agent_key, created_at
+SELECT id, text_head, array_to_json(hits)::text, rounds, model, agent_key, created_at
 FROM refusal_samples ORDER BY id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -154,9 +160,18 @@ FROM refusal_samples ORDER BY id DESC LIMIT $1`, limit)
 	defer rows.Close()
 	out := []RefusalSampleRow{}
 	for rows.Next() {
-		var r RefusalSampleRow
-		if err := rows.Scan(&r.ID, &r.TextHead, &r.Hits, &r.Rounds, &r.Model, &r.AgentKey, &r.CreatedAt); err != nil {
+		var (
+			r      RefusalSampleRow
+			hitsJS string
+		)
+		if err := rows.Scan(&r.ID, &r.TextHead, &hitsJS, &r.Rounds, &r.Model, &r.AgentKey, &r.CreatedAt); err != nil {
 			return nil, err
+		}
+		r.Hits = []string{}
+		if hitsJS != "" && hitsJS != "null" {
+			if err := json.Unmarshal([]byte(hitsJS), &r.Hits); err != nil {
+				return nil, err
+			}
 		}
 		out = append(out, r)
 	}
