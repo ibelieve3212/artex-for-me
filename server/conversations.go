@@ -76,9 +76,9 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		AgentKey     string `json:"agent_key"`
-		Title        string `json:"title"`
-		LLMProfileID *int64 `json:"llm_profile_id"`
+		AgentKey     string     `json:"agent_key"`
+		Title        string     `json:"title"`
+		LLMProfileID *flexInt64 `json:"llm_profile_id"`
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
@@ -101,8 +101,9 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "agent 不存在")
 		return
 	}
-	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
+	profileID := flexInt64Ptr(req.LLMProfileID)
+	if profileID != nil {
+		if _, ok := s.loadProfileConfig(*profileID); !ok {
 			writeErr(w, 400, "指定的 LLM 配置不存在或未设置 API Key")
 			return
 		}
@@ -115,7 +116,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("标题最多 %d 个字符", maxConversationTitleRunes))
 		return
 	}
-	c, err := pg.CreateConversation(req.AgentKey, title, req.LLMProfileID)
+	c, err := pg.CreateConversation(req.AgentKey, title, profileID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -129,18 +130,19 @@ func (s *Server) pgUpdateConversation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		LLMProfileID *int64 `json:"llm_profile_id"` // null clears the override
+		LLMProfileID *flexInt64 `json:"llm_profile_id"` // null clears the override
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
-	if req.LLMProfileID != nil {
-		if _, ok := s.loadProfileConfig(*req.LLMProfileID); !ok {
+	profileID := flexInt64Ptr(req.LLMProfileID)
+	if profileID != nil {
+		if _, ok := s.loadProfileConfig(*profileID); !ok {
 			writeErr(w, 400, "指定的 LLM 配置不存在或未设置 API Key")
 			return
 		}
 	}
-	if err := pg.UpdateConversationProfile(c.ID, req.LLMProfileID); err != nil {
+	if err := pg.UpdateConversationProfile(c.ID, profileID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

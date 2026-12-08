@@ -373,12 +373,15 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profileChanged := false
-	if req.LLMProfileID != nil { // key present (数字 或 null)
-		var id *int64
-		if err := json.Unmarshal(req.LLMProfileID, &id); err != nil {
+	if req.LLMProfileID != nil { // key present (数字/字符串 或 null)
+		// 三态：显式 null=解绑；数字或字符串=绑定。用 flexInt64 兼容
+		// 「客户端把 profile 接口返回的字符串 id 原样回传」。
+		var flex *flexInt64
+		if err := json.Unmarshal(req.LLMProfileID, &flex); err != nil {
 			writeErr(w, 400, "llm_profile_id 格式错误")
 			return
 		}
+		id := flexInt64Ptr(flex)
 		if id != nil { // 绑定:校验目标 profile 有效
 			if _, ok := s.loadProfileConfig(*id); !ok {
 				writeErr(w, 400, "指定的 LLM 配置不存在或无效")
