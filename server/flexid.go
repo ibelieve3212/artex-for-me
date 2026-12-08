@@ -49,8 +49,13 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 }
 
 // flexInt64Ptr 把可选的宽松 id 还原成业务层用的 *int64。
+//
+// v==0 一律返回 nil：profile id 从 1 开始，0 不是合法 id；而它恰好是
+// “字段存在但空串”（前端清空下拉框发 ""）解码后的值。若不在这里并掉，
+// 入口会把 [0] 当成真的 profile 链去校验，报「配置不存在」——把一次
+// 空选择变成了 400。
 func flexInt64Ptr(in *flexInt64) *int64 {
-	if in == nil {
+	if in == nil || int64(*in) == 0 {
 		return nil
 	}
 	v := int64(*in)
@@ -59,13 +64,16 @@ func flexInt64Ptr(in *flexInt64) *int64 {
 
 // flexInt64Slice 把宽松 id 数组还原成 []int64。
 // nil 输入返回 nil（不是空切片），保持「字段缺省」与「显式空数组」的区别。
+// 数组里的 0（“""” 解码后的值）一律丢掉，理由同 flexInt64Ptr。
 func flexInt64Slice(in []flexInt64) []int64 {
 	if in == nil {
 		return nil
 	}
 	out := make([]int64, 0, len(in))
 	for _, v := range in {
-		out = append(out, int64(v))
+		if int64(v) != 0 {
+			out = append(out, int64(v))
+		}
 	}
 	return out
 }

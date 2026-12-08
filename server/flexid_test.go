@@ -103,3 +103,39 @@ func TestCreateTaskReqAcceptsStringProfileID(t *testing.T) {
 		t.Fatalf("数字 llm_profile_id 解析错误: %v", req2.LLMProfileID)
 	}
 }
+
+// 空串在指针上必须归一成 nil：profile id 从 1 开始，0 不是合法 id，
+// 而 "" 解码后正好是 0。若不并掉，入口会拿 [0] 去校验并报「配置不存在」，
+// 等于把「清空下拉框」变成 400。
+func TestFlexInt64PtrDropsZero(t *testing.T) {
+	var v flexInt64
+	if err := json.Unmarshal([]byte(`""`), &v); err != nil {
+		t.Fatalf(`"" 不应报错: %v`, err)
+	}
+	if got := flexInt64Ptr(&v); got != nil {
+		t.Fatalf(`"" 应归一成 nil，得到 %d`, *got)
+	}
+	var zero flexInt64 = 0
+	if got := flexInt64Ptr(&zero); got != nil {
+		t.Fatalf("0 应归一成 nil，得到 %d", *got)
+	}
+	var one flexInt64 = 7
+	if got := flexInt64Ptr(&one); got == nil || *got != 7 {
+		t.Fatalf("7 应保留，得到 %v", got)
+	}
+	if got := flexInt64Ptr(nil); got != nil {
+		t.Fatalf("nil 应返回 nil，得到 %v", got)
+	}
+}
+
+// 数组里的空串同样丢掉，不能让 [""] 变成 [0] 触发校验失败。
+func TestFlexInt64SliceDropsZero(t *testing.T) {
+	var req createTaskReq
+	if err := json.Unmarshal([]byte(`{"llm_profile_ids":["",2,""]}`), &req); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	got := flexInt64Slice(req.LLMProfileIDs)
+	if len(got) != 1 || got[0] != 2 {
+		t.Fatalf("got %v, want [2]", got)
+	}
+}
