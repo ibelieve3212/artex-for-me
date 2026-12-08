@@ -63,3 +63,24 @@ func renderTmpl(tmpl string, vars any) (string, error) {
 	}
 	return b.String(), nil
 }
+
+// PreviewSystemPrompt 返回某 agent 实际生效的 system prompt（含全部代码固定尾）。
+//
+// 存在的理由：DB 里存的只是模板正文，真正送到模型的是
+// 正文 + artifactSpec + meta 铁律 + 蜜罐纪律 + 破甲预设 拼起来的结果。
+// 运维问「那段纪律到底进没进去」时，只看 DB 看不到；看源码又要跟着改动走。
+//
+// 只读，不调模型。goal 为空时用占位串，模板照常渲染。
+func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string) string {
+	if goal == "" {
+		goal = "（预览：未指定目标）"
+	}
+	switch agentKey {
+	case "planner":
+		return plannerSystem(goal, dataDir, workDir)
+	case "worker":
+		return workerSystem("", "", dataDir, workDir)
+	}
+	// 其余（auto/pentest/reporter/自定义）走通用助手形态。
+	return chatSystem(agentKey, dataDir, workDir)
+}

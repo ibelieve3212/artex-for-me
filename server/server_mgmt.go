@@ -701,6 +701,30 @@ func (s *Server) pgPreviewPrompt(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"rendered": rendered})
 }
 
+// pgPreviewSystem 返回该 agent 实际生效的 system prompt（含代码固定尾）。
+//
+// 与 prompt/preview 的区别：那个只渲染 DB 里的模板正文，看不到代码追加的
+// artifactSpec / meta 铁律 / 蜜罐纪律 / 破甲预设。排查「纪律到底进没进去」
+// 时只能靠它 —— 否则只能读源码猜。
+//
+// 只读、不触发模型调用。goal 可选，用于填充 planner 的目标变量。
+func (s *Server) pgPreviewSystem(w http.ResponseWriter, r *http.Request) {
+	_, a, ok := s.agentByKey(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Goal string `json:"goal"`
+	}
+	_ = decode(r, &body)
+
+	full := agent.PreviewSystemPrompt(a.Key, body.Goal, s.skillDir, r.URL.Query().Get("work_dir"))
+	writeJSON(w, 200, map[string]any{
+		"system": full,
+		"length": len(full),
+	})
+}
+
 func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
