@@ -102,6 +102,14 @@ CREATE INDEX IF NOT EXISTS idx_av2_open_ports   ON assets USING GIN(open_ports) 
 CREATE INDEX IF NOT EXISTS idx_av2_last_seen    ON assets(last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_av2_type_seen    ON assets(type, last_seen DESC);
 ALTER TABLE assets ADD COLUMN IF NOT EXISTS company_source TEXT;
+
+-- 蜜罐静态识别（honeydetect 层）：0-1 命中最高置信度，0 = 无信号。
+-- 这个分数只用于【降级交互】（少投载荷、少爆破），不用于下结论 ——
+-- 静态特征只说明"像"，说明不了"是"；反过来全阴性也不等于非蜜罐。
+-- 重复评估取更高分，证据合并去重（见 db/honeypot.go）。
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS honeypot_score REAL NOT NULL DEFAULT 0;
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS honeypot_evidence TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_assets_honeypot ON assets(honeypot_score) WHERE honeypot_score > 0;
 UPDATE assets SET company_source = 'explicit' WHERE company_source IS NULL;
 ALTER TABLE assets ALTER COLUMN company_source SET DEFAULT 'explicit';
 ALTER TABLE assets ALTER COLUMN company_source SET NOT NULL;

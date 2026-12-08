@@ -16,6 +16,11 @@ func TestListRefusalSamplesWithRows(t *testing.T) {
 		t.Fatalf("连库失败: %v", err)
 	}
 	defer d.DB.Close()
+	// refusal_samples 不在 schema.sql 里，由 server 启动时的 EnsureArmorTables 建。
+	// 单跑 db 测试时表可能不存在 —— 这里主动建，让用例不依赖 server 是否跑过。
+	if err := d.EnsureArmorTables(); err != nil {
+		t.Fatalf("建破甲表失败: %v", err)
+	}
 
 	// 造两行，模拟真实样本
 	var ids []int64

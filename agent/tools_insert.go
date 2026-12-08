@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/honeydetect"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -108,6 +109,10 @@ type assetInputItem struct {
 	Auth          []map[string]any `json:"auth"`
 	ServiceName   string           `json:"service_name"`
 	ServiceIP     string           `json:"service_ip"` // optional enrichment IP
+	// Banner 是服务横幅：SSH/FTP/SMTP 的欢迎语，或 HTTP 的 Server 头。
+	// 蜜罐静态签名里有一半靠它（Cowrie/Kippo/OpenCanary 的默认 banner 是最
+	// 稳定的指纹），没有 banner 就只能靠 title/端口，识别率少一半。
+	Banner string `json:"banner"`
 
 	// ---- service (other) ----
 	Port  int    `json:"port"`
@@ -308,6 +313,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							IP:            svcIP,
 							TaskID:        taskID,
 						})
+						if err == nil {
+							// 蜜罐静态签名（title/banner）。best-effort，失败不影响登记。
+							t.evaluateHoneypot(id, honeydetect.ServiceView{
+								Port:   urlPort(item.URL),
+								Banner: item.Banner,
+								Title:  item.PageTitle,
+							})
+						}
 					} else {
 						id, err = t.as.UpsertOtherService(db.UpsertOtherServiceReq{
 							Domain:      item.Domain,
@@ -317,6 +330,13 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							Auth:        item.Auth,
 							TaskID:      taskID,
 						})
+						if err == nil {
+							// 非 HTTP 服务：签名主要靠 banner + 端口。
+							t.evaluateHoneypot(id, honeydetect.ServiceView{
+								Port:   item.Port,
+								Banner: item.Banner,
+							})
+						}
 					}
 
 				case "endpoint":

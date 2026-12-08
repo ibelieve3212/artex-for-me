@@ -160,6 +160,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err := s.InstallArmorRuntime(); err != nil {
 		log.Printf("[armor] 初始化失败（破甲面板/预设不可用，词表仍生效）: %v", err)
 	}
+	// 蜜罐静态识别：签名库优先读 dataDir/signatures/honeypot.json（运维可热更新，
+	// 改文件即生效），不存在时回落内嵌库。这里只设路径，不建文件 ——
+	// 建了反而会把内嵌库钉在一个可能过期的副本上。
+	agent.SetHoneypotSignaturesPath(dataDir)
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
