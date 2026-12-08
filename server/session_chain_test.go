@@ -354,3 +354,29 @@ func toolText(r actool.Result) string {
 	}
 	return b.String()
 }
+
+// TestSessionToolsInjectedIntoHostTools 钉住「seed 进表 ≠ 会话里能调」。
+//
+// 真实踩过的坑：session 工具 seed 进 tools 表、也绑了 worker/mainagent，但
+// hostTools() 里忘了 append(s.sessionTools()...)，线上模型拿到的是
+// Error: unknown tool "register_session"。这类漏注入只有真跑一次才发现，
+// 所以在这里直接断言注入结果里有这八个工具。
+func TestSessionToolsInjectedIntoHostTools(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	if s.sessReg == nil {
+		t.Fatal("会话子系统未初始化")
+	}
+	have := map[string]bool{}
+	tools, _ := s.hostTools()
+	for _, tool := range tools {
+		have[tool.Name()] = true
+	}
+	for _, want := range []string{
+		"register_session", "session_exec", "session_read", "session_write",
+		"session_eval", "session_recon", "list_sessions", "generate_webshell",
+	} {
+		if !have[want] {
+			t.Errorf("hostTools 里没有 %s：seed 进表了但运行时注入漏了，模型会得到 unknown tool", want)
+		}
+	}
+}
