@@ -18,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/kb"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
 )
@@ -120,6 +121,25 @@ func run() int {
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+
+	// 跨靶标知识库（knowledge.db + pocs/）与 CVE 语料（cve.db）。
+	// 未配置时静默停用：这是可选的运营资产，不是运行前提。
+	// 库打不开也只记一行日志继续跑 —— 一个坏掉的知识库不能把整个服务带走。
+	if kbDir := config.KnowledgeDir(); kbDir != "" {
+		log.Printf("[kb] 知识库目录: %s", kbDir)
+		kbClient, err := kb.Open(kbDir)
+		if err != nil {
+			log.Printf("[kb] 知识库不可用，已禁用: %v", err)
+		} else if kbClient != nil {
+			defer func() { _ = kbClient.Close() }()
+			srv.SetKnowledge(kbClient)
+		}
+		// CVE 语料缺失时静默跳过 —— 精简部署可以只带 knowledge.db 不带 cve.db。
+		agent.OpenCVE(kbDir)
+	} else {
+		log.Printf("[kb] 未配置知识库（config.json knowledge_dir / ARTEX_KB_DIR），相关功能停用")
+	}
+
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

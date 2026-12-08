@@ -1235,6 +1235,94 @@ export interface MissingSkill {
   last_used?: string;
 }
 
+// ---- 知识库（跨靶标武器库，/system/kb 只读浏览）----
+// 浏览不记复用：hit_count 只由 agent 的 kb_get 递增，人翻看不算取用。
+export interface KbStats {
+  total: number;
+  verified: number;
+  reused: number;
+  negative: number;
+}
+
+export interface KbStatus extends Partial<KbStats> {
+  enabled: boolean;
+  hint?: string; // 未配置时的启用指引
+  dir?: string;
+  categories?: string[];
+  kinds?: string[];
+  polarities?: string[];
+}
+
+// 知识库导入的结果回执（POST /api/kb/import）
+export interface KbImportResult {
+  ok: boolean;
+  dry_run: boolean;
+  overwrite: boolean;
+  total: number;
+  created: number;
+  updated: number;
+  skipped: number;
+  failed: number;
+  errors?: string[] | null;
+  schema?: string;
+  version?: number;
+  exported_at?: string;
+}
+
+export interface KbEntry {
+  id: number;
+  code: string;
+  title: string;
+  kind?: string;
+  category?: string;
+  polarity?: string; // positive | context | negative（有效极性：sidecar > 存储 > 推断）
+  cve?: string;
+  component?: string;
+  versions?: string;
+  severity?: string;
+  language?: string;
+  source?: string;
+  description?: string;
+  usage?: string;
+  path?: string;
+  verified: boolean;
+  verified_note?: string;
+  hit_count: number;
+  used_on?: string;
+  engagement_id?: string;
+  engagement_name?: string;
+  asset_target?: string;
+  found_by_agent?: string;
+  tags?: string;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+  has_content?: boolean;
+  content?: string; // 仅条目详情接口返回
+}
+
+export interface KbSearchResult {
+  q: string;
+  ammo: KbEntry[];
+  playbook: KbEntry[];
+  negative: KbEntry[];
+  stats: KbStats;
+  hint: string;
+}
+
+export interface KbSearchParams {
+  q?: string;
+  category?: string; // 逗号分隔多值
+  kind?: string;
+  verified?: boolean;
+  tag?: string;
+  component?: string;
+  cve?: string;
+  polarity?: string; // 逗号分隔多值
+  content?: boolean; // 默认 true：检索正文/脚本
+  limit?: number;
+}
+
 // ---- Tools (内置工具目录) ----
 // key + handler live in Go; only these fields are page-editable. system tools lock
 // the key and the parameter *structure* (name/type/required) — the per-param

@@ -28,6 +28,29 @@ type Database struct {
 type Config struct {
 	Database Database `json:"database"`
 	SkillDir string   `json:"skill_dir"`
+	// KnowledgeDir 是跨靶标知识库目录（内含 knowledge.db + pocs/ + cve.db）。
+	// 空 = 未配置，知识库与 CVE 语料功能整体停用（不是报错）：精简部署
+	// 可以只跑 artex 本体不带语料。
+	KnowledgeDir string `json:"knowledge_dir"`
+}
+
+// KnowledgeDir 解析知识库目录，优先级：ARTEX_KB_DIR 环境变量 > config.json
+// 的 knowledge_dir > ~/.dsh/redteam（DSH 桌面端的默认位置，存在才用）。
+// 全都不命中返回 ""，调用方据此跳过装配。
+func KnowledgeDir() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_KB_DIR")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(Load().KnowledgeDir); v != "" {
+		return v
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		d := filepath.Join(home, ".dsh", "redteam")
+		if _, err := os.Stat(filepath.Join(d, "knowledge.db")); err == nil {
+			return d
+		}
+	}
+	return ""
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and

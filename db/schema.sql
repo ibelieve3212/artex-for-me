@@ -951,6 +951,17 @@ CREATE TABLE IF NOT EXISTS skill_usage (
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
 
+-- 知识库条目旁路（ARTEX 自己的覆盖表）：除 DSH 已有列以外的一切附加数据
+-- （极性覆盖、分类覆盖）都放这里，绝不 ALTER 对方的 schema。
+-- knowledge.db 是外部 SQLite（运营方维护的 POC 库），ARTEX 只按它已有的列写；
+-- 这里的 polarity/category 是本地覆盖，导库不会冲掉人工判断。
+CREATE TABLE IF NOT EXISTS kb_entry_meta (
+    code       TEXT PRIMARY KEY,
+    polarity   TEXT NOT NULL DEFAULT '',   -- positive | negative | context
+    category   TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- 工具调用账本（见 db/tool_usage.go）。一次实际 CoreTool.Call 一行，只记归属维度，
 -- 不保存工具参数或返回内容。刻意不设外键，任务、会话或自定义工具删除后仍保留统计。
 CREATE TABLE IF NOT EXISTS tool_usage (

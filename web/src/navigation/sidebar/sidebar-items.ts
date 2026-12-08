@@ -18,6 +18,8 @@ import {
   Settings2,
   ShieldAlert,
   Swords,
+  BookOpen,
+  Crosshair,
   Sparkles,
   Target,
   Terminal,
@@ -80,14 +82,24 @@ export const sidebarItems: NavGroup[] = [
     ],
   },
   {
+    // 知识库组：与改版同样的四项。前两项是移植来的（武器库 / CVE 语料），
+    // 后两项本来就在「系统」组里，移过来让"知识"这一类的入口聚在一起。
+    id: 3,
+    label: "知识库",
+    items: [
+      { id: "kb", title: "武器库（知识库）", url: "/system/kb", icon: Crosshair },
+      { id: "cve", title: "CVE 语料", url: "/system/cve", icon: BookOpen },
+      { id: "skills", title: "技能库", url: "/system/skills", icon: Sparkles },
+      { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
+    ],
+  },
+  {
     id: 2,
     label: "系统",
     items: [
       { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
       { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
       { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
-      { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
-      { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
       { id: "notify", title: "通知推送", url: "/system/notify", icon: BellRing },
       { id: "armor", title: "破甲", url: "/armor", icon: Swords },
       { id: "intercept", title: "拦截规则", url: "/system/intercept", icon: ShieldAlert },

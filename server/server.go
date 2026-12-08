@@ -22,6 +22,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/kb"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -44,7 +45,10 @@ type Server struct {
 	ctx    context.Context
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// kb 是跨靶标知识库客户端（nil = 未配置/已关闭）。为 nil 时 /api/kb/* 与
+	// /api/cve/* 返回明确提示、agent 的 kb_* 工具降级为空，不会把一次运行搞挂。
+	kb     *kb.Client
+	jwtKey []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
 	authLimit authLimiter
@@ -913,6 +917,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
 	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
+	// 知识库（只读浏览页 /system/kb；浏览不记复用，复用只属于 agent 的 kb_get）
+	mux.HandleFunc("GET /api/kb/status", s.kbStatus)
+	// 知识库外部交换：导出成可移植 JSON / 从别人的 JSON 合并进来
+	mux.HandleFunc("GET /api/kb/export", s.kbExport)
+	mux.HandleFunc("POST /api/kb/import", s.kbImport)
+	mux.HandleFunc("GET /api/kb/search", s.kbSearch)
+	mux.HandleFunc("GET /api/kb/entry", s.kbEntry)
+	mux.HandleFunc("POST /api/kb/entry", s.kbCreateEntry)
+	// CVE 语料（公开 CVE 全量，只读）—— 与 knowledge.db 分开两组接口
+	mux.HandleFunc("GET /api/cve/status", s.cveStatus)
+	mux.HandleFunc("GET /api/cve/search", s.cveSearchUI)
+	// 在线增量同步：POST 触发（后台跑），GET 查状态
+	mux.HandleFunc("POST /api/cve/sync", s.cveSync)
+	mux.HandleFunc("GET /api/cve/sync", s.cveSyncStatus)
+	// 停止正在跑的同步（已写入的保留，不会留半条脏数据）
+	mux.HandleFunc("POST /api/cve/sync/stop", s.cveSyncStop)
+	// 自动更新开关（每天拉一次），环境变量 ARTEX_CVE_AUTOSYNC 可强制覆盖
+	mux.HandleFunc("GET /api/cve/autosync", s.cveAutoSyncGet)
+	mux.HandleFunc("POST /api/cve/autosync", s.cveAutoSyncSet)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

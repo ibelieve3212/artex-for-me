@@ -730,6 +730,12 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		// 跨靶标知识库（agent/kbtools.go）：开局预查已自动注入，规划中可再检索，
+		// 命中弹药时把“直接用库内条目”派成意图（kb_get 取全文会记一次复用）。
+		// 库未配置时这三个工具自身降级为提示，不会阻断运行。
+		t.kbSearch(), t.kbGet(), t.kbAdd(),
+		// CVE 语料：派意图前先摸清目标组件的已知漏洞面
+		t.cveSearch(),
 	}
 }
 
