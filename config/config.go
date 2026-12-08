@@ -131,6 +131,28 @@ func Load() Config {
 	return c
 }
 
+// KeyDir returns the directory holding jwt.key with precedence:
+//
+//	env ARTEX_KEY_DIR  >  dataDir/keys  >  BaseDir()
+//
+// 为什么需要这一层：BaseDir() 是「可执行文件所在目录」，在容器里就是 /app ——
+// 那是镜像层之上的临时可写层，重新部署一次就没了。而 jwt.key 同时是 JWT 签名
+// 密钥、会话 secret 的加密密钥、凭据 secret 的加密密钥，换一次等于把所有已存
+// 密文变成解不开的垃圾（会话静默失效、凭据报 secret_error）。所以容器部署必须
+// 把密钥放进挂载卷：设置 ARTEX_KEY_DIR=/app/data/keys。
+//
+// 密钥仍刻意不放在 dataDir 根下：dataDir 是文件管理器可见的工作区，密钥出现在
+// 那里等于可被下载。dataDir/keys 同理不进工作区浏览路径。
+func KeyDir(dataDir string) string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_KEY_DIR")); v != "" {
+		return v
+	}
+	if strings.TrimSpace(dataDir) != "" {
+		return filepath.Join(dataDir, "keys")
+	}
+	return BaseDir()
+}
+
 // SkillDir returns the skill root directory with precedence:
 //
 //	env ARTEX_SKILL_DIR  >  config file (skill_dir)  >  BaseDir()/skills

@@ -237,6 +237,26 @@ func (s *SessionStore) Get(ctx context.Context, id int64) (*SessionRecord, error
 	return r, err
 }
 
+// HasAliveForTask 报告该任务是否登记过存活会话（立足点）。
+//
+// 刻意做成一条 EXISTS 而不是「List 完再遍历」：List 会把每行的 secret 解密，
+// 任何一行密钥被换过就整批报错。对「本任务有没有立足点」这种布尔问题来说，
+// 一条坏行或一个已死的会话不该把整个判定拖下水 —— 而它拖下水的代价是内网期
+// 纪律段落永久不生效，且完全静默。
+func (s *SessionStore) HasAliveForTask(ctx context.Context, taskID int64) (bool, error) {
+	if taskID <= 0 {
+		return false, nil
+	}
+	var ok bool
+	err := s.d.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM sessions WHERE status=$1 AND created_by_task=$2)`,
+		SessionAlive, taskID).Scan(&ok)
+	if err != nil {
+		return false, err
+	}
+	return ok, nil
+}
+
 // List 取全部（按 id 升序）;status 非空时按状态过滤。
 func (s *SessionStore) List(ctx context.Context, status string) ([]*SessionRecord, error) {
 	query := `SELECT ` + sessionCols + ` FROM sessions`

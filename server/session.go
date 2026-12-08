@@ -751,14 +751,12 @@ func (s *Server) taskIntranet(taskID int64) bool {
 	if taskID <= 0 || s.sessStore == nil {
 		return false
 	}
-	recs, err := s.sessStore.List(s.ctx, db.SessionAlive)
+	ok, err := s.sessStore.HasAliveForTask(s.ctx, taskID)
 	if err != nil {
+		// 不静默：这个判定只影响「用哪份提示词正文」，出错时退回基础正文是对的，
+		// 但一行日志都不留会让「内网纪律为什么不生效」变成纯猜谜。
+		log.Printf("[intranet] 任务 %d 立足点判定失败，按非内网期处理: %v", taskID, err)
 		return false
 	}
-	for _, r := range recs {
-		if r.CreatedByTask == taskID {
-			return true
-		}
-	}
-	return false
+	return ok
 }

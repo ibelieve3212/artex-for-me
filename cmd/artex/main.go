@@ -120,7 +120,14 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] skill 目录: %s", skillDir)
-	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+	// jwt.key 目录必须落在持久卷上：它同时是 JWT 签名密钥和会话/凭据 secret 的
+	// 加密密钥，跟着容器临时层走的话每次重新部署都换密钥，已存密文全部解不开。
+	keyDir := config.KeyDir(*dataDir)
+	if abs, err := filepath.Abs(keyDir); err == nil {
+		keyDir = abs
+	}
+	log.Printf("[config] 密钥目录: %s", keyDir)
+	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
 
 	// 跨靶标知识库（knowledge.db + pocs/）与 CVE 语料（cve.db）。
 	// 未配置时静默停用：这是可选的运营资产，不是运行前提。

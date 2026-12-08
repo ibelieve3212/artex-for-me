@@ -380,3 +380,76 @@ func TestSessionToolsInjectedIntoHostTools(t *testing.T) {
 		}
 	}
 }
+
+// TestTaskIntranetGating 钉住「内网期判定」的边界：只看本任务的存活会话。
+//
+// 这个判定决定 worker 用哪份提示词正文。判错了有两种坏法：
+// 该切没切 → 内网阶段的纪律（被动侦察优先、新网段先审批）全不生效；
+// 不该切却切 → 没有立足点的任务看到「本任务已有立足点」这种假前提。
+func TestTaskIntranetGating(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	if s.sessStore == nil {
+		t.Fatal("会话落库层未初始化")
+	}
+
+	// 造三条：9001 有存活会话，9002 的会话已死，9003 什么都没有。
+	if _, err := s.m.pg.Exec(`DELETE FROM sessions WHERE url LIKE '/t-intra-%'`); err != nil {
+		t.Fatal(err)
+	}
+	mustIns := func(taskID int64, status, url string) {
+		if _, err := s.m.pg.Exec(`INSERT INTO sessions(kind,url,secret,lang,status,created_by_task)
+			VALUES ('http_php',$1,'','php',$2,$3)`, url, status, taskID); err != nil {
+			t.Fatalf("造会话失败: %v", err)
+		}
+	}
+	mustIns(9001, db.SessionAlive, "/t-intra-alive.php")
+	mustIns(9002, db.SessionDead, "/t-intra-dead.php")
+
+	if !s.taskIntranet(9001) {
+		t.Error("任务 9001 有存活会话，应判为内网期 —— 否则内网纪律段落永远不生效")
+	}
+	if s.taskIntranet(9002) {
+		t.Error("任务 9002 的会话已死，不该判为内网期")
+	}
+	if s.taskIntranet(9003) {
+		t.Error("任务 9003 没有会话，不该判为内网期")
+	}
+	if s.taskIntranet(0) {
+		t.Error("taskID=0 不该判为内网期")
+	}
+}
+
+// TestTaskIntranetIgnoresUndecryptableRows 一条坏密钥的会话不该把整个内网判定拖死。
+//
+// 真实事故：容器里 jwt.key 建在 /app（镜像临时层），每次重新部署都换密钥，
+// 老会话的 secret 就解不开了。taskIntranet 原先走 List（逐行解密），一行报错
+// 就整批失败并静默返回 false —— 于是内网期纪律对所有任务永久不生效，而且
+// 启动日志、活动流里一个字都没有。判定改成 EXISTS 后，这条不再可能复发。
+func TestTaskIntranetIgnoresUndecryptableRows(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	if s.sessStore == nil {
+		t.Fatal("会话落库层未初始化")
+	}
+	if _, err := s.m.pg.Exec(`DELETE FROM sessions WHERE url LIKE '/t-badkey-%'`); err != nil {
+		t.Fatal(err)
+	}
+	// 一条用旧密钥加密的坏行（gcm1: 前缀合法、密文无法用当前密钥解开）
+	if _, err := s.m.pg.Exec(`INSERT INTO sessions(kind,url,secret,lang,status,created_by_task)
+		VALUES ('http_php','/t-badkey-old.php','gcm1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA','php',$1,9004)`,
+		db.SessionAlive); err != nil {
+		t.Fatal(err)
+	}
+	// 一条好的存活会话
+	if _, err := s.m.pg.Exec(`INSERT INTO sessions(kind,url,secret,lang,status,created_by_task)
+		VALUES ('http_php','/t-badkey-new.php','','php',$1,9005)`, db.SessionAlive); err != nil {
+		t.Fatal(err)
+	}
+
+	if !s.taskIntranet(9005) {
+		t.Error("有坏行的前提下，好会话所在任务仍应判为内网期 —— 判定不能依赖解密")
+	}
+	// 顺带确认：List 确实会被坏行带崩（这是我们绕开它的理由，也是别处要小心的坑）
+	if _, err := s.sessStore.List(context.Background(), db.SessionAlive); err == nil {
+		t.Log("List 这次没报错：坏行的密文恰好解开或格式被容忍，不影响上面的断言")
+	}
+}
