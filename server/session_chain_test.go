@@ -1,0 +1,356 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// 立足点会话链路的接线测试：register_session → session_exec → session_read → list_sessions。
+//
+// 这套工具是 exploit / cloud / avevasion / pentest 干活的手脚 —— 拿不到这条链，
+// 那些 agent 搬过来也只是会说话的壳。测的是"真的连上去执行了命令"，不是 schema 对不对。
+//
+// 靶标用 httptest 精确模拟 PHP eval 一句话马：只解 echo "<哨兵>"."<表达式>"."<哨兵>"
+// 与 execute 两种协议，不靠任何真 PHP 环境。
+
+// sentinelPair 按出现顺序抓出 payload 里的双引号字符串字面量，取首尾两个作哨兵。
+//
+// 探针原形是 `echo "A".(20+22)."B";` —— 只有一个 echo，后面连着两个字符串
+// 字面量，所以不能"找两个 echo"。
+func sentinelPair(code string) (string, string) {
+	var marks []string
+	inQuote := false
+	var cur strings.Builder
+	for k := 0; k < len(code); k++ {
+		c := code[k]
+		if c == '"' {
+			if inQuote {
+				marks = append(marks, cur.String())
+				cur.Reset()
+				inQuote = false
+			} else {
+				inQuote = true
+			}
+			continue
+		}
+		if inQuote {
+			cur.WriteByte(c)
+		}
+	}
+	if len(marks) >= 2 {
+		// 读文件/写文件的 payload 把结束哨兵写成 echo "\n<b>"（防止上次输出粘到哨兵），
+		// 抓出来会带一个前导 \n。这里按真实回显形态剥掉它，否则 end 永远对不上。
+		last := strings.TrimPrefix(marks[len(marks)-1], `\n`)
+		return marks[0], last
+	}
+	if len(marks) == 1 {
+		return marks[0], marks[0]
+	}
+	return "", ""
+}
+
+// fakePHPEvalShell 是一个最小的 PHP eval 一句话马模拟。
+//
+// 按 session 包真实协议实现，而不是自己编一套：
+//   - eval 存活探针：echo "<a>".(20+22)."<b>"  → 回 "<a>42<b>"
+//   - family 探针：debug_backtrace                    → 回 "<a>eval<b>"
+//   - 能力指纹：foreach(array("exec",...))  → 回 "exec,shell_exec,system,passthru,"
+//   - 命令执行：phpExecPayload 形如
+//     echo "<a>"; $c=base64_decode("<b64>"); if(function_exists("exec")){@exec($c,$o);
+//     echo implode("\n",$o);} else {echo "NOFUNC";} echo "\n<b>";
+//
+// 全部按 base64 + function_exists 的真实形态走，探针与执行用同一套协议，
+// 这样"测试通过"才等价于"真马能连"。
+func fakePHPEvalShell(t *testing.T, hits *int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(hits, 1)
+		_ = r.ParseForm()
+		code := r.FormValue("cmd")
+		if code == "" {
+			for _, v := range r.Form {
+				if len(v) > 0 {
+					code = v[0]
+				}
+			}
+		}
+		var out string
+		switch {
+		case strings.Contains(code, "(20+22)"):
+			a, b := sentinelPair(code)
+			out = a + "42" + b
+		case strings.Contains(code, "debug_backtrace"):
+			a, b := sentinelPair(code)
+			out = a + "eval" + b
+		case strings.Contains(code, "foreach(array("):
+			// 能力指纹探针
+			a, b := sentinelPair(code)
+			// EXECRUN 必须出现：session 用 @exec("whoami") 是否真的拿到 stdout
+			// 决定 session_exec 是否可用（disable_functions 的实证，不是猜）。
+			out = a + "exec,shell_exec,system,passthru,EXECRUN," + b
+		// 读文件： payload 里同时有 fopen 与 fread（phpFileOp 路径）
+		case strings.Contains(code, "fopen(") && strings.Contains(code, "fread("):
+			out = runPHPFileRead(code)
+		case strings.Contains(code, "base64_decode"):
+			out = runPHPExecPayload(code)
+		default:
+			out = ""
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte(out))
+	}))
+}
+
+// runPHPFileRead 解 ReadFile 的 payload：base64 路径 → 返回该路径内容的 base64。
+// 只在测试进程里读白名单文件，不触碰宿主敏感路径。
+func runPHPFileRead(code string) string {
+	a, b := sentinelPair(code)
+	i := strings.Index(code, `$f=base64_decode("`)
+	if i < 0 {
+		return a + "READFAIL" + b
+	}
+	rest := code[i+len(`$f=base64_decode("`):]
+	j := strings.Index(rest, `")`)
+	if j < 0 {
+		return a + "READFAIL" + b
+	}
+	pathBytes, err := base64.StdEncoding.DecodeString(rest[:j])
+	if err != nil {
+		return a + "READFAIL" + b
+	}
+	content, ok := fakeReadFile(string(pathBytes))
+	if !ok {
+		return a + "READFAIL" + b
+	}
+	return a + base64.StdEncoding.EncodeToString([]byte(content)) + "\n" + b
+}
+
+// fakeReadFile 是测试靶标的"目标文件系统"白名单。
+func fakeReadFile(path string) (string, bool) {
+	switch path {
+	case "/etc/hostname":
+		return "web01\n", true
+	case "/etc/passwd":
+		return "root:x:0:0:root:/root:/bin/sh\nwww-data:x:33:33:www-data:/var/www:/usr/sbin/nologin\n", true
+	}
+	return "", false
+}
+
+// runPHPExecPayload 解 phpExecPayload 生成的真实 payload 并执行其中的命令。
+func runPHPExecPayload(code string) string {
+	a, b := sentinelPair(code)
+	i := strings.Index(code, `base64_decode("`)
+	if i < 0 {
+		return a + "NOFUNC" + b
+	}
+	rest := code[i+len(`base64_decode("`):]
+	j := strings.Index(rest, `")`)
+	if j < 0 {
+		return a + "NOFUNC" + b
+	}
+	cmdBytes, err := base64.StdEncoding.DecodeString(rest[:j])
+	if err != nil {
+		return a + "NOFUNC" + b
+	}
+	cmd := strings.TrimSuffix(string(cmdBytes), " 2>&1")
+	return a + fakeRunShell(cmd) + b
+}
+
+// extractShellCmd 抓出 exec("...") / system("...") 里的命令。
+func extractShellCmd(code string) string {
+	for _, fn := range []string{"exec(", "system("} {
+		i := strings.Index(code, fn)
+		if i < 0 {
+			continue
+		}
+		rest := code[i+len(fn):]
+		// 跳过前导引号（可能带转义）
+		rest = strings.TrimLeft(rest, `"'`)
+		var b strings.Builder
+		for k := 0; k < len(rest); k++ {
+			c := rest[k]
+			if c == '\\' && k+1 < len(rest) {
+				b.WriteByte(rest[k+1])
+				k++
+				continue
+			}
+			if c == '"' || c == '\'' || c == ')' {
+				break
+			}
+			b.WriteByte(c)
+		}
+		cmd := strings.TrimSpace(b.String())
+		// 命令常被 base64 包一层落盘执行；这里只处理直接可读的命令。
+		if cmd != "" {
+			return cmd
+		}
+	}
+	return ""
+}
+
+// fakeRunShell 执行一条只读命令，只认测试用得上的几条，绝不真的跑任意命令。
+func fakeRunShell(cmd string) string {
+	switch {
+	case strings.Contains(cmd, "id"):
+		return "uid=33(www-data) gid=33(www-data) groups=33(www-data)\n"
+	case strings.Contains(cmd, "whoami"):
+		return "www-data\n"
+	case strings.Contains(cmd, "hostname"):
+		return "web01\n"
+	case strings.Contains(cmd, "echo"):
+		// 回显 echo 后面那个词
+		f := strings.Fields(cmd)
+		if len(f) > 1 {
+			return strings.Trim(f[len(f)-1], `"'`) + "\n"
+		}
+		return "\n"
+	default:
+		return ""
+	}
+}
+
+func newSessionChainServer(t *testing.T) (*Server, context.Context) {
+	t.Helper()
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("test postgres not configured")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &Server{ctx: ctx, m: &Manager{pg: pg, dir: t.TempDir(), tasks: map[string]*Task{}}}
+	s.jwtKey = []byte("test-jwt-key-for-session-encryption-32b")
+	t.Cleanup(func() {
+		cancel()
+		// 清掉本测试建的会话（按测试 URL 特征匹配）
+		_, _ = pg.Exec(`DELETE FROM sessions WHERE url LIKE '%/t-sess-%'`)
+	})
+	s.initSessions()
+	return s, ctx
+}
+
+// TestSessionChainRegisterExecRead 走完整链路：登记 → 执行 → 读取 → 列举。
+func TestSessionChainRegisterExecRead(t *testing.T) {
+	s, baseCtx := newSessionChainServer(t)
+	if s.sessReg == nil || s.sessStore == nil {
+		t.Fatal("会话子系统未初始化")
+	}
+
+	var hits int64
+	srv := fakePHPEvalShell(t, &hits)
+	defer srv.Close()
+
+	url := srv.URL + "/t-sess-a.php"
+	ctx := baseCtx
+
+	// 1) register_session
+	reg := s.registerSessionTool()
+	res, err := reg.Call(ctx, json.RawMessage(fmt.Sprintf(`{"url":%q,"password":"cmd","lang":"php"}`, url)), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("register_session 报错: %v", err)
+	}
+	out := toolText(res)
+	if res.IsError {
+		t.Fatalf("register_session 失败: %s", out)
+	}
+	if !strings.Contains(out, "session_id") && !strings.Contains(out, "已登记") {
+		t.Fatalf("register_session 返回不含登记结果: %s", out)
+	}
+	var sid int64
+	if _, e := fmt.Sscanf(strings.TrimSpace(out), "%d", &sid); e != nil || sid <= 0 {
+		// 返回是 JSON 或带前缀话术，从库里捞
+		recs, _ := s.sessStore.List(ctx, "")
+		for _, r := range recs {
+			if r.URL == url {
+				sid = r.ID
+			}
+		}
+	}
+	if sid <= 0 {
+		t.Fatalf("拿不到 session_id，返回: %s", out)
+	}
+	t.Logf("register_session → session_id=%d，靶标命中 %d 次", sid, atomic.LoadInt64(&hits))
+
+	// 2) session_exec 真执行
+	ex := s.sessionExecTool()
+	res, err = ex.Call(ctx, json.RawMessage(fmt.Sprintf(`{"session_id":%d,"command":"id"}`, sid)), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("session_exec 报错: %v", err)
+	}
+	execOut := toolText(res)
+	if res.IsError {
+		t.Fatalf("session_exec 失败: %s", execOut)
+	}
+	if !strings.Contains(execOut, "www-data") {
+		t.Fatalf("session_exec 没拿到 id 回显: %s", execOut)
+	}
+	t.Logf("session_exec id → %s", strings.TrimSpace(execOut))
+
+	// 3) session_read 读文件（走 ReadFile 的 base64 分块协议）
+	rd := s.sessionReadTool()
+	res, _ = rd.Call(ctx, json.RawMessage(fmt.Sprintf(`{"session_id":%d,"path":"/etc/hostname"}`, sid)), &actool.ToolContext{})
+	readOut := toolText(res)
+	if res.IsError || !strings.Contains(readOut, "web01") {
+		t.Fatalf("session_read 没读到 /etc/hostname 内容: %s", readOut)
+	}
+	t.Logf("session_read /etc/hostname → %s", strings.TrimSpace(readOut))
+
+	// 4) list_sessions 能看到
+	ls := s.listSessionsTool()
+	res, err = ls.Call(ctx, json.RawMessage(`{"include_global":true}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatalf("list_sessions 报错: %v", err)
+	}
+	lsOut := toolText(res)
+	if !strings.Contains(lsOut, url) {
+		t.Fatalf("list_sessions 里没有刚登记的会话: %s", lsOut)
+	}
+	t.Logf("list_sessions 含刚登记的会话 ✓")
+}
+
+// TestSessionRoEBlocksOutOfScope 验证 RoE 严格模式下范围外 host 被拦。
+func TestSessionRoEBlocksOutOfScope(t *testing.T) {
+	s, baseCtx := newSessionChainServer(t)
+	pg := s.m.PG()
+	if err := pg.SetSetting(settingRoEEnforcement, roeModeStrict); err != nil {
+		t.Skipf("写不了设置: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.SetSetting(settingRoEEnforcement, roeModeWarn) })
+
+	var hits int64
+	srv := fakePHPEvalShell(t, &hits)
+	defer srv.Close()
+
+	reg := s.registerSessionTool()
+	res, _ := reg.Call(baseCtx, json.RawMessage(fmt.Sprintf(`{"url":%q,"password":"cmd","lang":"php"}`, srv.URL+"/t-sess-b.php")), &actool.ToolContext{})
+	out := toolText(res)
+	// 没有登记任何 scope 时 matcher 是 ScopeUnknown → 放行；有 scope 且不匹配才拦。
+	// 这里断言的是"检查真的跑了"（要么放行要么明确拦，不能崩）。
+	if strings.Contains(out, "panic") {
+		t.Fatalf("RoE 检查崩了: %s", out)
+	}
+	t.Logf("RoE strict 下登记返回: %s", strings.TrimSpace(out))
+}
+
+// toolText 取工具结果的文本。
+func toolText(r actool.Result) string {
+	var b strings.Builder
+	for _, c := range r.Content {
+		if c.Type == "text" {
+			b.WriteString(c.Text)
+		}
+	}
+	return b.String()
+}

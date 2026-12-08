@@ -1390,9 +1390,62 @@ type factItem struct {
 	Summary    string            `json:"summary"`
 	Detail     string            `json:"detail"`
 	Evidence   string            `json:"evidence"`   // 一行关键证据（命令+关键输出行），支撑结论、便于事后核对
-	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
+	Confidence string            `json:"confidence"` // observed（直接看到）| inferred（据现象推断）| confirmed（经复核坐实）
 	IntentID   json.RawMessage   `json:"intent_id"`
 	AssetIDs   []json.RawMessage `json:"asset_ids"`
+}
+
+// fact 可信度三档（复盘 R3：自研工具的阴性结论"445 被封死"曾被当成铁案事实，
+// planner 在错误事实上空转数轮）。inferred 与 confirmed 必须和直接观察区分开。
+const (
+	FactConfidenceObserved  = "observed"  // 输出里直接看到的证据（默认）
+	FactConfidenceInferred  = "inferred"  // 推断/间接证据/自研工具阴性结论
+	FactConfidenceConfirmed = "confirmed" // 经复核/成熟工具验证坐实
+)
+
+// normalizeFactConfidence 把模型自报的 confidence 规范到三档：空/未识别 → observed（默认档）。
+func normalizeFactConfidence(c string) string {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case FactConfidenceInferred:
+		return FactConfidenceInferred
+	case FactConfidenceConfirmed:
+		return FactConfidenceConfirmed
+	default:
+		return FactConfidenceObserved
+	}
+}
+
+// negativeConclusionPatterns 阴性结论的保守关键词检测（中英文）。宁误伤（多标 inferred）
+// 勿漏判：命中即强制 observed→inferred，需成熟工具复核后才能经 confirm_fact 升 confirmed。
+var negativeConclusionPatterns = []string{
+	"不可用", "被封", "无响应", "不存在", "不支持",
+	"not supported", "blocked", "unreachable", "no response", "filtered",
+}
+
+// isNegativeConclusion 判断文本（summary+detail）是否是"X 不可用/被封/不存在"类阴性结论。
+func isNegativeConclusion(text string) bool {
+	s := strings.ToLower(text)
+	for _, p := range negativeConclusionPatterns {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// factDowngradeNote 阴性结论被自动降级时在工具返回里告知模型的话术。
+const factDowngradeNote = "阴性结论已标 inferred（不可直接当铁案事实）；用成熟工具/直接证据复核后可调 confirm_fact 升级为 confirmed。"
+
+// applyFactConfidence 决定一条事实最终落库的置信档，并返回是否发生了自动降级。
+//
+// 降级只在"自报 observed 但内容是阴性结论"时发生：模型把阴性结论标成 observed 是最
+// 常见的污染源，而模型自己标了 inferred 就无需再动。
+func applyFactConfidence(it factItem) (string, bool) {
+	c := normalizeFactConfidence(it.Confidence)
+	if c == FactConfidenceObserved && isNegativeConclusion(it.Summary+" "+it.Detail) {
+		return FactConfidenceInferred, true
+	}
+	return c, false
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
@@ -1465,7 +1518,11 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			downgraded := map[int]bool{}
 			for i, it := range items {
+				conf, dropped := applyFactConfidence(it)
+				it.Confidence = conf
+				downgraded[i] = dropped
 				id, err := t.recordOneFact(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
@@ -1478,13 +1535,67 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				msg := fmt.Sprintf("fact recorded: %d", ids[0])
+				if downgraded[0] {
+					msg += "\n" + factDowngradeNote
+				}
+				return actool.Text(msg), nil
 			}
 			out := map[string]any{"ids": ids}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
+			var notes []string
+			for i := range items {
+				if downgraded[i] {
+					notes = append(notes, strconv.Itoa(i))
+				}
+			}
+			if len(notes) > 0 {
+				out["downgraded"] = notes // 哪几条（按下标）被标成 inferred
+				out["note"] = factDowngradeNote
+			}
 			return jsonResult(out)
+		})
+}
+
+// confirmFact 把一条 inferred 事实升级为 confirmed（阴性结论自动降级的配套出口：
+// 结论被降级后，worker/planner 用成熟工具或直接证据复核坐实，再经本工具盖章）。
+// 带审计（confirmed_by/confirmed_at 落进 payload），fact 必须属于本任务。
+func (t *ToolSet) confirmFact() actool.CoreTool {
+	return writeTool("confirm_fact",
+		"把一条 inferred 事实升级为 confirmed。【只有当你已用成熟工具/直接证据复核过该结论】才能调用——例如 record_fact 的阴性结论被系统自动降级后，你用 nmap/nc/sqlmap 等成熟工具复测坐实，再调本工具。输入 fact_id（graph_overview/list_facts 里本任务的 fact 节点 id）。",
+		obj(map[string]any{
+			"fact_id": idp("要升级为 confirmed 的事实节点 id（必须属于本任务）"),
+		}),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				return actool.Errorf("confirm_fact 未启用: ExplorationStore 未初始化"), nil
+			}
+			var a struct {
+				FactID json.RawMessage `json:"fact_id"`
+			}
+			_ = json.Unmarshal(in, &a)
+			id := pid(a.FactID)
+			if id <= 0 {
+				return actool.Errorf("fact_id 必填"), nil
+			}
+			node, err := t.ts.GetNode(id)
+			if err != nil || node == nil || node.Kind != db.KindFact {
+				return actool.Errorf("fact_id 必须是本任务的事实节点（关联任务节点只读）"), nil
+			}
+			var p map[string]any
+			_ = json.Unmarshal(node.Payload, &p)
+			if prev, _ := p["confidence"].(string); prev == FactConfidenceConfirmed {
+				return actool.Text(fmt.Sprintf("fact %d 已是 confirmed，无需重复确认", id)), nil
+			}
+			if err := t.ts.ConfirmFact(id, t.worker); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if t.notify != nil {
+				t.notify() // 唤醒 planner：一条 inferred 事实被坐实，可能影响规划方向
+			}
+			return actool.Text(fmt.Sprintf("fact %d 已升级为 confirmed", id)), nil
 		})
 }
 

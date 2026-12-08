@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/session"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
@@ -53,7 +54,12 @@ type Server struct {
 	// 缓存，免得每次派发都读一遍库。
 	kbCuratorMu    sync.Mutex
 	kbCuratorFired map[int64]bool
-	jwtKey         []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// sessReg / sessStore 是立足点会话子系统（见 server/session.go）：
+	// 进程内会话注册表 + 落库访问层（secret AES-GCM，密钥由 jwtKey 派生）。
+	// nil = DB 未就绪，此时会话工具全部降级为提示。
+	sessReg   *session.Registry
+	sessStore *db.SessionStore
+	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
 	authLimit authLimiter
@@ -243,6 +249,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
+		s.initSessions()           // 立足点会话子系统：Registry + 启动恢复（DB 存活会话）
+		s.seedSessionTools()       // 会话工具 seed 进 tools 表（默认绑 worker/mainagent）
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}

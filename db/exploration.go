@@ -289,6 +289,34 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 	return nil
 }
 
+// ConfirmFact 把本 exploration 的一条 fact 节点 confidence 升级为 confirmed，并写入
+// 审计字段（confirmed_by / confirmed_at）。scoped 到 kind='fact'，不会误改 intent/goal。
+//
+// 为什么需要它：阴性结论（"端口被封死" / "该参数不可注入"）最容易被当成铁案事实，
+// 而它们恰恰是自研工具一次探测就下的判断。系统把它自动降级为 inferred 之后必须有
+// 一个出口 —— 用成熟工具（nmap / nc / sqlmap）复测坐实，再经本工具盖章。只有"降级"
+// 没有"盖章"，worker 的可靠结论就永远升不回来，规划者会一直把它当弱证据。
+func (s *ExplorationStore) ConfirmFact(id int64, origin string) error {
+	if origin == "" {
+		origin = "system"
+	}
+	audit, _ := json.Marshal(map[string]any{
+		"confidence":   "confirmed",
+		"confirmed_by": origin,
+		"confirmed_at": time.Now().UTC().Format(time.RFC3339),
+	})
+	// payload || $1::jsonb 合并而不是整体替换：detail/evidence 等已有字段必须留住。
+	// content_version 同步 bump，让已折叠的 digest 缓存体失效。
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload = payload || $1::jsonb, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3 AND kind='fact'`, string(audit), id, s.expID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("事实不存在")
+	}
+	return nil
+}
+
 // DeleteGoal hard-deletes a goal node; scoped to kind='goal' so it can never drop
 // an intent/fact by id. The edges (spawns) and anchors reference it with ON DELETE
 // CASCADE, so they go with it; activity.node_id is ON DELETE SET NULL. Returns an

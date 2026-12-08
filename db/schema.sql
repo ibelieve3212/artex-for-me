@@ -1471,3 +1471,53 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+
+-- =====================================================================
+-- 立足点会话（内网渗透期 1a）：sessions + webshell_commands
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sessions (
+    id                BIGSERIAL PRIMARY KEY,
+    kind              TEXT NOT NULL,           -- http_php/http_jsp/http_aspx/ssh/reverse(预留)
+    host_asset_id     BIGINT,                  -- webshell 登记为 endpoint 资产后的资产 id(可空)
+    url               TEXT NOT NULL DEFAULT '',
+    secret            TEXT NOT NULL DEFAULT '',
+    lang              TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'alive' CHECK(status IN ('alive','dead')),
+    created_by_task   BIGINT,
+    created_by_intent BIGINT,
+    last_beat         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
+CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(created_by_task);
+
+-- WebShell 管理（人工登记的马,见「WebShell 管理」页）：
+--   name/remark/method/cmd_param/encoding/target_os 是**非密**的连接模型与展示字段,放明文列
+--   （列表页要展示方式/编码/目标 OS,而列表投影按设计绝不回传 secret）;
+--   口令仍只存在于加密的 secret JSON 里（db/sessions.go 的 Create/Update 负责）。
+--   cmd_param 非空 = 传统双字段马（pass=<口令值>、<cmd_param>=<命令>）;为空 = 菜刀式单字段。
+--   encoding: auto|utf-8|gbk|gb18030（响应体解码,auto 时非 UTF-8 按 GB18030 兜底）。
+--   target_os: linux|windows（人工指定,优先于探测结论）。
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS name      TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS remark    TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS method    TEXT NOT NULL DEFAULT 'POST';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS cmd_param TEXT NOT NULL DEFAULT '';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS encoding  TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS target_os TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_sessions_kind ON sessions(kind);
+
+-- WebShell 命令历史（页面终端）：每次人工执行落一条，刷新/换设备后可回看与重跑。
+-- 输出在写入时截断（stdout 16KB / stderr 4KB），每个会话只保留最近 500 条（插入后裁剪）。
+-- 不记录 agent 的 session_exec，避免把自动化轨迹混进人工控制台历史。
+CREATE TABLE IF NOT EXISTS webshell_commands (
+    id          BIGSERIAL PRIMARY KEY,
+    session_id  BIGINT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    command     TEXT NOT NULL,
+    stdout      TEXT NOT NULL DEFAULT '',
+    stderr      TEXT NOT NULL DEFAULT '',
+    ms          INTEGER NOT NULL DEFAULT 0,
+    ok          BOOLEAN NOT NULL DEFAULT true,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ws_cmd_session ON webshell_commands(session_id, id DESC);
