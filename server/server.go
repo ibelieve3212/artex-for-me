@@ -59,6 +59,9 @@ type Server struct {
 	// nil = DB 未就绪，此时会话工具全部降级为提示。
 	sessReg   *session.Registry
 	sessStore *db.SessionStore
+	// credStore 是凭据台账访问层（见 server/credentials.go）：secret 同样
+	// AES-GCM 加密，但域标签与 sessions 不同，两边密文互不通用。
+	credStore *db.CredentialStore
 	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
@@ -255,6 +258,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 两者任一是 0 都意味着模型会拿到 unknown tool。
 		log.Printf("[session] 会话工具已装配 %d 个（registry=%v store=%v）",
 			len(s.sessionTools()), s.sessReg != nil, s.sessStore != nil)
+		s.initCredentials() // 凭据台账访问层（secret AES-GCM，与 sessions 不同域标签）
+		s.seedCredentialTools()
+		log.Printf("[credential] 凭据工具已装配 %d 个（store=%v）",
+			len(s.credentialTools()), s.credStore != nil)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}

@@ -1521,3 +1521,24 @@ CREATE TABLE IF NOT EXISTS webshell_commands (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_cmd_session ON webshell_commands(session_id, id DESC);
+
+-- =====================================================================
+-- K. 凭据台账（内网渗透期 2）
+-- =====================================================================
+-- 凭据是一等实体：从目标收割到的口令/哈希/票据/密钥登记成一行，后续横向
+-- （凭据复用）从这里取，而不是靠模型在上下文里记住。secret 用 AES-GCM 加密
+-- 落库，密钥由 jwt.key 域分离派生，与 sessions 的密钥互不通用。
+CREATE TABLE IF NOT EXISTS credentials (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL,
+    host_asset_id BIGINT,                  -- 凭据来源主机资产 id(可空)
+    username      TEXT NOT NULL DEFAULT '',
+    cred_type     TEXT NOT NULL CHECK(cred_type IN
+        ('password','hash_nt','hash_lm','hash_sha1','ticket','ssh_key','token')),
+    secret        TEXT NOT NULL DEFAULT '', -- gcm1:<base64> 密文
+    domain        TEXT NOT NULL DEFAULT '', -- 域(如 CORP / corp.local),空=本地账号
+    source        TEXT NOT NULL DEFAULT '', -- 来源描述(如 "sqli dump users 表")
+    verified      BOOLEAN NOT NULL DEFAULT false, -- 已实测可登录
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_credentials_task ON credentials(task_id);

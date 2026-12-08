@@ -46,6 +46,8 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	// 立足点会话工具同理：seed 进 tools 表只是登记，运行时必须经这里注入，
 	// 否则会话里调用就是 unknown tool —— 而且只有真跑一次才看得出来。
 	tools = append(tools, s.sessionTools()...)
+	// 凭据工具同理：seed 进表只是登记，运行时必须经这里注入。
+	tools = append(tools, s.credentialTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
