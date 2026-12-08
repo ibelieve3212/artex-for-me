@@ -291,5 +291,11 @@ func (s *Server) finishCheck(id int64, status, reason string) {
 	if err := s.m.pg.FinishFindingCheck(id, status, reason); err != nil {
 		// Surface failure to the conversation runner rather than inventing a result.
 		log.Printf("[check %d] finish: %v", id, err)
+		return
 	}
+	// 验证结论落库之后再决定要不要让入库员沉淀 —— 必须 verified 才算数。
+	// 放在这里而不是 on_finding 触发器里：on_finding 在「发现漏洞」那一刻就
+	// 触发，那时还没验证，入的是误报。知识库是长期复用的弹药，塞假 POC 比
+	// 塞不进去更糯。
+	s.maybeDispatchKBCurator(id)
 }

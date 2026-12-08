@@ -47,8 +47,13 @@ type Server struct {
 	skillDir string // root directory for skill subdirectories
 	// kb 是跨靶标知识库客户端（nil = 未配置/已关闭）。为 nil 时 /api/kb/* 与
 	// /api/cve/* 返回明确提示、agent 的 kb_* 工具降级为空，不会把一次运行搞挂。
-	kb     *kb.Client
-	jwtKey []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	kb *kb.Client
+	// kbCuratorMu / kbCuratorFired 是「已验漏洞只派一次入库员」的去重集合。
+	// 权威副本在 settings.kb_curator_fired_findings（跨重启），这里只是进程内
+	// 缓存，免得每次派发都读一遍库。
+	kbCuratorMu    sync.Mutex
+	kbCuratorFired map[int64]bool
+	jwtKey         []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
 	authLimit authLimiter

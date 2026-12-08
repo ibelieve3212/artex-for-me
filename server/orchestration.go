@@ -506,6 +506,12 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
+	// 「入库员」agent：验证通过后把 POC 沉淀进知识库（见 kb_curator_auto.go）。
+	// 补绑 kb_search 是因为老库里该行的 agents 列表是更早一次 seed 写死的，
+	// 不含 kb_curator —— 入库员会有 kb_get/kb_add 却缺 kb_search，查重只能逐个
+	// key 去猜（漏查很常见）。
+	s.seedKBCuratorAgent()
+	s.fixKBCuratorToolBinding()
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
