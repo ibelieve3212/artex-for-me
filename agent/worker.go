@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
@@ -290,7 +291,9 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + armorBlock("worker")
+	// WorkerMetaRules 是 L2 meta 铁律的 worker 版（6 条，只保留观测真伪 + 卡住自检）。
+	// 静态常量，与 armorBlock 同为代码固定尾。
+	return body + workerTrafficBlock(caCert != "") + chainskel.WorkerMetaRules + workerArtifactSpec(runDir) + armorBlock("worker")
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -399,6 +402,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
+	// L3 反问决策骨架：按意图 chain_tags 注入对应类别的「场景→判据→转向」骨架；
+	// 没有合法 tags 时回退 summary 关键词匹配，匹配不中或骨架缺失静默不注入。
+	sysBody += chainskel.ForIntent(intent.Payload)
+	// L4 原文指引：命中类别时追加一行静态路径，告诉 worker 完整原文可 Read 的位置。
+	// 类别解析与上面同一套（intentCats），不匹配同样静默。
+	sysBody += chainskel.RefsGuideForIntent(intent.Payload)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {

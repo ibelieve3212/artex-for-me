@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
@@ -342,8 +343,11 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	// 蜜罐处置纪律是代码固定尾，与 artifactSpec 同级追加，不被 DB 正文覆盖。
-	return body + artifactSpec(workDir) + plannerHoneypotRules
+	// 以下都是代码固定尾，与 artifactSpec 同级追加，不被 DB 正文覆盖：
+	//   chainskel.PlannerMetaRules —— L2 meta 铁律（13 条反问纪律）
+	//   plannerHoneypotRules       —— 蜜罐处置纪律
+	// 不含每轮变量，跨轮缓存命中率不受影响。
+	return body + artifactSpec(workDir) + chainskel.PlannerMetaRules + plannerHoneypotRules
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
