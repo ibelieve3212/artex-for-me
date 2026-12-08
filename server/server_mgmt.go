@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
@@ -721,11 +722,30 @@ func (s *Server) pgPreviewSystem(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = decode(r, &body)
 
-	full := agent.PreviewSystemPrompt(a.Key, body.Goal, s.skillDir, r.URL.Query().Get("work_dir"))
+	full := agent.PreviewSystemPrompt(a.Key, body.Goal, s.skillDir, r.URL.Query().Get("work_dir"),
+		chainTagsParam(r))
 	writeJSON(w, 200, map[string]any{
 		"system": full,
 		"length": len(full),
 	})
+}
+
+// chainTagsParam 解析预览接口的 chain_tags：逗号分隔或重复参数都收，
+// 交给 chainskel.NormalizeChainTags 去重与归一（和 add_intent 落库同一条规范化）。
+// 非法值不在这里报错：预览是只读工具，静默丢掉未知类别比 400 更有用。
+func chainTagsParam(r *http.Request) []string {
+	var raw []string
+	for _, v := range r.URL.Query()["chain_tags"] {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				raw = append(raw, p)
+			}
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	return chainskel.NormalizeChainTags(raw)
 }
 
 func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {

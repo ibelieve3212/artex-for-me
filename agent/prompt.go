@@ -2,8 +2,12 @@ package agent
 
 import (
 	"bytes"
+	"encoding/json"
+	"strings"
 	"text/template"
 	"time"
+
+	"github.com/Autumn-27/artex/agent/chainskel"
 )
 
 // PromptOverride, if set, returns the stored system-prompt template for an agent
@@ -70,8 +74,14 @@ func renderTmpl(tmpl string, vars any) (string, error) {
 // 正文 + artifactSpec + meta 铁律 + 蜜罐纪律 + 破甲预设 拼起来的结果。
 // 运维问「那段纪律到底进没进去」时，只看 DB 看不到；看源码又要跟着改动走。
 //
+// chainTags 只对 worker 有意义：真实运行时 worker 的系统提示尾巴上还挂着
+// chainskel 的 L3 骨架和 L4 原文指引（见 worker.go 的 runIntent），这两段的
+// 内容取决于意图的 chain_tags。不把 tags 传进来的话，预览永远看不到它们——
+// 于是这个接口对「骨架到底进去没有」这个问题恰好答不出来，而它存在的全部
+// 意义就是回答这类问题。
+//
 // 只读，不调模型。goal 为空时用占位串，模板照常渲染。
-func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string) string {
+func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string, chainTags []string) string {
 	if goal == "" {
 		goal = "（预览：未指定目标）"
 	}
@@ -79,7 +89,22 @@ func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string) string {
 	case "planner":
 		return plannerSystem(goal, dataDir, workDir)
 	case "worker":
-		return workerSystem("", "", dataDir, workDir)
+		sys := workerSystem("", "", dataDir, workDir)
+		// 拿 tags 仿一份意图 payload，走的是和运行时同一条链路
+		// （chainskel.ForIntent / RefsGuideForIntent 只看 payload 里的
+		// chain_tags 与 summary），所以预览拼接顺序必须与 worker.go 一致：
+		// 意图块 → 骨架 → 原文指引。
+		if len(chainTags) > 0 {
+			payload, _ := json.Marshal(map[string]any{
+				"summary":    "（预览：按 chain_tags 注入骨架）",
+				"chain_tags": chainTags,
+			})
+			sys += "\n\n（预览）意图块：summary=预览，chain_tags=" +
+				strings.Join(chainTags, ",") + "\n"
+			sys += chainskel.ForIntent(payload)
+			sys += chainskel.RefsGuideForIntent(payload)
+		}
+		return sys
 	}
 	// 其余（auto/pentest/reporter/自定义）走通用助手形态。
 	return chatSystem(agentKey, dataDir, workDir)
