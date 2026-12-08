@@ -504,6 +504,40 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"
+	if c.AgentKey == db.FindingVerifierAgentKey {
+		finishStatus, finishReason = "failed", "验证未能启动"
+		// Read without the run cancellation so an immediate stop still seals pending.
+		ck, err := s.m.pg.FindingCheckForConversation(context.Background(), c.ID)
+		if err != nil {
+			// The sealing defer below needs ck.ID, which we do not have here. Seal by
+			// conversation instead, otherwise the row stays 'pending' forever and its
+			// active-occupancy index blocks every later verification of this finding.
+			log.Printf("[conv %d] load check: %v", c.ID, err)
+			if err := s.m.pg.FailPendingCheckForConversation(c.ID, "验证状态读取失败，请重新发起"); err != nil {
+				log.Printf("[conv %d] seal check: %v", c.ID, err)
+			}
+			return
+		}
+		if ck != nil && ck.Status == "pending" {
+			defer func() {
+				if ctx.Err() != nil {
+					finishStatus, finishReason = "stopped", "验证已停止或服务已关闭"
+				}
+				s.finishCheck(ck.ID, finishStatus, finishReason)
+			}()
+			if ctx.Err() != nil {
+				return
+			}
+			started, err := s.m.pg.StartFindingCheck(ctx, ck.ID)
+			if err != nil {
+				finishReason = err.Error()
+				return
+			}
+			if !started {
+				return
+			}
+		}
+	}
 	if c.AgentKey == db.FindingRetestAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)

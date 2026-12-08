@@ -368,6 +368,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
+	// 只封「没有会话可续」的残留验证行，带会话的由 runConversationTurn 续跑。
+	if err := pg.RecoverFindingChecks(); err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("recover finding checks: %w", err)
+	}
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)
 	}

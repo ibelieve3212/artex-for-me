@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
@@ -549,6 +550,14 @@ type steerHooks struct {
 	limit int
 	// label 形如 "worker-1 · #42"，只用于日志。
 	label string
+	// det 是同质响应停滞检测器：PostToolUse 喂入每步 tool_result，判定
+	// 「信息梯度为零」后经 PreToolUse drain 注入转向指令。指针，且有意建在
+	// model_error 重跑循环之外——一条意图的触发额度（冷却/上限）跨重跑共享，
+	// 重跑一轮不清零。nil = 关闭。
+	det *agent.StuckDetector
+	// onStuck 在检测器触发时回调（写 system activity + hint 挂探索图，让 planner
+	// 感知）。nil = 只注入、不留痕。
+	onStuck func(ev *agent.StuckEvent)
 }
 
 // 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
@@ -586,9 +595,21 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if msg, ok := h.drain(); ok {
-		return true, "【规划者实时纠偏】" + msg +
-			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+	// drain 可能为 nil（planner / main agent 没有实时纠偏队列）。nil func 调用会
+	// panic，所以必须先判空——空转续跑与纠偏是两件事，不能因为没接纠偏就整个
+	// hook 不可用。
+	if h.drain != nil {
+		if msg, ok := h.drain(); ok {
+			return true, "【规划者实时纠偏】" + msg +
+				"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+		}
+	}
+	// 停滞检测的干预消息排在规划者纠偏之后：都是「先别动手、听完再说」，
+	// 规划者的指令优先级更高。消息自带完整上下文（签名/次数/未执行说明）。
+	if h.det != nil {
+		if msg, ok := h.det.Drain(); ok {
+			return true, msg, nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -597,6 +618,17 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	// 每步 tool_result 先喂停滞检测器（纯函数，~0 成本）；触发时注入消息已由
+	// 检测器排入 pending（下一次 PreToolUse drain），这里只负责留痕回调。
+	if h.det != nil {
+		if ev := h.det.Observe(name, string(result), isErr); ev != nil {
+			log.Printf("[work %s] 停滞检测触发(%s,连续 %d 次,签名 %s,第 %d 次)",
+				h.label, ev.Kind, ev.Count, ev.Signature, ev.N)
+			if h.onStuck != nil {
+				h.onStuck(ev)
+			}
+		}
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -1063,6 +1095,28 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  label,
+	}
+	// 停滞检测器建在 model_error 重跑循环之外：一条意图的触发额度（冷却/上限）
+	// 跨重跑共享，重跑一轮不该把额度清零重来。
+	hooks.det = agent.NewStuckDetector(agent.DefaultStuckConfig())
+	// 触发时附上类别化转向建议（按意图 chain_tags 从骨架抽「转向」条目；
+	// 无匹配则为空，维持通用措辞）。一次性算好，整条意图不变。
+	hooks.det.PivotHint = chainskel.PivotHintsForIntent(intent.Payload, 3)
+	// 触发留两道痕，让 planner 感知（TriggerEvent 没有 system 类事件，
+	// hint 节点是现有结构里进 planner 视野的通道）：
+	//  1) system activity —— 进 worker trace，get_worker_output 可看
+	//  2) hint 节点挂探索图 —— planner 每轮 graph overview 必读 hints
+	hooks.onStuck = func(ev *agent.StuckEvent) {
+		taskEmit(db.Activity{Kind: "system", Tool: ev.Tool,
+			Summary: fmt.Sprintf("停滞检测:连续 %d 次同质响应(%s,签名 %s)", ev.Count, ev.Kind, ev.Signature),
+			Detail:  agent.StuckIntervention(*ev)})
+		if t.Store != nil {
+			if _, err := t.Store.AddNode(db.KindHint, map[string]any{"text": fmt.Sprintf(
+				"【停滞检测】意图 #%d 的 worker 连续 %d 次同质/相似失败响应(签名 %s,工具 %s),信息梯度为零,平台已注入转向指令(第 %d 次)。规划时请避开同轴方向(换参数/信道/漏洞类/入口),或确认该方向已榨干再收尾。",
+				iid, ev.Count, ev.Signature, ev.Tool, ev.N)}, 0, "active", "system", nil); err != nil {
+				log.Printf("[work %s] 停滞检测 hint 写图失败: %v", label, err)
+			}
+		}
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

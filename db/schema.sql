@@ -1162,6 +1162,45 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     finished_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
+-- 反证验证管线：finding_checks 是「验证(出生证)/复测(年检)」的统一表。
+-- 本期只开 kind='verify'（复测仍走 finding_retests，不迁移）。与 finding_retests
+-- 的关键差别是 verdict 三选一——verified 真漏洞 / false_positive 误报 /
+-- inconclusive 无法确认（留人工）。inconclusive 的存在是刻意的：目标不可达、
+-- 缺登录态、被 WAF 挡住时，「一次请求失败」不能算误报，也不能算确认。
+CREATE TABLE IF NOT EXISTS finding_checks (
+    id BIGSERIAL PRIMARY KEY,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'verify' CHECK (kind IN ('verify','retest')),
+    conversation_id BIGINT UNIQUE REFERENCES conversations(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','completed','failed','stopped')),
+    verdict TEXT NOT NULL DEFAULT '' CHECK (verdict IN ('','verified','false_positive','inconclusive')),
+    -- 创建时冻结的 finding + 资产 + 约束快照，agent 经工具读取；之后证据变了也不影响本轮判定。
+    snapshot JSONB NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_finding_checks_history ON finding_checks(finding_id, id DESC);
+-- 一个 finding 同时只允许一个活跃验证（与 finding_retests 的活跃占用同构）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_checks_active ON finding_checks(finding_id)
+    WHERE status IN ('pending','running');
+
+-- 删除会话保留验证记录，同时解除尚未结束的验证占用——否则那条 pending/running
+-- 行会永远占着上面的活跃唯一索引，该 finding 再也发不起验证。
+CREATE OR REPLACE FUNCTION stop_deleted_conversation_check() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE finding_checks SET status='stopped', error='验证会话已删除', finished_at=now()
+    WHERE conversation_id=OLD.id AND status IN ('pending','running');
+    RETURN OLD;
+END;
+$$;
+DROP TRIGGER IF EXISTS trg_conversation_check_delete ON conversations;
+CREATE TRIGGER trg_conversation_check_delete BEFORE DELETE ON conversations
+    FOR EACH ROW EXECUTE PROCEDURE stop_deleted_conversation_check();
+
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
 
