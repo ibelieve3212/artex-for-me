@@ -233,3 +233,20 @@ func TestFindingCheckToolsSeeded(t *testing.T) {
 		}
 	}
 }
+
+func TestFindingCheckToolsAreHostInjected(t *testing.T) {
+	// 回归：工具 seed 进 tools 表只是登记，运行时还必须经 hostTools 注入。
+	// 漏这一步的表现是会话里调用得到 `unknown tool "record_finding_check_result"`
+	// —— 而且只有真跑一次会话才看得出来，单测全绿也照样漏。
+	s, _ := newCheckServer(t)
+	got, _ := s.hostTools()
+	names := map[string]bool{}
+	for _, tl := range got {
+		names[tl.Name()] = true
+	}
+	for _, want := range []string{"get_finding_check_context", "record_finding_check_result"} {
+		if !names[want] {
+			t.Fatalf("hostTools 未注入 %s（会话里会 unknown tool）", want)
+		}
+	}
+}
