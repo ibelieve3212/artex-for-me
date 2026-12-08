@@ -304,13 +304,13 @@ func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 // workerIntranetDiscipline 是内网期追加进 worker 正文的纪律段落（可编辑，随
 // "worker.intranet" 种子入库，见 promptcatalog.go）。
 //
-// 与上游的差别：上游这段里还有「隧道进出」（tunnel_deploy 四件套）。主仓库的
-// 隧道族尚未移植，写进去会让 agent 调一个不存在的工具、拿到 unknown tool，
-// 所以这里只留会话族能支撑的部分。隧道族落地时把那一句加回来，同时加
-// tunnel_deploy 到工具集——两边必须同改。
+// 隧道那句依赖 tunnel_deploy 四件套（隧道族已移植，见 server/tunnel.go）：
+// 提示词点名一个工具，工具集里就必须真有它，否则模型拿到的是 unknown tool。
+// 两边的联动由 TestIntranetToolsExistInWorkerTools 钉住。
 const workerIntranetDiscipline = `**内网期纪律**（本任务已有立足点，处于内网横向阶段）：
 - **被动优先**：新方向先用 session_recon 只读命令包（网卡/路由/邻居/hosts/监听）拿信息，被动不够再考虑主动慢扫（另过 guard 审批）。
 - **新网段先审批**：初始 scope 通常只有立足点主机；侦察发现的新网段一律先登记 pending_scope 等人工审批，批准前不得对其主动探测/发包。
+- **隧道进出**：要主动扫内网、跑工具、拉大文件时先 tunnel_deploy 建反向 socks5（目标能出网用 adapter=chisel，不出网用 adapter=suo5），拿到 socks 地址后经它访问内网；隧道是长寿命受管资源，用完必须 tunnel_teardown 回收。只读看信息走 session_recon 就够，不必为每条命令建隧道。
 - **动静控制**：经会话执行的命令注意 OPSEC（目标侧日志/进程/网络留痕），避免大批量高噪声动作。`
 
 // workerIntranetDefaultTmpl 是 "worker.intranet" 变体的内置可编辑正文（段 [A]）=
@@ -322,12 +322,12 @@ const workerIntranetDefaultTmpl = workerDefaultTmpl + `
 // workerIntranetRules 是内网期的代码固定尾（不可被 DB 正文覆盖）：与
 // untrustedDataRule 等同级的红线提醒，保证编辑正文也删不掉内网纪律。
 //
-// 隧道那段同样因隧道族未移植而略，理由同 workerIntranetDiscipline 的注释。
 const workerIntranetRules = `
 
 **内网红线（不可编辑）**：授权边缘以 task_scope 为准——scope 外网段只在人工批准（pending_scope → 扩 scope）后才可触碰；被动侦察优先、注意动静控制。
 **会话发现**：调用 session_exec / session_read / session_write / session_recon 前若不知道 session_id，先调 list_sessions（默认含本任务会话与全局人工会话）；已在台账里的马不要再用 Bash 重拼协议去连。
-**safe_mode 目标**：session_exec 返回“目标禁止 shell 命令执行”时不要硬试，改用 session_eval 跑 PHP 代码（读文件/查版本/配置/列目录）。`
+**safe_mode 目标**：session_exec 返回“目标禁止 shell 命令执行”时不要硬试，改用 session_eval 跑 PHP 代码（读文件/查版本/配置/列目录）。
+**隧道台账**：tunnel_deploy 前先用 tunnel_probe 确认目标出网能力（adapter=auto 会自动探，但先看结论能省一次失败回滚）；tunnel_list 查当前活隧道，同一目标不要重复建；隧道状态是 alive 才可用，error 状态的按 deploy_params 重拉或 teardown 后重建。`
 
 // workerShellOpportunityRule 是代码固定的「落马优先」纪律：
 //

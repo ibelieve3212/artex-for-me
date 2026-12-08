@@ -745,10 +745,23 @@ func sessionToolKeys(tools []actool.CoreTool) []string {
 // 的会话」，不看有没有真的在扫内网 —— 有了立足点才有内网可谈，而把它做成
 // 「检测到内网流量才切」会让正文在关键时刻刚出现，模型已经按基础正文走完了。
 //
-// 上游这里还看隧道台账（tunnels 表）；主仓库的隧道族尚未移植，等它落地时
-// 在这里补一段 tunnels 判断，提示词里的「隧道进出」那句同步加回。
+// 判据两条，命中任一即内网期：本任务有存活隧道（tunnels 表），或本任务有存活
+// 立足点会话。隧道也算，是因为隧道本身就是「已经进了内网」的证据 —— 有隧道
+// 但会话恰好刚死时，正文不该退回基础版。
 func (s *Server) taskIntranet(taskID int64) bool {
-	if taskID <= 0 || s.sessStore == nil {
+	if taskID <= 0 {
+		return false
+	}
+	if s.tunnels != nil {
+		if recs, err := s.tunnels.TaskRecords(s.ctx, taskID); err == nil {
+			for _, r := range recs {
+				if r.State == db.TunnelAlive {
+					return true
+				}
+			}
+		}
+	}
+	if s.sessStore == nil {
 		return false
 	}
 	ok, err := s.sessStore.HasAliveForTask(s.ctx, taskID)

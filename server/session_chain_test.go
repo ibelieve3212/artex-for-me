@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/tunnel"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -451,5 +454,89 @@ func TestTaskIntranetIgnoresUndecryptableRows(t *testing.T) {
 	// 顺带确认：List 确实会被坏行带崩（这是我们绕开它的理由，也是别处要小心的坑）
 	if _, err := s.sessStore.List(context.Background(), db.SessionAlive); err == nil {
 		t.Log("List 这次没报错：坏行的密文恰好解开或格式被容忍，不影响上面的断言")
+	}
+}
+
+// TestTunnelAndStageToolsInjectedIntoHostTools 钉住武器库工具真的进了运行时工具集。
+//
+// 「seed 进 tools 表 ≠ 会话里能调」这个错已经犯过三次（findingCheckTools /
+// sessionTools / confirmFact）：表里有、绑定也对，但 hostTools() 漏了 append，
+// 模型调就是 unknown tool，而且只有真跑一次才看得出来。这里直接断言
+// hostTools() 的返回值，不查表。
+//
+// 同时断言内网纪律里点名的每个工具都能被 worker 真正调到 —— 提示词和工具集
+// 必须同改，否则就是叫模型用一个不存在的工具。
+func TestTunnelAndStageToolsInjectedIntoHostTools(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	tools, _ := s.hostTools()
+	have := map[string]bool{}
+	for _, tl := range tools {
+		have[tl.Name()] = true
+	}
+	// stage_share 与隧道四件套必须注入（隧道 manager 为 nil 时隧道工具不出现，
+	// 所以这里只断言 stage_share；隧道那条在下面单独按 manager 状态判）
+	if !have["stage_share"] {
+		t.Error("hostTools 里没有 stage_share —— seed 进表了但运行时注入漏了")
+	}
+	// 内网纪律点名的会话族工具（回归：这三条是提示词的地基）
+	for _, name := range []string{
+		"register_session", "session_exec", "session_read",
+		"session_write", "session_eval", "session_recon", "list_sessions",
+	} {
+		if !have[name] {
+			t.Errorf("hostTools 里没有 %s —— 内网纪律点名了它", name)
+		}
+	}
+	// 隧道族：manager 就绪时必须四个都在
+	if s.tunnels != nil {
+		for _, name := range []string{"tunnel_probe", "tunnel_deploy", "tunnel_list", "tunnel_teardown"} {
+			if !have[name] {
+				t.Errorf("隧道 manager 已就绪，但 hostTools 里没有 %s", name)
+			}
+		}
+	} else {
+		t.Log("隧道 manager 未就绪（chisel/suo5 二进制缺失或 DB 未就绪），跳过隧道工具断言")
+	}
+}
+
+// TestTunnelToolsAppearWhenManagerReady 钉住隧道四件套的注入条件。
+//
+// 上面的测试在二进制缺失时跳过隧道断言，这条补上另一半：manager 就绪时
+// 四个工具必须全在 hostTools 里。用一个假的 chisel 路径就能把 manager 拉起来
+// ——NewManager 只校验路径可读，不执行。
+func TestTunnelToolsAppearWhenManagerReady(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	if s.sessReg == nil {
+		t.Fatal("会话注册表未初始化")
+	}
+	// 造一个假的 chisel 可执行文件：NewManager 只做可读性校验 + sha256
+	fake := filepath.Join(t.TempDir(), "chisel")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := tunnel.NewManager(tunnel.Options{
+		Store:      db.NewTunnelStore(s.m.pg),
+		Sessions:   s.sessReg,
+		ChiselPath: fake,
+		DataDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("构造隧道 manager 失败: %v", err)
+	}
+	s.tunnels = mgr
+	t.Cleanup(func() { s.tunnels = nil })
+
+	if got := len(s.tunnelTools()); got != 4 {
+		t.Fatalf("隧道工具应为 4 个，实际 %d 个", got)
+	}
+	tools, _ := s.hostTools()
+	have := map[string]bool{}
+	for _, tl := range tools {
+		have[tl.Name()] = true
+	}
+	for _, name := range []string{"tunnel_probe", "tunnel_deploy", "tunnel_list", "tunnel_teardown"} {
+		if !have[name] {
+			t.Errorf("manager 已就绪，但 hostTools 里没有 %s", name)
+		}
 	}
 }

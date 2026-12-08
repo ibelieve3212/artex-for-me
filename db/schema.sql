@@ -1549,3 +1549,28 @@ CREATE INDEX IF NOT EXISTS idx_credentials_task ON credentials(task_id);
 -- 不带任何绑定。约束不放宽这条种子就插不进去，内网纪律段落也无处编辑。
 ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_key_check;
 ALTER TABLE agents ADD CONSTRAINT agents_key_check CHECK (key ~ '^[a-z][a-z0-9_.]*$');
+
+-- ============================================================ 隧道族
+-- 内网穿透的受管资源台账：经立足点会话建反向 socks5 / 单端口转发。
+-- 隧道是长寿命资源，必须落库才能跨进程重启对账与回收；deploy_params 存完整
+-- 部署参数（含 auth/server_pid/stage_token/远端路径），重拉全靠它。
+CREATE TABLE IF NOT EXISTS tunnels (
+    id             BIGSERIAL PRIMARY KEY,
+    task_id        BIGINT NOT NULL DEFAULT 0,   -- 归属任务(受管资源原则)
+    kind           TEXT NOT NULL CHECK(kind IN ('socks','portfwd')),
+    adapter        TEXT NOT NULL DEFAULT 'chisel',
+    listen_host    TEXT NOT NULL DEFAULT '',    -- 平台侧 chisel server 绑定地址
+    listen_port    INT  NOT NULL DEFAULT 0,     -- 平台侧 chisel server 端口(目标回连口)
+    target_host    TEXT NOT NULL DEFAULT '',    -- portfwd:经隧道访问的内网目标
+    target_port    INT  NOT NULL DEFAULT 0,
+    via_session_id BIGINT NOT NULL DEFAULT 0,   -- 经哪个立足点会话部署
+    remote_pid     INT  NOT NULL DEFAULT 0,     -- 目标侧 chisel client pid
+    deploy_params  JSONB NOT NULL DEFAULT '{}', -- 完整部署参数(含 auth/server_pid/stage_token/远端路径),重拉全靠它
+    state          TEXT NOT NULL DEFAULT 'deploying'
+                   CHECK(state IN ('deploying','alive','error','stopped')),
+    last_check     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    error          TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_tunnels_task ON tunnels(task_id);
+CREATE INDEX IF NOT EXISTS idx_tunnels_state ON tunnels(state);

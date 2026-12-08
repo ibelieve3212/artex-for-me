@@ -48,6 +48,11 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.sessionTools()...)
 	// 凭据工具同理：seed 进表只是登记，运行时必须经这里注入。
 	tools = append(tools, s.credentialTools()...)
+	// 武器库：受管文件投递 + 隧道四件套。同样是 seed≠能调，必须在这里注入。
+	// 隧道族在 s.tunnels == nil（二进制缺失）时返回空集，工具就不出现。
+	tools = append(tools, s.stageTools()...)
+	tools = append(tools, s.tunnelTools()...)
+	tools = append(tools, s.reverseTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {

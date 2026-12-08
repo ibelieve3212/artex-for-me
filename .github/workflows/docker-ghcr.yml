@@ -65,13 +65,46 @@ jobs:
             -ldflags "-s -w -X main.version=${{ github.sha }}" \
             -o dist/${{ matrix.arch }}/artex ./cmd/artex
           ls -lh dist/${{ matrix.arch }}/artex
+      # 隧道族二进制：chisel（目标能 TCP 出网）与 suo5（目标不出网，走 HTTP 隧道）。
+      # 两者都是纯 Go，交叉编译与 artex 同法。版本钉死在这里，升级要显式改
+      # —— 隧道是长寿命受管资源，二进制静默换版本会让「昨天能建的隧道今天建不上」。
+      #
+      # 用 go build -o 而不是 go install：go install 在交叉架构下会落到
+      # $GOPATH/bin/linux_arm64/chisel，路径随架构变，cp 容易踩空。
+      - name: build tunnel binaries
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CHISEL_VERSION: v1.12.0
+          SUO5_COMMIT: 6904c18e276c2dc36250838d68135a5893c4f66b
+        run: |
+          set -euo pipefail
+          mkdir -p dist/${{ matrix.arch }}/tools/suo5-payloads
+          # chisel：建个临时模块 go get 后 go build，输出路径与架构无关
+          mkdir -p /tmp/cb && cd /tmp/cb
+          go mod init chiselbuild >/dev/null
+          go get github.com/jpillora/chisel@${CHISEL_VERSION} >/dev/null
+          go build -trimpath -ldflags "-s -w" -o "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/chisel" github.com/jpillora/chisel
+          # suo5：根模块带 replace 指令，go install 不可用，必须 clone 后 go build
+          git clone https://github.com/zema1/suo5 /tmp/suo5
+          git -C /tmp/suo5 checkout ${SUO5_COMMIT}
+          ( cd /tmp/suo5 && go build -trimpath -ldflags "-s -w" -o "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5" . )
+          # suo5 payload：目标侧要落的那几个 webshell 文件（与 suo5 CLI 版本配套）
+          cp /tmp/suo5/assets/java/suo5.jsp  "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5-payloads/"
+          cp /tmp/suo5/assets/php/suo5.php   "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5-payloads/"
+          cp /tmp/suo5/assets/dotnet/suo5.aspx "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5-payloads/"
+          chmod +x "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/chisel" "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5"
+          ls -lh "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/" "$GITHUB_WORKSPACE/dist/${{ matrix.arch }}/tools/suo5-payloads/"
       - name: smoke test (amd64)
         if: matrix.arch == 'amd64'
         run: dist/amd64/artex -h 2>&1 | head -20 || true
       - uses: actions/upload-artifact@v4
         with:
           name: bin-linux-${{ matrix.arch }}
-          path: dist/${{ matrix.arch }}/artex
+          path: |
+            dist/${{ matrix.arch }}/artex
+            dist/${{ matrix.arch }}/tools/**
 
   # ③ 多架构镜像 → ghcr
   image:
@@ -87,7 +120,7 @@ jobs:
         with:
           name: bin-linux-arm64
           path: dist/arm64
-      - run: chmod +x dist/*/artex && ls -lh dist/*/artex
+      - run: chmod +x dist/*/artex dist/*/tools/* && ls -lh dist/*/artex dist/*/tools/
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3

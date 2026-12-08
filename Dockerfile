@@ -38,6 +38,23 @@ COPY dist/${TARGETARCH}/artex /app/artex
 COPY start.sh /app/start.sh
 RUN chmod +x /app/artex /app/start.sh
 COPY skills/ /app/skills/
+# 隧道族二进制（chisel / suo5 + suo5 目标侧 payload）：由 CI 的 binaries job 交叉
+# 编译后随 dist/<arch>/tools 一起进镜像。
+#
+# 刻意放 /app/tools 而不是 /app/data/tools：/app/data 是 VOLUME，构建期写进去的
+# 文件在运行时会被卷遮蔽（首次挂载是空的），二进制会「构建时有、跑起来没有」。
+# 运行时用 ARTEX_CHISEL_PATH / ARTEX_SUO5_PATH / ARTEX_SUO5_PAYLOADS_DIR 指过来
+# （见 vmtest/deploy.sh 与 README）。
+COPY dist/${TARGETARCH}/tools/ /app/tools/
+RUN chmod +x /app/tools/chisel /app/tools/suo5
+
+# penelope：反弹 shell 监听器（reverse_listen 的底座）。GPL-3.0 单文件 Python，
+# 按固定 commit 下载并校验 sha256 —— 不放进仓库（避免把 GPL 源码混进本仓库历史），
+# 但镜像必须自带，否则 reverse_listen 只能报「penelope 未安装」。分发即分发源码：
+# 该文件本身就是源码，符合 GPL 的源码可得要求。同样落 /app/tools（非 VOLUME）。
+ARG PENELOPE_COMMIT=f72cd94c3793132c35cc2c87c28f0f6b8e4a6d79
+ARG PENELOPE_SHA256=6973f63c366be5e2b22588468a958896eb0aebb13dcdd12392c381bc03f3f2f0
+RUN curl -fsSL -o /app/tools/penelope.py        "https://raw.githubusercontent.com/brightio/penelope/${PENELOPE_COMMIT}/penelope.py"     && echo "${PENELOPE_SHA256}  /app/tools/penelope.py" | sha256sum -c -     && chmod +x /app/tools/penelope.py
 # data/（SQLite + jwt.key）持久化点
 VOLUME ["/app/data"]
 EXPOSE 8787 8788

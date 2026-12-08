@@ -128,6 +128,9 @@ func run() int {
 	}
 	log.Printf("[config] 密钥目录: %s", keyDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
+	// 暂存下载 URL 的主机部分用主监听地址。目标机器能连到哪个地址取决于部署，
+	// 这里只给一个可直接用的绝对 URL；目标不通该地址时由 agent 按提示替换主机。
+	srv.SetStageBaseURL(*addr)
 
 	// 跨靶标知识库（knowledge.db + pocs/）与 CVE 语料（cve.db）。
 	// 未配置时静默停用：这是可选的运营资产，不是运行前提。

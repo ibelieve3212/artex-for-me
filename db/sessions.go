@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"time"
 )
@@ -272,14 +273,26 @@ func (s *SessionStore) List(ctx context.Context, status string) ([]*SessionRecor
 	}
 	defer rows.Close()
 	out := []*SessionRecord{}
+	skipped := 0
 	for rows.Next() {
 		r, err := s.scan(rows)
 		if err != nil {
-			return nil, err
+			// 单行解不开（主密钥轮换过、密文被截断）不该把整批列表拖下水：
+			// 表现会是 list_sessions 全废、所有任务同时看不见自己的马，而真正
+			// 的原因只是历史里一条坏行。跳过并记账，最后用一条日志点明有几条。
+			skipped++
+			continue
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if skipped > 0 {
+		// 不静默：跳过意味着这些会话对模型不可见，运维必须知道是密钥问题。
+		log.Printf("[session] %d 条会话 secret 解不开已跳过（主密钥换过？）—— 这些马当前不可用，需重新登记", skipped)
+	}
+	return out, nil
 }
 
 // UpdateStatus 更新 alive/dead 状态。

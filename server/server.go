@@ -21,6 +21,8 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/stage"
+	"github.com/Autumn-27/artex/tunnel"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/kb"
 	"github.com/Autumn-27/artex/llmpool"
@@ -62,7 +64,19 @@ type Server struct {
 	// credStore 是凭据台账访问层（见 server/credentials.go）：secret 同样
 	// AES-GCM 加密，但域标签与 sessions 不同，两边密文互不通用。
 	credStore *db.CredentialStore
-	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// stage 是受管暂存服务（见 server/stage.go）：把工作区生成的文件用随机
+	// token URL 交给目标下载。nil = 未启用（dataDir 不可写时），stage_share
+	// 会明确报错而不是假装给了链接。
+	stage *stage.Manager
+	// tunnels 是多层代理隧道子系统（见 server/tunnel.go）：经立足点会话建反向
+	// socks5 / 单端口转发。nil = 未就绪（chisel/suo5 二进制缺失或 DB 未就绪），
+	// 此时隧道四件套不注入，模型看不到也就不会调。
+	tunnels *tunnel.Manager
+	// reverse 是反弹 shell 监听 handler（见 server/reverse.go）：受管 penelope
+	// 进程 + 会话登记。nil = 未启用（penelope.py 缺失或 DB 未就绪），此时
+	// reverse_listen 不注入。
+	reverse *PenelopeHandler
+	jwtKey  []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
 	authLimit authLimiter
@@ -258,6 +272,21 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 两者任一是 0 都意味着模型会拿到 unknown tool。
 		log.Printf("[session] 会话工具已装配 %d 个（registry=%v store=%v）",
 			len(s.sessionTools()), s.sessReg != nil, s.sessStore != nil)
+		// 受管暂存服务：把工作区生成的文件用随机 token URL 交给目标下载。
+		// 必须在 initTunnels 之前 —— 隧道 deploy 就是经它把 chisel/suo5 二进制
+		// 投递到目标侧的，顺序反了隧道就永远缺投递通道。
+		s.initStage(dataDir)
+		s.seedStageShareTool()
+		log.Printf("[stage] 暂存服务装配 %d 个工具（manager=%v）",
+			len(s.stageTools()), s.stage != nil)
+		s.initReverse(dataDir) // 反弹监听：penelope 受管进程 + 上期 reverse 会话诚实标 dead
+		s.seedReverseTools()
+		log.Printf("[reverse] 反弹监听工具已装配 %d 个（handler=%v）",
+			len(s.reverseTools()), s.reverse != nil)
+		s.initTunnels(dataDir) // 多层代理隧道：Manager + 孤儿标 error + 健康巡检
+		s.seedTunnelTools()
+		log.Printf("[tunnel] 隧道工具已装配 %d 个（manager=%v）",
+			len(s.tunnelTools()), s.tunnels != nil)
 		s.initCredentials() // 凭据台账访问层（secret AES-GCM，与 sessions 不同域标签）
 		s.seedCredentialTools()
 		log.Printf("[credential] 凭据工具已装配 %d 个（store=%v）",
@@ -1027,6 +1056,9 @@ func (s *Server) Handler() http.Handler {
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
+	// 受管暂存下载：必须挂在 JWT 之外 —— 拉文件的是目标机器，它没有平台 token。
+	// token 本身就是凭证（随机、有 TTL、可选一次即焚、无目录列举）。
+	root.HandleFunc("GET /s/{token}/{name}", s.stageDownload)
 	root.Handle("/", s.webuiHandler())
 	return root
 }

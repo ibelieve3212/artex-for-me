@@ -32,6 +32,14 @@ type Config struct {
 	// 空 = 未配置，知识库与 CVE 语料功能整体停用（不是报错）：精简部署
 	// 可以只跑 artex 本体不带语料。
 	KnowledgeDir string `json:"knowledge_dir"`
+	// TunnelPortRange 是隧道端口池（"20000-21000"）。平台侧 chisel server
+	// 从这个池里挑回连口，避免和业务端口撞车；环境变量 ARTEX_TUNNEL_PORT_RANGE
+	// 优先。空 = 用默认池。
+	TunnelPortRange string `json:"tunnel_port_range"`
+	// CallbackAddr 是目标回连平台的地址（<IP:端口> 或裸主机）。隧道部署把它写进
+	// 目标侧 payload，反弹 shell 的 payload 也用它。空 = 未配置，隧道部署会明确
+	// 报错而不是猜一个地址。
+	CallbackAddr string `json:"callback_addr"`
 }
 
 // KnowledgeDir 解析知识库目录，优先级：ARTEX_KB_DIR 环境变量 > config.json
@@ -151,6 +159,28 @@ func KeyDir(dataDir string) string {
 		return filepath.Join(dataDir, "keys")
 	}
 	return BaseDir()
+}
+
+// CallbackAddr 取目标回连平台的地址，优先级：ARTEX_CALLBACK_ADDR 环境变量 >
+// config.json 的 callback_addr > 空。
+//
+// 刻意不给默认值：猜一个地址会让目标回连到错误的地方，表现为「隧道部署成功但
+// 永远连不上」——比直接报「未配置」难查得多。
+func CallbackAddr() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_CALLBACK_ADDR")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(Load().CallbackAddr)
+}
+
+func TunnelPortRange() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_TUNNEL_PORT_RANGE")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(Load().TunnelPortRange); v != "" {
+		return v
+	}
+	return "20000-21000"
 }
 
 // SkillDir returns the skill root directory with precedence:
