@@ -251,6 +251,34 @@ server {
 
 > 仅当 SSE 需要走与页面不同的来源（如独立子域）时，才在**构建期**设置 `NEXT_PUBLIC_SSE_BASE`（该变量在 `next build` 时固化进静态包，容器运行时再设无效）。
 
+### 隧道与武器库（Docker 部署必读）
+
+反向隧道（`tunnel_deploy`）由平台侧 `chisel server` 在**平台进程所在的网络命名空间**里监听端口池，目标侧的 `chisel client` 再回连这个地址。容器部署时这两件事必须同时成立，否则表现为「部署卡在 verify、日志说等回连超时」，而目标侧 `run.log` 里是 `connection refused`：
+
+1. **端口池必须发布到宿主机**。容器内监听的 `20000-21000` 默认不可从外部访问：
+
+   ```yaml
+   ports:
+     - "8787:8787"
+     - "20000-20100:20000-20100"   # 1:1 映射，宿主机端口 == 容器内端口
+   ```
+
+   不能只发布 `8787`。宿主机端口必须与容器内一致，因为 `ARTEX_CALLBACK_ADDR` 里填的端口就是容器内分配的 `listen_port`。
+
+2. **`ARTEX_CALLBACK_ADDR` 填目标能连到的宿主机地址**（如 `192.168.3.166:8787` 的 host 部分配合端口池）。该值没有默认值，不配时 `tunnel_deploy` 会明确报错而不是猜一个地址。
+
+3. **武器库二进制走环境变量指定路径**：
+
+   ```yaml
+   environment:
+     ARTEX_CHISEL_PATH: /app/tools/chisel
+     ARTEX_SUO5_PATH: /app/tools/suo5
+     ARTEX_SUO5_PAYLOADS_DIR: /app/tools/suo5-payloads
+     ARTEX_PENELOPE_PATH: /app/tools/penelope.py
+   ```
+
+   镜像内已内置这些文件到 `/app/tools`（**不是** `/app/data`——后者是数据卷，构建期写入的内容运行时会被卷遮蔽）。二进制缺失时隧道工具不注入，表现为「该建隧道却一直不建」，启动日志里的 `[tunnel]` 装配数可以直接确认。
+
 ---
 
 

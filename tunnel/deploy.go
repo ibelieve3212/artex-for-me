@@ -362,6 +362,18 @@ func (m *Manager) spawnRemote(ctx context.Context, sess session.Session, p *Plan
 	return pid, nil
 }
 
+// verifyTimeoutErr 是「等回连超时」的诊断措辞。抽成函数是为了让测试能直接
+// 校验它（跑满 callbackWait 25s 才能触发一次不现实），也避免测试复制措辞后漂移。
+//
+// 两种完全不同的原因会落到同一个症状上，必须分开说，否则排查方向会跑偏：
+//   - 平台跑在容器里但端口池没发布到宿主机：目标侧 chisel client 拿到
+//     connection refused，服务端日志里根本不会有 session Open。实测踩过——
+//     只发布 8787、漏了 20000-20100，表现为「部署成功但永远等不到回连」；
+//   - 目标出网被拦/端口白名单：tunnel_probe 能复核。
+func verifyTimeoutErr(entry string) error {
+	return fmt.Errorf("等待回连超时（%v 内 %s 未起监听）：容器部署时先确认端口池已发布到宿主机（docker 需 -p 20000-20100:20000-20100，且宿主机端口与容器内一致，否则回调地址里的端口对不上）；宿主机部署则多半是出网被拦/端口白名单，先 tunnel_probe 复核", callbackWait, entry)
+}
+
 // verify 等回连入口起来后做决定性验证。
 func (m *Manager) verify(ctx context.Context, sess session.Session, p *Plan) error {
 	entry := m.entryAddr(p)
@@ -382,7 +394,14 @@ func (m *Manager) verify(ctx context.Context, sess session.Session, p *Plan) err
 		}
 	}
 	if !up {
-		return fmt.Errorf("等待回连超时（%v 内 %s 未起监听；可能出网被拦/端口白名单，先 tunnel_probe 复核）", callbackWait, entry)
+		// 两种完全不同的原因会落到同一个症状上，必须分开说，否则排查方向会跑偏：
+		//  a) 目标出网被拦（tunnel_probe 能复核）；
+		//  b) 平台跑在容器里，但端口池没发布到宿主机——目标侧 chisel client
+		//     拿到的是 connection refused，服务端日志里根本不会有 session Open。
+		//     实测踩过：只发布 8787、漏了 20000-20100，表现为「部署成功但永远
+		//     等不到回连」，而目标侧 run.log 原话就是 dial tcp <host>:<port>:
+		//     connect: connection refused。
+		return verifyTimeoutErr(entry)
 	}
 	switch p.Kind {
 	case KindSocks:
