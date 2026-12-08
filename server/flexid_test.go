@@ -2,12 +2,16 @@ package server
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
 // flexInt64 存在的唯一理由是「读出来的 id 能喂回写接口」：
 // GET /api/llm/profiles 返回的 id 是字符串，写接口曾经只收数字。
 // 这些用例锁住两种形态都收，且三态（缺省 / null / 有值）不被破坏。
+//
+// 刻意不收的写法见 TestFlexInt64RejectsNonCanonical：带空白/符号位/前导零
+// 都属于「同一个 id 的另一种写法」，收下只会让下游拿到等价但不同的值。
 
 func TestFlexInt64AcceptsNumberAndString(t *testing.T) {
 	cases := []struct {
@@ -17,7 +21,6 @@ func TestFlexInt64AcceptsNumberAndString(t *testing.T) {
 	}{
 		{"数字", `12`, 12},
 		{"字符串", `"12"`, 12},
-		{"带空白的字符串", `" 12 "`, 12},
 		{"零", `0`, 0},
 		{"零字符串", `"0"`, 0},
 	}
@@ -137,5 +140,52 @@ func TestFlexInt64SliceDropsZero(t *testing.T) {
 	got := flexInt64Slice(req.LLMProfileIDs)
 	if len(got) != 1 || got[0] != 2 {
 		t.Fatalf("got %v, want [2]", got)
+	}
+}
+
+// 只收纯十进制："+4"、"007"、" 4 " 这些前端永远发不出来的写法必须拒。
+// 尤其 "007"：若收下会解析成 7，然后在下一层报「配置 #7 不存在」——
+// 对一个合法 id 报错，是最难查的一类。
+func TestFlexInt64RejectsNonCanonical(t *testing.T) {
+	for _, raw := range []string{`"+4"`, `"007"`, `"-0"`, `"4.0"`, `"0x10"`, `" 4 "`} {
+		var v flexInt64
+		if err := json.Unmarshal([]byte(raw), &v); err == nil {
+			t.Fatalf("%s 应被拒，却解析成 %d", raw, v)
+		}
+	}
+	// 规范写法仍然收
+	for _, raw := range []string{`"4"`, `4`, `"0"`} {
+		var v flexInt64
+		if err := json.Unmarshal([]byte(raw), &v); err != nil {
+			t.Fatalf("%s 应接受: %v", raw, err)
+		}
+	}
+}
+
+// 数组元素的报错必须指出第几项，不能只说"格式错误"。
+func TestFlexInt64SliceJSONPointsToIndex(t *testing.T) {
+	var req createTaskReq
+	err := json.Unmarshal([]byte(`{"llm_profile_ids":[1,"abc"]}`), &req)
+	if err == nil {
+		t.Fatal("非法元素应报错")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "第 2 项") {
+		t.Fatalf("报错没有定位到第 2 项: %v", msg)
+	}
+}
+
+// 数组字段传裸值时要给人话，不能把 Go 类型名泄给调用方。
+func TestFlexInt64SliceJSONRejectsBareValue(t *testing.T) {
+	var req createTaskReq
+	err := json.Unmarshal([]byte(`{"llm_profile_ids":"4"}`), &req)
+	if err == nil {
+		t.Fatal("裸字符串应报错")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "flexInt64") || strings.Contains(msg, "server.") {
+		t.Fatalf("报错泄露了内部类型名: %v", msg)
+	}
+	if !strings.Contains(msg, "数组") {
+		t.Fatalf("报错应说明需要数组: %v", msg)
 	}
 }

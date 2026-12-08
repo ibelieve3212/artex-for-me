@@ -1485,18 +1485,18 @@ func truncateReply(s string) string {
 }
 
 type createTaskReq struct {
-	Name                 string      `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
-	CategoryID           *int64      `json:"category_id,omitempty"`
-	Description          string      `json:"description"`
-	Goal                 string      `json:"goal"`
-	LLMProfileID         *flexInt64  `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置。接受数字或字符串(profile 接口返回的 id 是字符串,原样回传不得 400)
-	LLMProfileIDs        []flexInt64 `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
-	SourceTaskIDs        []string    `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
-	CompanyIDs           []int64     `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
-	TimeoutSeconds       int         `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
-	PlanHeartbeatSeconds int         `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
-	SeedFirstIntent      *bool       `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
-	CoverageEnabled      *bool       `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
+	Name                 string             `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
+	CategoryID           *int64             `json:"category_id,omitempty"`
+	Description          string             `json:"description"`
+	Goal                 string             `json:"goal"`
+	LLMProfileID         *flexInt64         `json:"llm_profile_id,omitempty"`    // 指定运行本任务的 LLM 配置;省略/null=用激活配置。接受数字或字符串(profile 接口返回的 id 是字符串,原样回传不得 400)
+	LLMProfileIDs        flexInt64SliceJSON `json:"llm_profile_ids,omitempty"`   // 有序任务级配置链;第一项初始生效
+	SourceTaskIDs        []string           `json:"source_task_ids,omitempty"`   // 仅直接、只读继承的来源任务
+	CompanyIDs           []int64            `json:"company_ids,omitempty"`       // 关联企业范围并快照关联当前企业资产;不复制资产或强制生成意图
+	TimeoutSeconds       int                `json:"timeout_seconds"`             // 任务级超时(秒);0/省略=不限时
+	PlanHeartbeatSeconds int                `json:"plan_heartbeat_seconds"`      // planner 心跳触发间隔(秒);0/省略=默认600(10min);下限=默认=600,低于自动抬到600
+	SeedFirstIntent      *bool              `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
+	CoverageEnabled      *bool              `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
 }
@@ -1511,7 +1511,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		req.Description = "未命名任务"
 	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
-		req.LLMProfileIDs = []flexInt64{*req.LLMProfileID}
+		req.LLMProfileIDs = flexInt64SliceJSON{*req.LLMProfileID}
 	}
 	// 宽松 id 在入口处一次性归一，后续业务层仍按 []int64 走。
 	profileIDs := flexInt64Slice(req.LLMProfileIDs)
@@ -1578,15 +1578,23 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 
+// validateTaskProfileIDs 校验任务级 LLM 配置链。
+//
+// 报错必须能定位到是第几项、错在哪 —— 这条链是数组，一句「id 无效或重复」
+// 会让调用方把整个数组逐个试一遍。位次从 1 开始（面向调用方，不用下标习惯）。
 func (s *Server) validateTaskProfileIDs(ids []int64) error {
-	seen := map[int64]bool{}
-	for _, id := range ids {
-		if id <= 0 || seen[id] {
-			return fmt.Errorf("LLM 配置 id 无效或重复")
+	seen := map[int64]int{} // id → 首次出现的位置
+	for i, id := range ids {
+		pos := i + 1
+		if id <= 0 {
+			return fmt.Errorf("LLM 配置链第 %d 项 id=%d 无效（必须≥ 1）", pos, id)
 		}
-		seen[id] = true
+		if first, dup := seen[id]; dup {
+			return fmt.Errorf("LLM 配置链第 %d 项 id=%d 与第 %d 项重复", pos, id, first)
+		}
+		seen[id] = pos
 		if _, ok := s.loadProfileConfig(id); !ok {
-			return fmt.Errorf("LLM 配置 #%d 不存在或未设置 API Key", id)
+			return fmt.Errorf("LLM 配置链第 %d 项 #%d 不存在或未设置 API Key", pos, id)
 		}
 	}
 	return nil
@@ -1602,8 +1610,8 @@ func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
 	// 模型不可用时不换链就等于把已完成任务的交互一起锁死。
 	before := t.llmStateSnapshot()
 	var req struct {
-		LLMProfileIDs      []flexInt64 `json:"llm_profile_ids"`
-		ActiveLLMProfileID *flexInt64  `json:"active_llm_profile_id"`
+		LLMProfileIDs      flexInt64SliceJSON `json:"llm_profile_ids"`
+		ActiveLLMProfileID *flexInt64         `json:"active_llm_profile_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
