@@ -96,7 +96,11 @@ func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string, chainTags []st
 		// 意图块 → 骨架 → 原文指引。
 		if len(chainTags) > 0 {
 			payload, _ := json.Marshal(map[string]any{
-				"summary":    "（预览：按 chain_tags 注入骨架）",
+				// summary 刻意不带任何攻击类别关键词：intentCats 在 tags 全非法时
+				// 会回退到 summary 关键词匹配（这是有意的兜底，否则 planner 给了
+				// 脏 tag 就完全没骨架），一旦预览文案里写了“注入/上传”这类词，
+				// 预览就会展示一个运行时不会出现的类别，把排查带偏。
+				"summary":    "（预览）按 chain_tags 选取骨架",
 				"chain_tags": chainTags,
 			})
 			sys += "\n\n（预览）意图块：summary=预览，chain_tags=" +

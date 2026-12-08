@@ -45,11 +45,21 @@ func TestPreviewPlannerIgnoresChainTags(t *testing.T) {
 	}
 }
 
+// 非法 tag 要静默丢弃，且不能因为预览文案里的词而回退命中某个类别。
+// intentCats 在 tags 全非法时会回退 summary 关键词匹配（有意兜底），
+// 所以预览用的 summary 必须中性，否则预览会展示运行时不会出现的骨架。
+func TestPreviewUnknownTagFallsBackToNothing(t *testing.T) {
+	got := PreviewSystemPrompt("worker", "x", "", "", []string{"bogus"})
+	if strings.Contains(got, "<chains-skeleton") {
+		t.Fatal("非法 tag 不该注入任何骨架（预览 summary 必须中性）")
+	}
+}
+
 // 预览必须和运行时走同一条链路：ForIntent 对同一份 payload 的输出，
 // 要与预览里出现的一致（否则预览就是另一套实现）。
 func TestPreviewSkeletonMatchesForIntent(t *testing.T) {
 	preview := PreviewSystemPrompt("worker", "x", "", "", []string{"recon"})
-	payload := []byte(`{"summary":"（预览：按 chain_tags 注入骨架）","chain_tags":["recon"]}`)
+	payload := []byte(`{"summary":"（预览）按 chain_tags 选取骨架","chain_tags":["recon"]}`)
 	skeleton := chainskel.ForIntent(payload)
 	if skeleton == "" {
 		t.Skip("recon 骨架为空，跳过")
