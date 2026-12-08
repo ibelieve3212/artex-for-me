@@ -209,3 +209,25 @@ func TestFlexInt64NegativeNumberVsString(t *testing.T) {
 		t.Fatalf("报错应指出是符号写法问题: %v", msg)
 	}
 }
+
+// 小数是格式问题，不能说成「超出 int64 范围」—— 线上就是这么误导的：
+// {"llm_profile_id": 1.5} 报「超出 int64 范围」，调用方会去改数值大小，
+// 而实际要改成整数。
+func TestFlexInt64DecimalIsFormatError(t *testing.T) {
+	for _, raw := range []string{`1.5`, `1e3`, `-0.0`} {
+		var v flexInt64
+		err := json.Unmarshal([]byte(raw), &v)
+		if err == nil {
+			t.Fatalf("%s 应被拒，得到 %d", raw, v)
+		}
+		if strings.Contains(err.Error(), "超出 int64 范围") {
+			t.Fatalf("%s 应报格式错误，不该报范围: %v", raw, err)
+		}
+	}
+	// 真正越界的仍然报范围
+	var v flexInt64
+	err := json.Unmarshal([]byte(`9223372036854775808`), &v)
+	if err == nil || !strings.Contains(err.Error(), "范围") {
+		t.Fatalf("越界应报范围问题: %v", err)
+	}
+}

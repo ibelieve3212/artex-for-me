@@ -61,6 +61,16 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 			return fmt.Errorf("id 必须是十进制数字串（无符号、无前导零），收到 %q", raw)
 		}
 	}
+	// 未加引号的数字走这里（字符串已在上面的规范检查里挡掉）。
+	if !quoted {
+		if v, isFloat := jsonNumberInt64(b); isFloat {
+			*f = flexInt64(v)
+			return nil
+		} else if isFloatErr(b) {
+			return fmt.Errorf("id 必须是整数，收到 %q", raw)
+		}
+		return fmt.Errorf("id %q 超出 int64 范围", raw)
+	}
 	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
 		// 走到这里只剩越界（位数超过 int64）。单独说清楚，
@@ -155,4 +165,27 @@ func flexInt64Slice(in []flexInt64) []int64 {
 		}
 	}
 	return out
+}
+
+// jsonNumberInt64 解未加引号的 JSON 数字，只要整数。
+// 第二个返回值表示"解成功"；解失败时用 isFloatErr 区分是格式还是范围。
+//
+// 为什么不用 strconv.ParseInt 直接判：它会把 "1.5" 报成"超出范围"，
+// 把一个格式问题说成大小问题（线上就是这么误导的）。这里先看有没有
+// 小数点和指数，有就是格式问题，没有才谈范围。
+func jsonNumberInt64(b []byte) (int64, bool) {
+	s := string(b)
+	if strings.ContainsAny(s, ".eE") {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// isFloatErr 报告未加引号的数字里带小数点/指数（格式问题，不是越界）。
+func isFloatErr(b []byte) bool {
+	return strings.ContainsAny(string(b), ".eE")
 }
