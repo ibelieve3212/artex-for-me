@@ -189,3 +189,23 @@ func TestFlexInt64SliceJSONRejectsBareValue(t *testing.T) {
 		t.Fatalf("报错应说明需要数组: %v", msg)
 	}
 }
+
+// 数字 -1 与字符串 "-1" 是两种错：前者值不合法（应在更上层报「必须≥1」），
+// 后者写法不合法。混成一句话会让调用方去查格式，实际是值越界。
+func TestFlexInt64NegativeNumberVsString(t *testing.T) {
+	var num flexInt64
+	if err := json.Unmarshal([]byte(`-1`), &num); err != nil {
+		t.Fatalf("JSON 数字 -1 应能解出来（再交给上层判值）: %v", err)
+	}
+	if int64(num) != -1 {
+		t.Fatalf("得到 %d, want -1", num)
+	}
+	var str flexInt64
+	err := json.Unmarshal([]byte(`"-1"`), &str)
+	if err == nil {
+		t.Fatal(`字符串 "-1" 应被拒`)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "不能带符号") {
+		t.Fatalf("报错应指出是符号写法问题: %v", msg)
+	}
+}

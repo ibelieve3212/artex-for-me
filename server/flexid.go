@@ -31,7 +31,8 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 	if raw == "" || raw == "null" {
 		return nil
 	}
-	if raw[0] == '"' {
+	quoted := raw[0] == '"'
+	if quoted {
 		var s string
 		if err := json.Unmarshal(b, &s); err != nil {
 			return err
@@ -48,11 +49,19 @@ func (f *flexInt64) UnmarshalJSON(b []byte) error {
 	// 数字串；“+4”、“007”这种写法前端发不出来，能收它就是在替调用方
 	// 猜意图，而且会让同一个 id 出现多种等价写法（"007" 会解析成 7，
 	// 然后在下一层报“配置 #7 不存在”——对一个合法 id 报错，最难查）。
-	if !isCanonicalDigits(raw) {
-		return fmt.Errorf("id 必须是十进制数字串（无符号、无前导零），收到 %q", raw)
+	// 字符串和数字分开判：
+	//   - 字符串是「写法」，只收规范十进制（无符号、无前导零）；
+	//   - JSON 数字是「值」，-1 这种解出来交给上层报「必须≥1」。
+	// 混在一句话里会让调用方去查格式，实际是值越界，白查一轮。
+	if quoted {
+		if len(raw) > 0 && (raw[0] == '-' || raw[0] == '+') {
+			return fmt.Errorf("id 字符串不能带符号（收到 %q），负数直接用 JSON 数字", raw)
+		}
+		if !isCanonicalDigits(raw) {
+			return fmt.Errorf("id 必须是十进制数字串（无符号、无前导零），收到 %q", raw)
+		}
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
-
 	if err != nil {
 		// 走到这里只剩越界（位数超过 int64）。单独说清楚，
 		// 否则调用方看不出是格式问题还是数值太大。
