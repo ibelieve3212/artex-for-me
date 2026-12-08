@@ -537,6 +537,38 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["pct"] = cov.Pct
 					}
 				}
+				// 范围本身也放进态势。没有这一块 planner 只看到「覆盖度 35%」这种
+				// 数字，却不知道自己被允许打哪些域/网段 —— 派意图时只能猜，猜错的
+				// 结果就是撞上范围校验被拒。企业行展开成 company_scope，否则一行
+				// 「关联企业 X」等于没写。
+				if rows, err := t.as.ScopeOverview(t.taskID); err == nil && len(rows) > 0 {
+					// 转成 map 而不是直接放结构体：态势是 JSON 化后给模型读的，
+					// map 的字段名与 JSON tag 一致，也方便后续往行里加字段。
+					scopeRows := make([]map[string]any, 0, len(rows))
+					for _, r := range rows {
+						row := map[string]any{"id": r.ID, "kind": r.Kind, "source": r.Source}
+						if r.Value != "" {
+							row["value"] = r.Value
+						}
+						if r.Reason != "" {
+							row["reason"] = r.Reason
+						}
+						if r.CompanyID != nil {
+							row["company_id"] = *r.CompanyID
+						}
+						if r.Company != "" {
+							row["company_name"] = r.Company
+						}
+						if len(r.CompanyScope) > 0 {
+							row["company_scope"] = r.CompanyScope
+						}
+						if len(r.CompanyKeywords) > 0 {
+							row["company_keywords"] = r.CompanyKeywords
+						}
+						scopeRows = append(scopeRows, row)
+					}
+					m["scope"] = scopeRows
+				}
 			}
 			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
 				// 只给主机总数，不再把 host 列表平铺进 graph_overview（大范围任务里那是每轮

@@ -457,3 +457,134 @@ func (s *AssetStore) ScopeSegmentsOutsideBase(bases []TaskScope, ips []string) [
 	}
 	return out
 }
+
+// ScopeOverviewRow 是 planner 态势里的一行「本任务测试范围」。
+//
+// kind=company 的行把公司名下范围展开进 CompanyScope / CompanyKeywords，
+// 因为只显示一行「关联企业 X」planner 无从判断能打什么；展开后它才知道
+// 这家公司名下有哪几个域、哪几段网。
+type ScopeOverviewRow struct {
+	ID        int64  `json:"id"`
+	Kind      string `json:"kind"`
+	Value     string `json:"value,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	CompanyID *int64 `json:"company_id,omitempty"`
+	Company   string `json:"company_name,omitempty"`
+	// CompanyScope 是展开后的公司范围规则（kind + value 一行一条）。
+	CompanyScope []map[string]any `json:"company_scope,omitempty"`
+	// CompanyKeywords 单独列出：关键词是公司归属判据，不是可打的目标。
+	CompanyKeywords []string `json:"company_keywords,omitempty"`
+}
+
+// ScopeOverview 返回任务范围的展示视图（含企业范围展开），供 graph_overview
+// 的 coverage.scope 使用。与 baseScopes 的区别：这里不过滤 source，auto 长出来
+// 的范围也要显示 —— planner 需要知道系统已经替他放开了哪些网段。
+func (s *AssetStore) ScopeOverview(taskID int64) ([]ScopeOverviewRow, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`
+SELECT ts.id, ts.kind, COALESCE(ts.domain,''), COALESCE(ts.net::text,''), COALESCE(ts.value,''),
+       COALESCE(ts.source,''), COALESCE(ts.reason,''), COALESCE(ts.company_id,0), COALESCE(c.name,'')
+FROM task_scope ts
+LEFT JOIN companies c ON c.id = ts.company_id
+WHERE ts.task_id = $1
+ORDER BY ts.id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ScopeOverviewRow{}
+	companyIDs := []int64{}
+	for rows.Next() {
+		var r ScopeOverviewRow
+		var domain, netVal, value string
+		var companyID int64
+		if err := rows.Scan(&r.ID, &r.Kind, &domain, &netVal, &value, &r.Source, &r.Reason, &companyID, &r.Company); err != nil {
+			return nil, err
+		}
+		if companyID > 0 {
+			cid := companyID
+			r.CompanyID = &cid
+		}
+		switch r.Kind {
+		case "root_domain", "subdomain":
+			r.Value = domain
+		case "ip":
+			r.Value = hostAddrOf(netVal)
+		case "cidr":
+			r.Value = netVal
+		default:
+			r.Value = value
+		}
+		if r.Kind == "company" && r.CompanyID != nil && *r.CompanyID > 0 {
+			companyIDs = append(companyIDs, *r.CompanyID)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(companyIDs) == 0 {
+		return out, nil
+	}
+
+	// 一次性取回所有关联企业的范围规则，按 company_id 归组。
+	// 取 raw 而不是规范化后的 domain/net/value：态势是给人/模型看的，
+	// 「京 ICP 备 3 号」比「京icp备3号」可读；匹配用的规范化值在库内另存，
+	// 这里不需要重复它的取舍。
+	cs, err := s.db.Query(`
+SELECT company_id, kind, COALESCE(NULLIF(raw,''), COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''))
+FROM company_scope WHERE company_id = ANY($1::bigint[]) ORDER BY company_id, id`, companyIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer cs.Close()
+	type rule struct{ kind, value string }
+	byCompany := map[int64][]rule{}
+	for cs.Next() {
+		var cid int64
+		var kind, raw string
+		if err := cs.Scan(&cid, &kind, &raw); err != nil {
+			return nil, err
+		}
+		v := raw
+		// 单主机在库里存成 /128（IPv6）或 /32（IPv4），展示时去掉 ——
+		// planner 看的是「这台机器」，不是「一个只含它自己的网段」。
+		if kind == "ip" {
+			v = hostAddrOf(v)
+		}
+		if v == "" {
+			continue
+		}
+		byCompany[cid] = append(byCompany[cid], rule{kind: kind, value: v})
+	}
+	if err := cs.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if out[i].CompanyID == nil {
+			continue
+		}
+		for _, r := range byCompany[*out[i].CompanyID] {
+			out[i].CompanyScope = append(out[i].CompanyScope, map[string]any{"kind": r.kind, "value": r.value})
+			if r.kind == "keyword" {
+				out[i].CompanyKeywords = append(out[i].CompanyKeywords, r.value)
+			}
+		}
+	}
+	return out, nil
+}
+
+// hostAddrOf 把单主机 CIDR 还原成裸地址（/128 与 /32 都去掉），其余原样返回。
+func hostAddrOf(v string) string {
+	if i := strings.LastIndexByte(v, '/'); i > 0 {
+		cidr := v[i+1:]
+		if cidr == "128" || cidr == "32" {
+			return v[:i]
+		}
+	}
+	return v
+}
