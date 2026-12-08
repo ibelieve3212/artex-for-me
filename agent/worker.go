@@ -86,6 +86,10 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// intranetFn resolves whether a task is in its intranet phase (task 已有存活
+	// 立足点会话)。Read per run：worker slot 是复用的，同一台 worker 会依次落下
+	// 不同任务，缓存一个 bool 就会把上一个任务的内网状态带过来。
+	intranetFn func(taskID int64) bool
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -189,6 +193,17 @@ func (w *Worker) compactionWindow() int {
 // that MITM proxy. Empty addr disables the hint.
 func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
 
+// SetIntranetResolver wires a resolver deciding whether a task runs in its
+// intranet phase (task has an alive foothold session). nil/unset = never, which is
+// exactly the pre-intranet behaviour: base worker prompt, no extra discipline tail.
+func (w *Worker) SetIntranetResolver(fn func(taskID int64) bool) { w.intranetFn = fn }
+
+// intranetForTask reports whether this task is in its intranet phase. A nil
+// resolver (tests, alternative embeddings) degrades to false rather than panicking.
+func (w *Worker) intranetForTask(taskID int64) bool {
+	return w.intranetFn != nil && w.intranetFn(taskID)
+}
+
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 
@@ -286,14 +301,84 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+// workerIntranetDiscipline 是内网期追加进 worker 正文的纪律段落（可编辑，随
+// "worker.intranet" 种子入库，见 promptcatalog.go）。
+//
+// 与上游的差别：上游这段里还有「隧道进出」（tunnel_deploy 四件套）。主仓库的
+// 隧道族尚未移植，写进去会让 agent 调一个不存在的工具、拿到 unknown tool，
+// 所以这里只留会话族能支撑的部分。隧道族落地时把那一句加回来，同时加
+// tunnel_deploy 到工具集——两边必须同改。
+const workerIntranetDiscipline = `**内网期纪律**（本任务已有立足点，处于内网横向阶段）：
+- **被动优先**：新方向先用 session_recon 只读命令包（网卡/路由/邻居/hosts/监听）拿信息，被动不够再考虑主动慢扫（另过 guard 审批）。
+- **新网段先审批**：初始 scope 通常只有立足点主机；侦察发现的新网段一律先登记 pending_scope 等人工审批，批准前不得对其主动探测/发包。
+- **动静控制**：经会话执行的命令注意 OPSEC（目标侧日志/进程/网络留痕），避免大批量高噪声动作。`
+
+// workerIntranetDefaultTmpl 是 "worker.intranet" 变体的内置可编辑正文（段 [A]）=
+// worker 默认正文 + 内网期纪律段落，种子进 agent_prompts（见 BuiltinPromptSeeds）。
+const workerIntranetDefaultTmpl = workerDefaultTmpl + `
+
+` + workerIntranetDiscipline
+
+// workerIntranetRules 是内网期的代码固定尾（不可被 DB 正文覆盖）：与
+// untrustedDataRule 等同级的红线提醒，保证编辑正文也删不掉内网纪律。
+//
+// 隧道那段同样因隧道族未移植而略，理由同 workerIntranetDiscipline 的注释。
+const workerIntranetRules = `
+
+**内网红线（不可编辑）**：授权边缘以 task_scope 为准——scope 外网段只在人工批准（pending_scope → 扩 scope）后才可触碰；被动侦察优先、注意动静控制。
+**会话发现**：调用 session_exec / session_read / session_write / session_recon 前若不知道 session_id，先调 list_sessions（默认含本任务会话与全局人工会话）；已在台账里的马不要再用 Bash 重拼协议去连。
+**safe_mode 目标**：session_exec 返回“目标禁止 shell 命令执行”时不要硬试，改用 session_eval 跑 PHP 代码（读文件/查版本/配置/列目录）。`
+
+// workerShellOpportunityRule 是代码固定的「落马优先」纪律：
+//
+// 现场常见的问题是 worker 看到一个文件上传点，report_finding 记一条
+// "存在任意文件上传" 就收工了 —— 漏洞是真的，但没有立足点，后面的
+// 内网横向、持久化全都无从谈起。这条规则把"能落马就必须落马"前置到
+// 登记铁律之前，两条串起来才构成完整闭环：
+//
+//	看到写入面 → 落马 → register_session → session_exec 继续干活。
+//
+// 放在固定规则区，DB 正文编辑也删不掉。
+const workerShellOpportunityRule = `
+
+**落马优先**：遇到下列任一面，先问自己"能不能落成马"，而不是只记一条漏洞了事——
+文件上传（任意类型 / 双扩展 / 解析绕过 / .htaccess 覆盖）、任意文件写入、
+模板与主题编辑、插件安装、数据库写文件（INTO OUTFILE / xp_cmdshell）、
+日志投毒后文件包含、反序列化写文件、计划任务写脚本、Web 控制台的文件管理功能。
+落成马并 register_session 之后，这个面才算收口；只写"存在上传点"而没有马，
+视为未完成——除非当场证明不可利用（WAF 拦死、目录不可执行、落地即被杀），
+那就在结论里写清卡在哪一步，不要含糊带过。
+优先用 generate_webshell(php|jsp) 拿现成马体再改，比自己手搓更安全：
+全密文传输（AES-256-GCM）、随机填充破流量签名、变量名随机化、每会话独立密钥。`
+
+// workerSessionLedgerRule 是代码固定的「会话必须登记」纪律：worker 允许用 Bash
+// 或自写脚本直接投放马，但只有 register_session 能把它变成平台台账里的立足点
+// （WebShell 管理页、后续意图、mainagent 都靠这条记录）。不登记等于这轮白干，
+// 还会让总结与平台状态不一致。放在固定规则区，DB 正文编辑也删不掉。
+const workerSessionLedgerRule = `
+
+**会话登记铁律**：任何新投放/新写入/改了口令或密钥的 WebShell（标准一句话马、命令马、jsp/aspx、自研加密马，以及用 Bash/脚本按自定义协议 curl 投放的马），在验证能执行后**必须立即调用 register_session 登记**：url 传完整地址；lang 按马型传 php / phpcmd / jsp / aspx / phpenc / jspenc / phpxor；password 传口令（phpxor 传 16 字节 XOR 密钥；加密马传 secret=key_b64）。探测成功拿到 session_id 才算完成；**未登记 = 该意图未完成，不得在总结里写"已拿下 webshell / 已登记"**。登记后统一用 session_exec / session_read / session_write / session_recon，不要每次重新拼协议脚本。`
+
+func workerSystem(proxyAddr, caCert, dataDir, runDir string, intranet bool) string {
+	vars := WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr(), Intranet: intranet}
+	body := renderSystem("worker", workerDefaultTmpl, vars)
+	tail := ""
+	if intranet {
+		// 内网期：正文换 "worker.intranet" 变体（无 DB 覆盖时退回 worker 链），
+		// 并追加代码固定内网红线尾（不可被 DB 正文编辑掉）。
+		body = renderSystemVariant("worker", "intranet", workerIntranetDefaultTmpl, vars)
+		tail = workerIntranetRules
+	}
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
 	// WorkerMetaRules 是 L2 meta 铁律的 worker 版（6 条，只保留观测真伪 + 卡住自检）。
 	// 静态常量，与 armorBlock 同为代码固定尾。
-	return body + workerTrafficBlock(caCert != "") + chainskel.WorkerMetaRules + workerArtifactSpec(runDir) + armorBlock("worker")
+	//
+	// 落马优先 + 会话登记铁律排在 meta 铁律之前：它们约束的是「这轮怎么算完成」，
+	// 属于交付形状，比自检提醒更靠前。
+	return body + workerTrafficBlock(caCert != "") + workerShellOpportunityRule + workerSessionLedgerRule +
+		chainskel.WorkerMetaRules + workerArtifactSpec(runDir) + armorBlock("worker") + tail
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -396,7 +481,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir, w.intranetForTask(taskID))
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}

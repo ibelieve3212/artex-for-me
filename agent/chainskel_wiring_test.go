@@ -45,7 +45,7 @@ func TestPlannerSystemHasMetaRules(t *testing.T) {
 
 // TestWorkerSystemHasMetaRules 钉住 worker 版铁律进了 worker 系统提示。
 func TestWorkerSystemHasMetaRules(t *testing.T) {
-	got := workerSystem("", "", "/data", "/run")
+	got := workerSystem("", "", "/data", "/run", false)
 	if !strings.Contains(got, "meta 铁律(观测真伪与卡住自检)") {
 		t.Fatal("worker 系统提示里没有 meta 铁律")
 	}

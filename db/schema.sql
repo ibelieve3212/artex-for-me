@@ -1542,3 +1542,10 @@ CREATE TABLE IF NOT EXISTS credentials (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_credentials_task ON credentials(task_id);
+
+-- 放开 agents.key 里的点号：worker.intranet 是 worker 的「内网期」提示词变体，
+-- 它需要一条自己的 agents 行来承载可编辑正文（见 agent/worker.go 的
+-- renderSystemVariant），但运行时工具/技能解析仍旧用 key "worker"，所以这行
+-- 不带任何绑定。约束不放宽这条种子就插不进去，内网纪律段落也无处编辑。
+ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_key_check;
+ALTER TABLE agents ADD CONSTRAINT agents_key_check CHECK (key ~ '^[a-z][a-z0-9_.]*$');

@@ -738,3 +738,27 @@ func sessionToolKeys(tools []actool.CoreTool) []string {
 	}
 	return keys
 }
+
+// taskIntranet 判定一个任务是否处于内网期：它名下是否有存活的立足点会话。
+//
+// 用途是选 worker 的提示词正文（worker.intranet 变体）。判据只看「有没有活着
+// 的会话」，不看有没有真的在扫内网 —— 有了立足点才有内网可谈，而把它做成
+// 「检测到内网流量才切」会让正文在关键时刻刚出现，模型已经按基础正文走完了。
+//
+// 上游这里还看隧道台账（tunnels 表）；主仓库的隧道族尚未移植，等它落地时
+// 在这里补一段 tunnels 判断，提示词里的「隧道进出」那句同步加回。
+func (s *Server) taskIntranet(taskID int64) bool {
+	if taskID <= 0 || s.sessStore == nil {
+		return false
+	}
+	recs, err := s.sessStore.List(s.ctx, db.SessionAlive)
+	if err != nil {
+		return false
+	}
+	for _, r := range recs {
+		if r.CreatedByTask == taskID {
+			return true
+		}
+	}
+	return false
+}

@@ -20,7 +20,7 @@ var PromptOverride func(agentKey string) (string, bool)
 // user template referencing a catalog variable renders; referencing anything else
 // fails template execution and falls back to the built-in default.
 type PlannerVars struct{ Goal, Scope, AssetSummary, DataDir, Now string }
-type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string }
+type WorkerVars struct{ ProxyAddr, WorkerName, DataDir, Now string; Intranet bool }
 type MainVars struct{ Goal, AssetSummary, FindingsSummary, DataDir, Now string }
 type GoalsVars struct{ EngagementDescription, DataDir, Now string }
 
@@ -56,6 +56,24 @@ func renderSystem(agentKey, def string, vars any) string {
 	return def
 }
 
+// renderSystemVariant 与 renderSystem 相同，但优先读 agentKey+"."+variant 这条
+// DB 正文（如 "worker.intranet"）。变体不存在时退回基础链，因此新增变体不需要
+// 同时改 DB —— 没有覆盖就等同于原来的行为。
+//
+// 存在的理由：worker 在内网期需要多一段「被动侦察优先 / 新网段先审批 / 动静控制」
+// 的纪律，但这段文字不能进基础正文 —— 没有立足点的任务看到「本任务已有立足点」
+// 就是假的。用变体而不是条件拼字符串，才能让运维单独编辑这段且不影响基础正文。
+func renderSystemVariant(agentKey, variant, def string, vars any) string {
+	if variant != "" && PromptOverride != nil {
+		if t, ok := PromptOverride(agentKey + "." + variant); ok && t != "" {
+			if out, err := renderTmpl(t, vars); err == nil {
+				return out
+			}
+		}
+	}
+	return renderSystem(agentKey, def, vars)
+}
+
 func renderTmpl(tmpl string, vars any) (string, error) {
 	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
 	if err != nil {
@@ -89,7 +107,9 @@ func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string, chainTags []st
 	case "planner":
 		return plannerSystem(goal, dataDir, workDir)
 	case "worker":
-		sys := workerSystem("", "", dataDir, workDir)
+		// 预览走基础正文（非内网期）：预览页没有任务上下文，判不了那条任务是不是
+		// 已有立足点。要预览内网变体用 "worker.intranet" 这个 key。
+		sys := workerSystem("", "", dataDir, workDir, false)
 		// 拿 tags 仿一份意图 payload，走的是和运行时同一条链路
 		// （chainskel.ForIntent / RefsGuideForIntent 只看 payload 里的
 		// chain_tags 与 summary），所以预览拼接顺序必须与 worker.go 一致：
@@ -109,6 +129,10 @@ func PreviewSystemPrompt(agentKey, goal, dataDir, workDir string, chainTags []st
 			sys += chainskel.RefsGuideForIntent(payload)
 		}
 		return sys
+	case "worker.intranet":
+		// 内网变体预览：走同一条 workerSystem(intranet=true) 链路，
+		// 所以预览看到的段落顺序和运行时逐字一致（含内网红线尾）。
+		return workerSystem("", "", dataDir, workDir, true)
 	}
 	// 其余（auto/pentest/reporter/自定义）走通用助手形态。
 	return chatSystem(agentKey, dataDir, workDir)

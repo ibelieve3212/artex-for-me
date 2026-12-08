@@ -215,6 +215,12 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0)},
+	// worker.intranet 是 worker 的内网期提示词变体，不是能单独跑的 agent：
+	// 运行时工具解析固定用 key "worker"（见 agent/worker.go 的 workerSystem），
+	// 所以不要给它挂工具/技能绑定（挂了也永远不会生效，只会让清单失真）。
+	// 它存在的唯一意义是：让「内网纪律」那段正文可以被单独编辑，而不用污染
+	// 没有立足点的任务的正文。
+	{"worker.intranet", "执行（内网期）", "worker", "worker 的内网期提示词变体：正文多一段内网纪律，任务已有存活立足点时启用。", nil, false, nil},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).

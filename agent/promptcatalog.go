@@ -116,7 +116,10 @@ func BuiltinPromptSeeds() map[string]string {
 		"planner":   plannerDefaultTmpl,
 		"mainagent": mainAgentDefaultTmpl,
 		"worker":    workerDefaultTmpl,
-		"auto":      autoDefaultTmpl,
-		"pentest":   pentestDefaultTmpl,
+		// worker.intranet 是 worker 的内网期变体（正文多一段内网纪律）。
+		// 运行时按「任务是否已有存活立足点」选择用哪份正文，两者都能单独编辑。
+		"worker.intranet": workerIntranetDefaultTmpl,
+		"auto":            autoDefaultTmpl,
+		"pentest":         pentestDefaultTmpl,
 	}
 }
