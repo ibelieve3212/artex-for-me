@@ -58,6 +58,19 @@ func honeypotConfidence(score float64) string {
 // evaluateHoneypot 是 service 资产落库后的签名评分挂点。
 // best-effort：任何失败都只影响蜜罐标记，不影响资产登记。
 func (t *ToolSet) evaluateHoneypot(assetID int64, v honeydetect.ServiceView) {
+	ScoreAsset(t.as, t.ts, t.worker, t.taskID, assetID, v)
+}
+
+// ScoreAsset 是蜜罐评分入口，工具路径与 HTTP API 路径共用。
+//
+// 为什么抽成独立函数而不是只留 ToolSet 方法：资产有三条落库路径（worker 的
+// insert_assets、httpx 异步回写、UI/API 手动登记）。只在工具路径上挂评分，
+// 手动添加的资产会永远 honeypot_score=0 —— 同一个资产从不同入口进来，判定
+// 结果不一样，这种不一致比不评分更糟。
+//
+// ts/worker/taskID 允许为空：为空时只写资产行，不写探索图 fact。UI 手动登记
+// 时通常拿不到这些上下文，但分数本身仍然有效。
+func ScoreAsset(as *db.AssetStore, ts *db.ExplorationStore, worker string, taskID, assetID int64, v honeydetect.ServiceView) {
 	if assetID <= 0 {
 		return
 	}
@@ -67,13 +80,13 @@ func (t *ToolSet) evaluateHoneypot(assetID int64, v honeydetect.ServiceView) {
 	}
 	// 分数和证据总是落库（哪怕低于阈值）—— 证据留着，将来换了签名库或
 	// 复核时能看出当时看到了什么。
-	if t.as != nil {
-		_ = t.as.SetHoneypotScore(assetID, score, evidence)
+	if as != nil {
+		_ = as.SetHoneypotScore(assetID, score, evidence)
 	}
 	if score < honeypotFactThreshold {
 		return // 弱信号不推结论
 	}
-	if t.ts == nil || t.taskID <= 0 {
+	if ts == nil || taskID <= 0 {
 		return
 	}
 	conf := honeypotConfidence(score)
@@ -87,7 +100,7 @@ func (t *ToolSet) evaluateHoneypot(assetID int64, v honeydetect.ServiceView) {
 		"honeypot_confidence": conf,
 		"honeypot_signatures": evidence,
 	}
-	_, _ = t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, []int64{assetID})
+	_, _ = ts.AddNode(db.KindFact, payload, 5, "confirmed", worker, []int64{assetID})
 }
 
 // urlPort 从 URL 取端口（缺省按 scheme 推断），取不到返回 0。

@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/honeydetect"
 )
 
 // companyScopeInputs accepts both the new [{kind,value}] contract and the
@@ -483,6 +486,8 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 			// service other
 			Port        int    `json:"port"`
 			ServiceName string `json:"service_name"`
+			// Banner 供蜜罐静态签名匹配（HTTP 的 Server 头 / SSH 欢迎语等）。
+			Banner string `json:"banner"`
 			// endpoint
 			Method string           `json:"method"`
 			Params []map[string]any `json:"params"`
@@ -524,8 +529,15 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 					svcIP = a.IP
 				}
 				id, err = as.UpsertHTTPService(db.UpsertHTTPServiceReq{URL: a.URL, Technologies: a.Technologies, StatusCode: a.StatusCode, ContentLength: a.ContentLength, PageTitle: a.PageTitle, FaviconMMH3: a.FaviconMMH3, Auth: a.Auth, IP: svcIP, TaskID: req.TaskID})
+				if err == nil {
+					// 与 worker 的 insert_assets 同一套评分，避免「手动加的资产不评分」。
+					s.scoreHoneypot(as, req.TaskID, id, a.Banner, a.PageTitle, a.URL, 0)
+				}
 			} else {
 				id, err = as.UpsertOtherService(db.UpsertOtherServiceReq{Domain: a.Domain, IP: a.IP, Port: a.Port, ServiceName: a.ServiceName, Auth: a.Auth, TaskID: req.TaskID})
+				if err == nil {
+					s.scoreHoneypot(as, req.TaskID, id, a.Banner, "", "", a.Port)
+				}
 			}
 		case "endpoint":
 			svcIP := a.ServiceIP
@@ -547,4 +559,52 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		results = append(results, result{Index: i, ID: id, Type: a.Type})
 	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
+}
+
+// scoreHoneypot 在 HTTP API 落库后对 service 资产跑蜜罐签名评分，
+// 与 worker 的 insert_assets 走同一个 agent.ScoreAsset。
+//
+// taskID 的探索图上下文按需解析：拿不到就只写资产行（分数仍然有效），
+// 不因为「写不了 fact」而放弃评分。
+func (s *Server) scoreHoneypot(as *db.AssetStore, taskID, assetID int64, banner, title, rawURL string, port int) {
+	if as == nil || assetID <= 0 {
+		return
+	}
+	if port == 0 {
+		port = urlPortOf(rawURL)
+	}
+	var ts *db.ExplorationStore
+	var worker string
+	if taskID > 0 && s.m != nil && s.m.pg != nil {
+		var expID int64
+		if err := s.m.pg.DB.QueryRow(`SELECT exploration_id FROM tasks WHERE id = $1`, taskID).Scan(&expID); err == nil && expID > 0 {
+			ts = s.m.pg.Exploration(expID)
+			worker = "api"
+		}
+	}
+	agent.ScoreAsset(as, ts, worker, taskID, assetID, honeydetect.ServiceView{
+		Port: port, Banner: banner, Title: title,
+	})
+}
+
+// urlPortOf 从 URL 取端口，缺省按 scheme 推断（服务端侧，避免依赖 agent 内部函数）。
+func urlPortOf(raw string) int {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return 0
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return 0
+		}
+		return n
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return 80
+	case "https":
+		return 443
+	}
+	return 0
 }
