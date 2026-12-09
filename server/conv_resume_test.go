@@ -389,3 +389,22 @@ func TestInterruptedDetectedEvenAfterPartialOutput(t *testing.T) {
 			"只认「最后一条是 user」会漏掉这种形态", attempts)
 	}
 }
+
+// 连续被打断两次时不能套娃：【续跑】…【续跑】…【续跑】…
+// 上一轮存的本身就是续跑提示，续跑时必须剥壳取回原始输入再重新包一次。
+func TestConvResumeMessageDoesNotNest(t *testing.T) {
+	orig := "把这件事做完"
+	once := convResumeMessage(orig)
+	// 剥壳：从一次续跑提示里取回原始输入。
+	if got := userMessageText(once); got != orig {
+		t.Fatalf("应剥掉续跑壳取回原始输入，期望 %q，实际 %q", orig, got)
+	}
+	// 再包一次仍然是「一层壳 + 原始输入」，不该出现两个分隔线。
+	twice := convResumeMessage(userMessageText(once))
+	if strings.Count(twice, convResumeDivider) != 1 {
+		t.Fatalf("续跑提示只能有一层壳，实际出现 %d 个分隔线", strings.Count(twice, convResumeDivider))
+	}
+	if !strings.HasSuffix(twice, orig) {
+		t.Fatalf("剥壳后重新包，原始输入必须原样在末尾，实际 %q", twice)
+	}
+}

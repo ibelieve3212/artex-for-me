@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // 被重启打断的 agent 活，自动捡回来接着跑。
@@ -133,7 +135,7 @@ func (s *Server) resumeFindingChecks() int {
 				"请接着把这次验证做完：已经有结论的部分不用重做，缺什么补什么，"+
 				"最后用工具给出最终验证结论（verified / false_positive / inconclusive）。\n"+
 				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", ck.ID)
-			if s.resumeConversationRun(ck.ConversationID, msg, fmt.Sprintf("check %d（finding %d）", ck.ID, ck.FindingID)) {
+			if s.resumeConversationRun(ck.ConversationID, msg, fmt.Sprintf("check %d（finding %d）", ck.ID, ck.FindingID), "check-resume") {
 				n++
 			}
 		}
@@ -147,7 +149,7 @@ func (s *Server) resumeFindingChecks() int {
 				"请接着把这次复测做完：已有结论的部分不用重做，缺什么补什么，"+
 				"最后用工具给出复测结论（fixed / not_fixed / inconclusive）。\n"+
 				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", rt.ID)
-			if s.resumeConversationRun(rt.ConversationID, msg, fmt.Sprintf("retest %d（finding %d）", rt.ID, rt.FindingID)) {
+			if s.resumeConversationRun(rt.ConversationID, msg, fmt.Sprintf("retest %d（finding %d）", rt.ID, rt.FindingID), "check-resume") {
 				n++
 			}
 		}
@@ -159,7 +161,14 @@ func (s *Server) resumeFindingChecks() int {
 }
 
 // resumeConversationRun 在一个已有会话上再跑一轮（异步）。返回是否真的拉起了。
-func (s *Server) resumeConversationRun(convID *int64, msg, label string) bool {
+//
+// tag 是日志前缀（check-resume / conv-resume），让运维一眼看出这条续跑是哪条
+// 路径发起的 —— 三条续跑路径以前共用 "[check-resume]"，读日志时根本分不清。
+//
+// 续跑的那句话会作为一条 user 活动落库：模型那边它本来就在 transcript 里，
+// 但界面只读活动表，不写进去用户就看不到「系统接着上文续跑了」——
+// 会话会在重启后莫名其妙地自己往下走，没人知道发生了什么。
+func (s *Server) resumeConversationRun(convID *int64, msg, label, tag string) bool {
 	if convID == nil || *convID <= 0 {
 		// 没有会话可续（理论上 CreateFindingCheck 总是连会话建的）。
 		// 留着不动，交给 RecoverFindingChecks/Retests 的孤儿兜底封掉。
@@ -167,7 +176,7 @@ func (s *Server) resumeConversationRun(convID *int64, msg, label string) bool {
 	}
 	conv, err := s.m.pg.GetConversation(*convID)
 	if err != nil || conv == nil {
-		log.Printf("[check-resume] %s 的会话 %d 不可用: %v", label, *convID, err)
+		log.Printf("[%s] %s 的会话 %d 不可用: %v", tag, label, *convID, err)
 		return false
 	}
 	busyKey := s.convBusyKey(conv.ID)
@@ -178,7 +187,12 @@ func (s *Server) resumeConversationRun(convID *int64, msg, label string) bool {
 	}
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	log.Printf("[check-resume] 续跑 %s（会话 %d）", label, conv.ID)
+	if _, err := s.m.pg.AppendConvActivity(conv.ID, db.Activity{
+		Worker: conv.AgentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg,
+	}); err != nil {
+		log.Printf("[%s] 写续跑提示失败（会话 %d）: %v", tag, conv.ID, err)
+	}
+	log.Printf("[%s] 续跑 %s（会话 %d）", tag, label, conv.ID)
 	go s.runConversation(conv, msg, busyKey)
 	return true
 }
@@ -192,6 +206,11 @@ const convResumeMaxAttempts = 3
 //  1. 明说被打断、工具调用可能停在半路 —— 否则模型会当成用户新开的话题；
 //  2. 明说已确认的部分不要重做 —— 不然会把已经落库的东西再写一遍；
 //  3. 用醒目的画线把原消息隔开，避免和上面这段指令混成一句。
+//
+// convResumeDivider 是续跑提示与原消息之间的分隔线。既给人看，也用来「拆包」：
+// 连续被打断时靠它把上一次套的壳剥掉，避免【续跑】一层层套娃。
+const convResumeDivider = "──── 上一轮你的输入 ────"
+
 func convResumeMessage(orig string) string {
 	return "【续跑】上一轮对话被服务重启打断（工具调用可能停在半路）。\n" +
 		"请接着把这件事做完：已经确认过的结论不用重做，缺什么补什么；" +
@@ -205,6 +224,11 @@ func userMessageText(detail string) string {
 	detail = strings.TrimSpace(detail)
 	if detail == "" {
 		return ""
+	}
+	// 上一轮要是本身也是一条续跑提示（连续被打断两次），取回原始输入再重新包，
+	// 否则会一层层套下去：【续跑】…【续跑】…【续跑】…
+	if i := strings.Index(detail, convResumeDivider); i >= 0 {
+		return strings.TrimSpace(detail[i+len(convResumeDivider):])
 	}
 	if strings.HasPrefix(detail, "{") {
 		var v struct {
@@ -279,7 +303,7 @@ func (s *Server) resumeInterruptedConversations() {
 			log.Printf("[conv-resume] 会话 %d 计次失败: %v", r.ConvID, err)
 		}
 		if s.resumeConversationRun(&r.ConvID, convResumeMessage(msg),
-			fmt.Sprintf("会话 %d（%s）", r.ConvID, r.AgentKey)) {
+			fmt.Sprintf("会话 %d（%s）", r.ConvID, r.AgentKey), "conv-resume") {
 			resumed++
 		}
 	}
