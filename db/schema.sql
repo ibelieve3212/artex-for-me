@@ -1182,6 +1182,7 @@ CREATE TABLE IF NOT EXISTS finding_retests (
     started_at TIMESTAMPTZ,
     finished_at TIMESTAMPTZ
 );
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS resume_attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
 -- 反证验证管线：finding_checks 是「验证(出生证)/复测(年检)」的统一表。
 -- 本期只开 kind='verify'（复测仍走 finding_retests，不迁移）。与 finding_retests
@@ -1204,6 +1205,9 @@ CREATE TABLE IF NOT EXISTS finding_checks (
     started_at TIMESTAMPTZ,
     finished_at TIMESTAMPTZ
 );
+-- 续跑次数：进程被重启打断后每次续跑前 +1。
+-- 到上限就不再自动捞，否则一条每次都把进程拖死的验证会每次启动都烧一遍 token。
+ALTER TABLE finding_checks ADD COLUMN IF NOT EXISTS resume_attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_finding_checks_history ON finding_checks(finding_id, id DESC);
 -- 一个 finding 同时只允许一个活跃验证（与 finding_retests 的活跃占用同构）。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_checks_active ON finding_checks(finding_id)

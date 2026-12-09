@@ -465,3 +465,95 @@ func TestRetryDropsAbandonedAttemptsTerminal(t *testing.T) {
 		t.Fatalf("彻底放弃时终态必须补上，实际收到: %v", got)
 	}
 }
+
+// 验证/复测的续跑也要有上限：一条「每次跑都把进程拖死」的验证不能永远被捞。
+//
+// 没有上限时它会一直在启动时被拉起：永远得不出结论，且一直占着
+// idx_finding_checks_active 挡死该 finding 之后的所有验证。
+func TestResumeFindingChecksGivesUpAfterMaxAttempts(t *testing.T) {
+	m := newTriggerManager(t)
+
+	var findingID int64
+	if err := m.pg.QueryRow(`INSERT INTO findings (name, severity, status)
+		VALUES ('trigtest-checkcap', 'low', 'open') RETURNING id`).Scan(&findingID); err != nil {
+		t.Skipf("造 finding 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_checks WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+
+	conv := convCounterpart(t, m, db.FindingVerifierAgentKey)
+	var checkID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_checks
+		(finding_id, conversation_id, status, snapshot) VALUES ($1,$2,'running','{}'::jsonb)
+		RETURNING id`, findingID, conv).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	// 已经续跑满上限了。
+	if _, err := m.pg.Exec(`UPDATE finding_checks SET resume_attempts=$2 WHERE id=$1`,
+		checkID, checkResumeMaxAttempts); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newBareServer(m)
+	s.resumeFindingChecks()
+
+	var status, errText string
+	if err := m.pg.QueryRow(`SELECT status, coalesce(error,'') FROM finding_checks WHERE id=$1`,
+		checkID).Scan(&status, &errText); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" {
+		t.Fatalf("到上限的验证必须封成 failed（否则它一直占着活跃占用索引），实际 %q", status)
+	}
+	if !strings.Contains(errText, "放弃自动续跑") {
+		t.Fatalf("放弃时要说清原因，实际 error=%q", errText)
+	}
+	// 关键：必须离开活跃状态，该 finding 才能再发起下一次验证。
+	var activeRows int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM finding_checks
+		WHERE finding_id=$1 AND status IN ('pending','running')`, findingID).Scan(&activeRows); err != nil {
+		t.Fatalf("查活跃验证: %v", err)
+	}
+	if activeRows > 0 {
+		t.Fatal("放弃后仍占着活跃验证位 —— 该 finding 之后再也发不起验证")
+	}
+	if s.isBusyForTest(conv) {
+		t.Fatal("到上限的验证不该再被拉起")
+	}
+}
+
+// 没过上限的验证照旧要续跑（别把上限写成「一律放弃」）。
+func TestResumeFindingCheckStillRunsBelowCap(t *testing.T) {
+	m := newTriggerManager(t)
+
+	var findingID int64
+	if err := m.pg.QueryRow(`INSERT INTO findings (name, severity, status)
+		VALUES ('trigtest-checkrun', 'low', 'open') RETURNING id`).Scan(&findingID); err != nil {
+		t.Skipf("造 finding 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_checks WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+
+	conv := convCounterpart(t, m, db.FindingVerifierAgentKey)
+	var checkID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_checks
+		(finding_id, conversation_id, status, snapshot) VALUES ($1,$2,'running','{}'::jsonb)
+		RETURNING id`, findingID, conv).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newBareServer(m)
+	n := s.resumeFindingChecks()
+	if n != 1 {
+		t.Fatalf("未到上限的验证应被续跑（返回 1），实际 %d", n)
+	}
+	var attempts int
+	if err := m.pg.QueryRow(`SELECT resume_attempts FROM finding_checks WHERE id=$1`,
+		checkID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 1 {
+		t.Fatalf("续跑一次应计一次，实际 %d", attempts)
+	}
+	waitTurnClosed(t, m, conv)
+}

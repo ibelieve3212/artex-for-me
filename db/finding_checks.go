@@ -284,3 +284,31 @@ func (d *DB) RecoverFindingChecks() error {
 	WHERE status IN ('pending','running') AND conversation_id IS NULL`)
 	return err
 }
+
+// BumpCheckResumeAttempt 记一次续跑。超过上限的验证不再自动捞，
+// 避免「每次跑都把进程拖死」的那条验证在每次启动时都烧一遍 token。
+func (d *DB) BumpCheckResumeAttempt(id int64) (int, error) {
+	var n int
+	err := d.QueryRow(`UPDATE finding_checks SET resume_attempts=resume_attempts+1
+		WHERE id=$1 RETURNING resume_attempts`, id).Scan(&n)
+	return n, err
+}
+
+// AbandonCheck 放弃自动续跑：封成 failed 并写明原因，让那条 pending/running
+// 行离开活跃占用索引 —— 否则它挡着同一 finding 之后所有的验证。
+func (d *DB) AbandonCheck(id int64, reason string) error {
+	return d.FinishFindingCheck(id, "failed", reason)
+}
+
+// BumpRetestResumeAttempt 同 BumpCheckResumeAttempt，用于 finding_retests。
+func (d *DB) BumpRetestResumeAttempt(id int64) (int, error) {
+	var n int
+	err := d.QueryRow(`UPDATE finding_retests SET resume_attempts=resume_attempts+1
+		WHERE id=$1 RETURNING resume_attempts`, id).Scan(&n)
+	return n, err
+}
+
+// AbandonRetest 放弃自动续跑（封 failed + 原因）。
+func (d *DB) AbandonRetest(id int64, reason string) error {
+	return d.FinishFindingRetest(id, "failed", reason)
+}

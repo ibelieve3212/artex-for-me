@@ -26,6 +26,11 @@ import (
 // 全部在启动收尾阶段调用，且必须放在 restoreTaskRuntimes 之后：续跑要能挂上
 // 任务探索图（落库工具需要）。
 
+// checkResumeMaxAttempts 是验证/复测自动续跑的次数上限，与触发队列同一口径。
+// 没有它的话，一条「每次跑都把进程拖死」的验证会在每次启动时被反复捞起：
+// 既永远得不出结论，也一直占着 idx_finding_checks_active 挡死该 finding 后续验证。
+const checkResumeMaxAttempts = 3
+
 // triggerResumeMaxAttempts 是自动续跑的次数上限。反复被重启打断的行会被放弃，
 // 避免一条坏输入每次启动都烧一遍 token。
 const triggerResumeMaxAttempts = 3
@@ -131,6 +136,20 @@ func (s *Server) resumeFindingChecks() int {
 		log.Printf("[check-resume] 读取未完成验证失败: %v", err)
 	} else {
 		for _, ck := range checks {
+			// 先计次再判断：即使这次续跑又被打断（赶不上写回），次数也在涨。
+			n2, err := s.m.pg.BumpCheckResumeAttempt(ck.ID)
+			if err != nil {
+				log.Printf("[check-resume] check %d 计次失败: %v", ck.ID, err)
+			} else if n2 > checkResumeMaxAttempts {
+				if err := s.m.pg.AbandonCheck(ck.ID, fmt.Sprintf(
+					"连续 %d 次被中断，已放弃自动续跑，请查看会话后重新验证", n2-1)); err != nil {
+					log.Printf("[check-resume] 放弃 check %d: %v", ck.ID, err)
+				} else {
+					log.Printf("[check-resume] 放弃 check %d（finding %d，已连续被打断 %d 次）",
+						ck.ID, ck.FindingID, n2-1)
+				}
+				continue
+			}
 			msg := fmt.Sprintf("【续跑】上一次验证（check #%d）被服务重启中断，工具调用可能停在半路。\n"+
 				"请接着把这次验证做完：已经有结论的部分不用重做，缺什么补什么，"+
 				"最后用工具给出最终验证结论（verified / false_positive / inconclusive）。\n"+
@@ -145,6 +164,19 @@ func (s *Server) resumeFindingChecks() int {
 		log.Printf("[check-resume] 读取未完成复测失败: %v", err)
 	} else {
 		for _, rt := range retests {
+			n2, err := s.m.pg.BumpRetestResumeAttempt(rt.ID)
+			if err != nil {
+				log.Printf("[check-resume] retest %d 计次失败: %v", rt.ID, err)
+			} else if n2 > checkResumeMaxAttempts {
+				if err := s.m.pg.AbandonRetest(rt.ID, fmt.Sprintf(
+					"连续 %d 次被中断，已放弃自动续跑，请查看会话后重新复测", n2-1)); err != nil {
+					log.Printf("[check-resume] 放弃 retest %d: %v", rt.ID, err)
+				} else {
+					log.Printf("[check-resume] 放弃 retest %d（finding %d，已连续被打断 %d 次）",
+						rt.ID, rt.FindingID, n2-1)
+				}
+				continue
+			}
 			msg := fmt.Sprintf("【续跑】上一次复测（retest #%d）被服务重启中断，工具调用可能停在半路。\n"+
 				"请接着把这次复测做完：已有结论的部分不用重做，缺什么补什么，"+
 				"最后用工具给出复测结论（fixed / not_fixed / inconclusive）。\n"+
