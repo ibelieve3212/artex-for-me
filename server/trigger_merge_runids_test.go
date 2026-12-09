@@ -211,3 +211,90 @@ func TestMergedRunLeavesNoRowsUnfinished(t *testing.T) {
 		}
 	}
 }
+
+// 续跑条目不能被合并掉。
+//
+// 一条被打断后捡回来的触发带着 resumeConvID —— 它必须回到原会话，那里才有上次的
+// transcript。合并会把多条并成一条扔进**新**会话（mergeAllRuns 只搬 runIDs，
+// 不搬会话），被并掉的那几条既丢上文又要从头重做。
+// 实测：3 条 running 行同时续跑，合并模式下只有 1 条回了原会话。
+func TestNextTriggerRunDoesNotMergeResumedConversations(t *testing.T) {
+	// mergeMode=all：续跑条目各自单跑，新活照旧合并。
+	s := &Server{triggerQ: map[string][]triggeredRun{
+		"a": {
+			{agentKey: "a", message: "继续 1", runIDs: []int64{1}, resumeConvID: 100},
+			{agentKey: "a", message: "继续 2", runIDs: []int64{2}, resumeConvID: 200},
+			{agentKey: "a", message: "新活 1", runIDs: []int64{3}},
+			{agentKey: "a", message: "新活 2", runIDs: []int64{4}},
+		},
+	}}
+	cfg := triggerBehavior{runMode: "serial", mergeMode: "all"}
+
+	// 第一条是续跑条目 → 必须单跑，且保留自己的会话。
+	first := s.nextTriggerRun("a", cfg)
+	if first.resumeConvID != 100 {
+		t.Fatalf("第一条续跑条目应保留会话 100，实际 %d", first.resumeConvID)
+	}
+	if len(first.runIDs) != 1 {
+		t.Fatalf("续跑条目不该被合并，runIDs 应只有 1 个，实际 %v", first.runIDs)
+	}
+
+	// 第二条也是续跑条目 → 同样单跑，不能和后面的新活并在一起。
+	second := s.nextTriggerRun("a", cfg)
+	if second.resumeConvID != 200 || len(second.runIDs) != 1 {
+		t.Fatalf("第二条续跑条目应单跑并保留会话 200，实际 conv=%d runIDs=%v",
+			second.resumeConvID, second.runIDs)
+	}
+
+	// 剩下的新活才合并。
+	third := s.nextTriggerRun("a", cfg)
+	if third.resumeConvID != 0 {
+		t.Fatalf("新活合并后不该带 resumeConvID，实际 %d", third.resumeConvID)
+	}
+	if len(third.runIDs) != 2 {
+		t.Fatalf("两条新活应合并成一条（runIDs 2 个），实际 %v", third.runIDs)
+	}
+
+	// by_task 分支同样不能把续跑条目卷进去。
+	s2 := &Server{triggerQ: map[string][]triggeredRun{
+		"b": {
+			{agentKey: "b", message: "m1", runIDs: []int64{11}, taskID: 7, mergeable: true},
+			{agentKey: "b", message: "m2", runIDs: []int64{12}, taskID: 7, mergeable: true, resumeConvID: 9},
+			{agentKey: "b", message: "m3", runIDs: []int64{13}, taskID: 7, mergeable: true},
+		},
+	}}
+	got := s2.nextTriggerRun("b", triggerBehavior{runMode: "serial", mergeMode: "by_task"})
+	if len(got.runIDs) != 2 {
+		t.Fatalf("by_task 只该合并两条没带会话的活，实际 %v", got.runIDs)
+	}
+	for _, id := range got.runIDs {
+		if id == 12 {
+			t.Fatal("带 resumeConvID 的条目被卷进合并组了 —— 它会丢掉原会话")
+		}
+	}
+	// 它必须还在队列里，不能凭空消失。
+	left := s2.triggerQ["b"]
+	found := false
+	for _, it := range left {
+		if it.resumeConvID == 9 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("被排出的续跑条目必须留在队列里等着单跑，不能丢")
+	}
+}
+
+// 续跑条目单跑时，消息必须是「接着上文」的版本，不能变成合并后的拼接稿。
+func TestResumedRunKeepsItsOwnMessage(t *testing.T) {
+	s := &Server{triggerQ: map[string][]triggeredRun{
+		"a": {{agentKey: "a", message: "原始那条", runIDs: []int64{1}, resumeConvID: 55}},
+	}}
+	got := s.nextTriggerRun("a", triggerBehavior{runMode: "serial", mergeMode: "all"})
+	if got.message != "原始那条" {
+		t.Fatalf("续跑条目应保留自己的原始消息，实际 %q", got.message)
+	}
+	if got.resumeConvID != 55 {
+		t.Fatalf("会话必须保住，实际 %d", got.resumeConvID)
+	}
+}

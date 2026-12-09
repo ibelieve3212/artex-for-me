@@ -750,9 +750,31 @@ func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredR
 		s.triggerQ[agentKey] = q[1:]
 		return q[0]
 	}
+	// 续跑条目不能合并。
+	//
+	// 一条「被打断后捡回来」的触发带着 resumeConvID —— 它必须回到那个会话里接着跑，
+	// 那里才有上次的 transcript。合并会把多条并成一条扔进**新**会话（mergeAllRuns
+	// 只搬 runIDs，不搬会话），于是被并掉的几条既丢了上文、又要从头重做一遍。
+	// 实测过：3 条 running 行同时续跑，合并模式下只有 1 条真回到原会话，
+	// 另外 2 条落进新建会话，原来那两个会话里的 ops 全部作废。
+	// 所以这里让续跑条目各自单跑 —— 多跑两次，但每条都保全了自己的上文。
+	if q[0].resumeConvID > 0 {
+		s.triggerQ[agentKey] = q[1:]
+		return q[0]
+	}
 	if cfg.mergeMode == "all" {
-		s.triggerQ[agentKey] = q[:0:0]
-		return mergeAllRuns(q)
+		// 新活照旧全并，续跑条目留在队列里各自跑。
+		group := q[:0:0]
+		rest := q[:0:0]
+		for _, it := range q {
+			if it.resumeConvID > 0 {
+				rest = append(rest, it)
+			} else {
+				group = append(group, it)
+			}
+		}
+		s.triggerQ[agentKey] = rest
+		return mergeAllRuns(group)
 	}
 	// by_task: head + same-task mergeable fires.
 	head := q[0]
@@ -763,7 +785,7 @@ func (s *Server) nextTriggerRun(agentKey string, cfg triggerBehavior) triggeredR
 	group := []triggeredRun{head}
 	rest := q[:0:0] // keep non-matching items in order
 	for _, it := range q[1:] {
-		if it.mergeable && it.taskID == head.taskID {
+		if it.mergeable && it.taskID == head.taskID && it.resumeConvID == 0 {
 			group = append(group, it)
 		} else {
 			rest = append(rest, it)
