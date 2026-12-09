@@ -145,13 +145,22 @@ func TestRetestDeletionAndRestart(t *testing.T) {
 	if err := d.RecoverFindingRetests(); err != nil {
 		t.Fatal(err)
 	}
+	// 带会话的活跃复测不归孤儿兜底管 —— 它由 Server 侧续跑（resumeFindingChecks）。
+	// 老行为是把它一并封成 stopped，等于会话还活着、活却被扔了。
+	mid, _ := d.FindingRetestForConversation(t.Context(), c2.ID)
+	if mid.Status != "running" {
+		t.Fatalf("带会话的复测不该被孤儿兜底封口，实际 status=%q", mid.Status)
+	}
+	// 续跑跑完后自己封账，而且结论要能落下来（这里给的是空 verdict，
+	// 所以会被改写成 failed —— 重点是「不是 stopped、也不是被兜底抢先封掉」）。
 	if err := d.FinishFindingRetest(next.ID, "completed", ""); err != nil {
 		t.Fatal(err)
 	}
 	full, _ := d.FindingRetestForConversation(t.Context(), c2.ID)
-	if full.Status != "stopped" || full.FinishedAt == nil {
-		t.Fatal("restart result overwritten", full)
+	if full.Status != "failed" || full.FinishedAt == nil {
+		t.Fatal("重启后的复测结果没有按自己的终态落库", full)
 	}
+	// 孤儿那条（会话已删）必须是 stopped —— 两种口径不能混。
 	if _, err := d.DeleteFinding(fid); err != nil {
 		t.Fatal(err)
 	}
