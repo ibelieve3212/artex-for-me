@@ -523,7 +523,10 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			}
 			return
 		}
-		if ck != nil && ck.Status == "pending" {
+		// 既接 pending（首次跑）也接 running（重启续跑）：只认 pending 的话，
+		// 续跑一个 running 的 check 就不会装下面这个封账 defer，验证永远停留在
+		// running —— 既不会被记结论，也挡着同一 finding 的下一次验证（活跃占用索引）。
+		if ck != nil && (ck.Status == "pending" || ck.Status == "running") {
 			defer func() {
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "验证已停止或服务已关闭"
@@ -533,13 +536,17 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if ctx.Err() != nil {
 				return
 			}
-			started, err := s.m.pg.StartFindingCheck(ctx, ck.ID)
-			if err != nil {
-				finishReason = err.Error()
-				return
-			}
-			if !started {
-				return
+			// 只有 pending 才需要「开跑」这一步；running 是从上一个进程继承来的，
+			// StartFindingCheck 的 WHERE status='pending' 本来就匹配不上。
+			if ck.Status == "pending" {
+				started, err := s.m.pg.StartFindingCheck(ctx, ck.ID)
+				if err != nil {
+					finishReason = err.Error()
+					return
+				}
+				if !started {
+					return
+				}
 			}
 		}
 	}
@@ -555,7 +562,9 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			}
 			return
 		}
-		if r != nil && r.Status == "pending" {
+		// 同 check：也要接 running（重启续跑），否则续跑的会话不会装封账 defer，
+		// 复测永远挂在 running。
+		if r != nil && (r.Status == "pending" || r.Status == "running") {
 			defer func() {
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "复测已停止或服务已关闭"
@@ -565,13 +574,15 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			if ctx.Err() != nil {
 				return
 			}
-			started, err := s.m.pg.StartFindingRetest(ctx, r.ID)
-			if err != nil {
-				finishReason = err.Error()
-				return
-			}
-			if !started {
-				return
+			if r.Status == "pending" {
+				started, err := s.m.pg.StartFindingRetest(ctx, r.ID)
+				if err != nil {
+					finishReason = err.Error()
+					return
+				}
+				if !started {
+					return
+				}
 			}
 		}
 	}

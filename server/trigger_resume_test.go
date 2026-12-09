@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -59,6 +61,18 @@ func makeConv(t *testing.T, m *Manager) int64 {
 	var id int64
 	if err := m.pg.QueryRow(`INSERT INTO conversations (agent_key) VALUES ('trigtest-agent') RETURNING id`).
 		Scan(&id); err != nil {
+		t.Fatalf("造 conversations: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, id) })
+	return id
+}
+
+// makeConvFor 造一条指定 agent_key 的会话（验证/复测分支靠 agent_key 分流）。
+func makeConvFor(t *testing.T, m *Manager, agentKey string) int64 {
+	t.Helper()
+	var id int64
+	if err := m.pg.QueryRow(`INSERT INTO conversations (agent_key) VALUES ($1) RETURNING id`,
+		agentKey).Scan(&id); err != nil {
 		t.Fatalf("造 conversations: %v", err)
 	}
 	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM conversations WHERE id=$1`, id) })
@@ -276,5 +290,105 @@ func TestRecoverFindingRetestsSealsOnlyOrphans(t *testing.T) {
 	}
 	if liveStatus != "running" {
 		t.Fatalf("带会话的复测不该被孤儿兜底碰，state 应仍为 running，实际 %q", liveStatus)
+	}
+}
+
+// 续跑「已经开跑过」的行（status=running）也必须封账。
+//
+// 这是移植时抄错的一处，症状极隐蔽：
+// runConversationTurn 里原来只在 status=="pending" 时装封账 defer。而
+// UnfinishedFindingChecks / UnfinishedFindingRetests 返回的是 pending **和**
+// running —— 被 SIGTERM 砍断的那一轮，行早就被 StartFindingCheck 标成 running
+// 了。于是续跑时：对话真的跑了一轮（活动条数会增加），但 defer 没装，
+// 行永远停在 running。
+//
+// 后果是双重的：
+//
+//	· 该 finding 的下一次验证被活跃占用索引挡住（永远轮不到）；
+//	· 每次重启都会把它当成未完成再续跑一遍，反复烧 token，日志还显示「续跑 1 条」。
+//
+// 这里不需要真 LLM：没有可用 ChatAgent 时 runConversationTurn 会在
+// resolveChatAgent 处返回，而封账 defer 在此之前就装好了 —— 正好走到这条路径。
+func TestRunningCheckGetsSealedByResume(t *testing.T) {
+	m := newTriggerManager(t)
+
+	var findingID int64
+	if err := m.pg.QueryRow(`INSERT INTO findings (name, severity, status)
+		VALUES ('trigtest-seal-finding', 'low', 'open') RETURNING id`).Scan(&findingID); err != nil {
+		t.Skipf("造 finding 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_checks WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+
+	conv := makeConvFor(t, m, db.FindingVerifierAgentKey)
+	var checkID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_checks (finding_id, conversation_id, status, snapshot)
+		VALUES ($1, $2, 'running', '{}'::jsonb) RETURNING id`, findingID, conv).Scan(&checkID); err != nil {
+		t.Fatalf("造 running check 失败: %v", err)
+	}
+
+	s := &Server{m: m, ctx: context.Background(),
+		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
+	c, err := m.pg.GetConversation(conv)
+	if err != nil || c == nil {
+		t.Fatalf("读会话: %v", err)
+	}
+	// 跑一轮（会在 LLM 不可用处提前返回，封账 defer 已生效）。
+	s.runConversationSync(c, "【续跑】把这次验证做完", s.convBusyKey(conv))
+
+	var status, finishedAt, errText string
+	if err := m.pg.QueryRow(`SELECT status, coalesce(finished_at::text,''), coalesce(error,'')
+		FROM finding_checks WHERE id=$1`, checkID).Scan(&status, &finishedAt, &errText); err != nil {
+		t.Fatal(err)
+	}
+	if status == "running" || status == "pending" {
+		t.Fatalf("续跑 running 的行之后必须封账，实际仍是 %q —— 行会永远挂着，"+
+			"挡着同一 finding 的下一次验证，且每次重启都被重复续跑", status)
+	}
+	if finishedAt == "" {
+		t.Fatalf("封账必须写 finished_at，实际为空（status=%s）", status)
+	}
+	if strings.Contains(errText, "服务重启") {
+		t.Fatalf("不该用「服务重启…已中断」把活扔掉，实际 error=%q", errText)
+	}
+}
+
+// 同理：复测的 running 行续跑后也必须封账。
+func TestRunningRetestGetsSealedByResume(t *testing.T) {
+	m := newTriggerManager(t)
+
+	var findingID int64
+	if err := m.pg.QueryRow(`INSERT INTO findings (name, severity, status)
+		VALUES ('trigtest-seal-retest', 'low', 'open') RETURNING id`).Scan(&findingID); err != nil {
+		t.Skipf("造 finding 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_retests WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+
+	conv := makeConvFor(t, m, db.FindingRetestAgentKey)
+	var retestID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_retests (finding_id, conversation_id, status, snapshot)
+		VALUES ($1, $2, 'running', '{}'::jsonb) RETURNING id`, findingID, conv).Scan(&retestID); err != nil {
+		t.Fatalf("造 running retest 失败: %v", err)
+	}
+
+	s := &Server{m: m, ctx: context.Background(),
+		chatBusy: map[string]bool{}, chatCancel: map[string]context.CancelCauseFunc{}}
+	c, err := m.pg.GetConversation(conv)
+	if err != nil || c == nil {
+		t.Fatalf("读会话: %v", err)
+	}
+	s.runConversationSync(c, "【续跑】把这次复测做完", s.convBusyKey(conv))
+
+	var status, finishedAt string
+	if err := m.pg.QueryRow(`SELECT status, coalesce(finished_at::text,'')
+		FROM finding_retests WHERE id=$1`, retestID).Scan(&status, &finishedAt); err != nil {
+		t.Fatal(err)
+	}
+	if status == "running" || status == "pending" {
+		t.Fatalf("续跑 running 的复测之后必须封账，实际仍是 %q", status)
+	}
+	if finishedAt == "" {
+		t.Fatalf("封账必须写 finished_at，实际为空（status=%s）", status)
 	}
 }

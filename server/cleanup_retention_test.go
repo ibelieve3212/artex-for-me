@@ -53,6 +53,26 @@ func makeTask(t *testing.T, m *Manager, name, status string, ageDays int) int64 
 	return id
 }
 
+// makeTaskDeleted 造一条已软删的任务（deleted_at 非空），updated_at 往前推。
+func makeTaskDeleted(t *testing.T, m *Manager, name string, ageDays int) int64 {
+	t.Helper()
+	var expID int64
+	if err := m.pg.QueryRow(`INSERT INTO explorations (goal) VALUES ($1) RETURNING id`,
+		"retention-test-exp-"+name).Scan(&expID); err != nil {
+		t.Fatalf("造探索失败: %v", err)
+	}
+	var id int64
+	err := m.pg.QueryRow(`
+		INSERT INTO tasks (name, description, goal, status, exploration_id, updated_at, deleted_at)
+		VALUES ($1, 'retention test', 'retention test', 'done', $2,
+		        now() - make_interval(days => $3), now())
+		RETURNING id`, "retention-test-"+name, expID, ageDays).Scan(&id)
+	if err != nil {
+		t.Fatalf("造已删任务失败: %v", err)
+	}
+	return id
+}
+
 // trafficDir 造一个任务流量目录，返回路径。
 func trafficDir(t *testing.T, m *Manager, taskID int64) string {
 	t.Helper()
@@ -215,5 +235,84 @@ func TestLLMRecordsRetentionDeletesOldRows(t *testing.T) {
 	}
 	if left != 1 {
 		t.Fatalf("应只剩 1 条新记录，实际 %d", left)
+	}
+}
+
+// 未终态的任务流量绝不能被清 —— 那可能是正在抓的证据。
+//
+// 这条覆盖 status 白名单的另一半：runing/paused/created 即使 updated_at 很老
+// 也必须留着。老 SQL 里写 ('done','stopped','exhausted') 时，running 恰好不在
+// 里面所以「碰巧安全」，但一旦有人把白名单改成黑名单（NOT IN (...)）就会误删。
+func TestPurgeKeepsNonTerminalTraffic(t *testing.T) {
+	m := newRetentionManager(t)
+	if m == nil {
+		return
+	}
+	want := map[int64]string{}
+	for _, st := range []string{"running", "paused", "created"} {
+		id := makeTask(t, m, "keep-"+st, st, 30)
+		trafficDir(t, m, id)
+		want[id] = st
+	}
+	n, _, err := m.purgeExpiredTaskTraffic(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("未终态任务不该被清，实际清了 %d 个", n)
+	}
+	for id, st := range want {
+		if _, err := os.Stat(filepath.Join(m.dir, "traffic-tasks", itoa64(id))); err != nil {
+			t.Fatalf("状态 %s 的任务 #%d 流量目录不该被删: %v", st, id, err)
+		}
+	}
+}
+
+// 已软删的任务不在清理口径里（SQL 是 deleted_at IS NULL）。
+// 它们可能已被别处接管/归档，清理器不该再动它的目录。
+func TestPurgeSkipsSoftDeletedTask(t *testing.T) {
+	m := newRetentionManager(t)
+	if m == nil {
+		return
+	}
+	id := makeTaskDeleted(t, m, "softdeleted", 30)
+	dir := trafficDir(t, m, id)
+	n, _, err := m.purgeExpiredTaskTraffic(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("已软删的任务不该被清，实际清了 %d 个", n)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("已软删任务的流量目录不该被删: %v", err)
+	}
+}
+
+// 第二遍必须什么都不清（幂等）。
+//
+// 6 小时一次的 ticker 会反复调同一个函数。如果它每次都报「清了 N 个」
+// 或每次都重新统计已删目录，运维会以为清理器在无限删东西。
+func TestPurgeIsIdempotent(t *testing.T) {
+	m := newRetentionManager(t)
+	if m == nil {
+		return
+	}
+	id := makeTask(t, m, "idem", "done", 30)
+	trafficDir(t, m, id)
+
+	n1, freed1, err := m.purgeExpiredTaskTraffic(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1 != 1 || freed1 <= 0 {
+		t.Fatalf("第一遍应清 1 个并报告释放字节，实际 n=%d freed=%d", n1, freed1)
+	}
+	n2, freed2, err := m.purgeExpiredTaskTraffic(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n2 != 0 || freed2 != 0 {
+		t.Fatalf("第二遍应什么都不清，实际 n=%d freed=%d", n2, freed2)
 	}
 }
