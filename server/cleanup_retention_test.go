@@ -316,3 +316,25 @@ func TestPurgeIsIdempotent(t *testing.T) {
 		t.Fatalf("第二遍应什么都不清，实际 n=%d freed=%d", n2, freed2)
 	}
 }
+
+// tick 间隔必须可覆盖、且不接受过小/非法的值 —— 它存在的意义就是让这条
+// 「每 6 小时走一遍」的循环能被真的验证一次。
+func TestRetentionTickOverride(t *testing.T) {
+	t.Setenv("ARTEX_RETENTION_TICK", "")
+	if got := retentionTick(); got != trafficRetentionInterval {
+		t.Fatalf("没配环境变量时应用默认间隔 %s，实际 %s", trafficRetentionInterval, got)
+	}
+	t.Setenv("ARTEX_RETENTION_TICK", "20s")
+	if got := retentionTick(); got != 20*time.Second {
+		t.Fatalf("应接受 20s，实际 %s", got)
+	}
+	// 太小 → 回落默认，避免配成 0 变成忙等。
+	t.Setenv("ARTEX_RETENTION_TICK", "1s")
+	if got := retentionTick(); got != trafficRetentionInterval {
+		t.Fatalf("过小应回落默认，实际 %s", got)
+	}
+	t.Setenv("ARTEX_RETENTION_TICK", "不是时长")
+	if got := retentionTick(); got != trafficRetentionInterval {
+		t.Fatalf("非法值应回落默认，实际 %s", got)
+	}
+}

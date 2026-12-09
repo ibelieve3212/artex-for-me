@@ -46,6 +46,25 @@ const (
 	trafficRetentionInterval = 6 * time.Hour
 )
 
+// retentionTick 是后台循环的实际间隔，可用 ARTEX_RETENTION_TICK 覆盖（如 "20s"）。
+//
+// 为什么留这个口子：这条循环原本永远等 6 小时才走第二遍，等于从未被验证过 ——
+// 出问题只会表现为「保留期配了但东西一直不清」，而且要等半年才看得出来。
+// 覆盖值下限 5 秒，避免误配成 0 变成忙等。启动时把生效间隔打进日志。
+func retentionTick() time.Duration {
+	v := strings.TrimSpace(os.Getenv("ARTEX_RETENTION_TICK"))
+	if v == "" {
+		return trafficRetentionInterval
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 5*time.Second {
+		log.Printf("[retention] ARTEX_RETENTION_TICK=%q 无效或过小，回落 %s", v, trafficRetentionInterval)
+		return trafficRetentionInterval
+	}
+	log.Printf("[retention] tick 间隔被 ARTEX_RETENTION_TICK 覆盖为 %s", d)
+	return d
+}
+
 // trafficRetentionDays 读保留天数。读不到 / 非法 / 负数一律回落默认（关闭）。
 func (m *Manager) trafficRetentionDays() int {
 	if m == nil || m.pg == nil {
@@ -90,7 +109,7 @@ func (m *Manager) startTrafficRetention() {
 	}
 	clean()
 	go func() {
-		t := time.NewTicker(trafficRetentionInterval)
+		t := time.NewTicker(retentionTick())
 		defer t.Stop()
 		for range t.C {
 			clean()
