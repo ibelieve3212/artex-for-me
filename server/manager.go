@@ -286,6 +286,11 @@ const (
 	// defaultConcurrencyLimit is the simultaneous-running-task cap when the feature
 	// is enabled but no explicit limit was saved.
 	defaultConcurrencyLimit = 5
+	// settingLLMRecordsRetentionDays 是 llm_records 的按天保留期：默认 30 天，
+	// 0 = 不清理。见 startLLMRecordsRetention 的每日清理。
+	settingLLMRecordsRetentionDays = "llm_records_retention_days"
+	// defaultLLMRecordsRetentionDays is the retention when the setting is unset.
+	defaultLLMRecordsRetentionDays = 30
 )
 
 // ConcurrencyLimit returns whether the simultaneous-running-task cap is enabled and
@@ -339,6 +344,46 @@ func (m *Manager) SetWorkers(n int) error {
 
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
 func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
+
+// llmRecordsRetentionDays reads settings.llm_records_retention_days (default 30,
+// 0 = keep forever). Unset/unparseable/negative → default.
+func (m *Manager) llmRecordsRetentionDays() int {
+	v, ok, err := m.pg.GetSetting(settingLLMRecordsRetentionDays)
+	if err != nil || !ok {
+		return defaultLLMRecordsRetentionDays
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return defaultLLMRecordsRetentionDays
+	}
+	return n
+}
+
+// startLLMRecordsRetention runs the llm_records retention cleanup once at startup
+// (idempotent — expired rows may predate the setting) and then every 24h, same
+// pattern as the other Manager-start background loops. Retention 0 disables it.
+func (m *Manager) startLLMRecordsRetention() {
+	clean := func() {
+		days := m.llmRecordsRetentionDays()
+		if days <= 0 {
+			return
+		}
+		n, err := m.pg.DeleteLLMRecordsBefore(time.Now().Add(-time.Duration(days) * 24 * time.Hour))
+		if err != nil {
+			log.Printf("[llmrec] retention cleanup: %v", err)
+		} else if n > 0 {
+			log.Printf("[llmrec] retention cleanup: deleted %d records older than %d days", n, days)
+		}
+	}
+	clean()
+	go func() {
+		t := time.NewTicker(24 * time.Hour)
+		defer t.Stop()
+		for range t.C {
+			clean()
+		}
+	}()
+}
 
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
@@ -463,6 +508,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// （node_modules / 镜像层 / git 打包对象 / playwright 浏览器），产出目录一律不碰。
 	// 默认保留 6 小时，设 0 关闭。和磁盘满到起不来相比，这条是兜底。
 	m.startWorkspaceRetention()
+	// 已结束任务的抓包库（data/traffic-tasks/<id>）按天清理，默认关闭（0 天）。
+	// 不加这个兜底，跑大站时单个任务 5-7 GB 会一直堆到磁盘满。
+	m.startTrafficRetention()
+	// llm_records 存完整请求/响应体，默认保留 30 天。
+	m.startLLMRecordsRetention()
 	return m, nil
 }
 

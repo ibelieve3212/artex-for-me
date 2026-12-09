@@ -351,3 +351,16 @@ func nullIfEmpty(s string) any {
 	}
 	return s
 }
+
+// DeleteLLMRecordsBefore 删掉 ts 早于 cutoff 的 LLM 调用记录。
+//
+// 为什么要清：llm_records 保存完整请求/响应体，单条几百 KB 很常见，长期跑下来
+// 是磁盘的主要消耗之一。保留期默认 30 天，设 0 关闭自动清理（见
+// server/manager.go 的 startLLMRecordsRetention）。
+func (d *DB) DeleteLLMRecordsBefore(cutoff time.Time) (int64, error) {
+	res, err := d.Exec(`DELETE FROM llm_records WHERE ts < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

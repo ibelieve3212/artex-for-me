@@ -184,6 +184,17 @@ func TestWorkspaceCacheHoursClamp(t *testing.T) {
 	}
 	defer m.pg.Close()
 
+	// 这个测试会往共享库里写设置项，跑之前先抹掉自己可能留下的残行。
+	// 否则同一条用例第二次跑时，「未设置」那个断言看到的是上一轮写的 12，
+	// 变成顺序依赖 —— 单跑绿、全量红，是最难查的那种假失败。
+	if _, err := m.pg.Exec(`DELETE FROM settings WHERE key = $1`, settingWorkspaceCacheHours); err != nil {
+		t.Fatal(err)
+	}
+	// defer 是 LIFO：这一条会在上面的 Close 之前跑，所以还能用连接。
+	defer func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key = $1`, settingWorkspaceCacheHours)
+	}()
+
 	if got := m.workspaceCacheHours(); got != defaultWorkspaceCacheHours {
 		t.Errorf("未设置时应回落到默认 %d，实际 %d", defaultWorkspaceCacheHours, got)
 	}
