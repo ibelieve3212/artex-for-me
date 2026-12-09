@@ -273,6 +273,28 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
+
+// ---- 系统资源（GET /api/system/resources） ----
+// 后端每 5 秒采一个点、留最近 1 分钟（12 个点），前端只读快照。
+// 为什么要历史：单个瞬时百分比看不出「正在爬升」还是「一直这么高」，
+// 内存从 40% 涨到 75% 和一直 75% 是两件事，前者要警惕泄漏。
+export interface ResourceSample {
+  at: number; // unix 秒
+  cpu: number; // 0-100
+  memory: number; // 0-100
+  disk: number; // 0-100
+}
+
+export interface SystemResources {
+  cpu: { percent: number; cores: number; per_core: number[] };
+  memory: { total: number; used: number; percent: number };
+  disk: { path: string; total: number; used: number; free: number; percent: number };
+  host: { uptime: number; hostname: string; platform: string };
+  process: { heap_mb: number; goroutines: number };
+  history: ResourceSample[];
+  at: number;
+}
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
@@ -1425,6 +1447,9 @@ export const api = {
   // per-agent 绑定 / 轮询 / 中断消耗都覆盖）。
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+
+  // 系统资源快照（CPU/内存/磁盘 + 近 1 分钟走势）。
+  systemResources: () => get<SystemResources>("/system/resources"),
 
   // ---- 一键更新 ----
   // 检查以后端为准：下载是后端做的，浏览器能连 GitHub 而服务器连不上的情况很常见

@@ -45,6 +45,8 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import { TaskResourceBar } from "./_components/task-resource-bar";
+import { QuickStartCard } from "@/components/quick-start-card";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -779,11 +781,21 @@ export default function TasksPage() {
 
   return (
     <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
-      <TabsList className="mx-4 lg:mx-6">
-        <TabsTrigger value="current">当前任务</TabsTrigger>
-        <TabsTrigger value="archived">已归档</TabsTrigger>
-      </TabsList>
+      <div className="relative mx-4 flex flex-wrap items-center gap-3 lg:mx-6">
+        <TabsList>
+          <TabsTrigger value="current">当前任务</TabsTrigger>
+          <TabsTrigger value="archived">已归档</TabsTrigger>
+        </TabsList>
+        {/* 系统资源状态条：相对整行绝对居中，和顶栏出口 IP 对同一条基线 */}
+        <div className="pointer-events-none absolute left-1/2 hidden -translate-x-1/2 md:block">
+          <div className="pointer-events-auto">
+            <TaskResourceBar />
+          </div>
+        </div>
+      </div>
       <TabsContent value="current">
+        {/* 一键开始：填目标 + 选模式，直接建任务 */}
+        <QuickStartCard />
         <Card>
           <CardContent className="flex flex-col gap-4 px-0 pt-6">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">

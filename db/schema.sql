@@ -1574,3 +1574,20 @@ CREATE TABLE IF NOT EXISTS tunnels (
 );
 CREATE INDEX IF NOT EXISTS idx_tunnels_task ON tunnels(task_id);
 CREATE INDEX IF NOT EXISTS idx_tunnels_state ON tunnels(state);
+
+-- 多出口：候选出口列表（url 为空 = "直连" 这种特殊条目）。
+-- 「当前生效」仍由 settings.global_proxy 表示，这张表只是候选清单，
+-- 切换 = POST /api/egress/proxies/{id}/activate → SetGlobalProxy。
+CREATE TABLE IF NOT EXISTS egress_proxies (
+  id          BIGSERIAL PRIMARY KEY,
+  name        TEXT NOT NULL,
+  url         TEXT NOT NULL DEFAULT '',
+  note        TEXT NOT NULL DEFAULT '',
+  enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 同一个地址不重复登记（空 url 除外，空 = "直连"）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_egress_proxies_url
+  ON egress_proxies(url) WHERE url <> '';

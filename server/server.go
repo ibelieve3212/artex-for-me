@@ -21,15 +21,15 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/stage"
-	"github.com/Autumn-27/artex/tunnel"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/kb"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/session"
+	"github.com/Autumn-27/artex/stage"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/tunnel"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -196,6 +196,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 改文件即生效），不存在时回落内嵌库。这里只设路径，不建文件 ——
 	// 建了反而会把内嵌库钉在一个可能过期的副本上。
 	agent.SetHoneypotSignaturesPath(dataDir)
+	// CPU/内存/磁盘后台采样。服务端一直开着就一直在采，仪表盘与任务页
+	// 顶栏读的是同一份快照，不需要前端各自算。
+	startSystemSampler(dataDir)
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -266,8 +269,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
-		s.initSessions()     // 立足点会话子系统：Registry + 启动恢复（DB 存活会话）
-		s.seedSessionTools() // 会话工具 seed 进 tools 表（默认绑 worker/mainagent）
+		s.initSessions()           // 立足点会话子系统：Registry + 启动恢复（DB 存活会话）
+		s.seedSessionTools()       // 会话工具 seed 进 tools 表（默认绑 worker/mainagent）
 		// 启动时把会话工具的实际装配数打出来：»seed 进表 ≠ 会话里能调»，
 		// 两者任一是 0 都意味着模型会拿到 unknown tool。
 		log.Printf("[session] 会话工具已装配 %d 个（registry=%v store=%v）",
@@ -877,6 +880,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
+	// 系统资源快照（CPU/内存/磁盘 + 近 1 分钟走势）。后台 5 秒采样一次，
+	// 这里只读快照 —— 不能让一次请求等 CPU 采样（gopsutil 要两次间隔）。
+	mux.HandleFunc("GET /api/system/resources", s.systemResourcesHandler)
+	// 多出口：候选代理列表。「当前生效」仍是 settings.global_proxy，
+	// 切换出口 = activate，后端调 SetGlobalProxy，所有既有流量路径自动跟着变。
+	mux.HandleFunc("GET /api/egress/proxies", s.egressList)
+	mux.HandleFunc("POST /api/egress/proxies", s.egressCreate)
+	mux.HandleFunc("PUT /api/egress/proxies/{id}", s.egressUpdate)
+	mux.HandleFunc("DELETE /api/egress/proxies/{id}", s.egressDelete)
+	mux.HandleFunc("POST /api/egress/proxies/{id}/activate", s.egressActivate)
+	// 出口 IP 探测：后端真发请求（直连 + 经全局代理两行），不是只校验格式。
+	// 空 body = 只测直连；永远返 200，用 ok 字段表达结果。
+	mux.HandleFunc("POST /api/settings/proxy/test", s.testEgressProxy)
 	// 破甲：总开关/文本、词表预览、预设、拒答样本、兜底模型。
 	mux.HandleFunc("GET /api/armor/status", s.armorStatus)
 	mux.HandleFunc("GET /api/armor/config", s.armorConfig)

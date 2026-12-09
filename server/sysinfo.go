@@ -1,0 +1,209 @@
+package server
+
+// 系统资源采集：CPU / 内存 / 磁盘 + 近 1 分钟的采样走势。
+//
+// 为什么留历史：仪表盘上只显示一个瞬时百分比，看不出"正在爬升"还是"一直这么高"。
+// 内存从 40% 涨到 75% 和一直 75% 是两件事，前者要警惕泄漏。所以后台每 5 秒
+// 采一个点，留最近 1 分钟（12 个点）给前端画迷你走势线。
+//
+// 采样在后台跑，HTTP 接口只读快照 —— 不能让一次请求等 CPU 采样
+// （gopsutil 的 CPU 百分比需要两次采样间隔，阻塞式拿会卡 ~1 秒）。
+
+import (
+	"net/http"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/mem"
+)
+
+const (
+	sysSampleInterval = 5 * time.Second
+	sysSampleKeep     = 12 // 12 × 5s = 60s
+)
+
+// ResourceSample 是单个时间点的一组读数（给趋势线用）。
+type ResourceSample struct {
+	At      int64   `json:"at"`      // unix 秒
+	CPU     float64 `json:"cpu"`     // 0-100
+	Memory  float64 `json:"memory"`  // 0-100
+	Disk    float64 `json:"disk"`    // 0-100
+}
+
+// SystemResources 是仪表盘要的一份完整快照。
+type SystemResources struct {
+	CPU struct {
+		Percent float64   `json:"percent"`
+		Cores   int       `json:"cores"`
+		PerCore []float64 `json:"per_core"`
+	} `json:"cpu"`
+	Memory struct {
+		Total   uint64  `json:"total"`
+		Used    uint64  `json:"used"`
+		Percent float64 `json:"percent"`
+	} `json:"memory"`
+	Disk struct {
+		Path    string  `json:"path"`
+		Total   uint64  `json:"total"`
+		Used    uint64  `json:"used"`
+		Free    uint64  `json:"free"`
+		Percent float64 `json:"percent"`
+	} `json:"disk"`
+	Host struct {
+		Uptime   uint64 `json:"uptime"`
+		Hostname string `json:"hostname"`
+		Platform string `json:"platform"`
+	} `json:"host"`
+	// Go 运行时自身占用（判断进程有没有异常膨胀）
+	Process struct {
+		HeapMB  float64 `json:"heap_mb"`
+		Goroutines int  `json:"goroutines"`
+	} `json:"process"`
+	History []ResourceSample `json:"history"`
+	At      int64            `json:"at"`
+}
+
+type sysSampler struct {
+	mu       sync.RWMutex
+	latest   SystemResources
+	history  []ResourceSample
+	diskPath string
+	started  bool
+}
+
+var sysInfo sysSampler
+
+// diskPathFor 选择要监控的磁盘。
+//
+// 优先看程序所在的盘 —— 数据目录、二进制、日志都在那儿，
+// 而那正是最容易被日志写满的地方。取不到就退回根目录。
+func diskPathFor() string {
+	if runtime.GOOS == "windows" {
+		return "C:\\"
+	}
+	return "/"
+}
+
+// startSystemSampler 启动后台采样。幂等，重复调用不会起多个 goroutine。
+func startSystemSampler(baseDir string) {
+	sysInfo.mu.Lock()
+	if sysInfo.started {
+		sysInfo.mu.Unlock()
+		return
+	}
+	sysInfo.started = true
+	sysInfo.diskPath = diskPathFor()
+	if runtime.GOOS == "windows" && len(baseDir) >= 2 && baseDir[1] == ':' {
+		// D:\ARTEX → "D:\"，跟着数据盘走
+		sysInfo.diskPath = baseDir[:2] + "\\"
+	}
+	sysInfo.mu.Unlock()
+
+	go func() {
+		// 先采一次把 CPU 基线建起来（gopsutil 的 Percent 需要间隔采样）
+		_, _ = cpu.Percent(0, false)
+		t := time.NewTicker(sysSampleInterval)
+		defer t.Stop()
+		for range t.C {
+			sampleOnce()
+		}
+	}()
+}
+
+// sampleOnce 采一次并写入快照与历史。
+func sampleOnce() {
+	var snap SystemResources
+
+	// CPU：interval=0 表示"距上次调用以来"的平均占用，正好配 Ticker
+	if pcts, err := cpu.Percent(0, false); err == nil && len(pcts) > 0 {
+		snap.CPU.Percent = round1(pcts[0])
+	}
+	if per, err := cpu.Percent(0, true); err == nil {
+		snap.CPU.PerCore = make([]float64, 0, len(per))
+		for _, p := range per {
+			snap.CPU.PerCore = append(snap.CPU.PerCore, round1(p))
+		}
+	}
+	snap.CPU.Cores = runtime.NumCPU()
+
+	if vm, err := mem.VirtualMemory(); err == nil {
+		snap.Memory.Total = vm.Total
+		snap.Memory.Used = vm.Used
+		snap.Memory.Percent = round1(vm.UsedPercent)
+	}
+
+	sysInfo.mu.RLock()
+	dp := sysInfo.diskPath
+	sysInfo.mu.RUnlock()
+	if du, err := disk.Usage(dp); err == nil {
+		snap.Disk.Path = dp
+		snap.Disk.Total = du.Total
+		snap.Disk.Used = du.Used
+		snap.Disk.Free = du.Free
+		snap.Disk.Percent = round1(du.UsedPercent)
+	}
+
+	if up, err := host.Uptime(); err == nil {
+		snap.Host.Uptime = up
+	}
+	if hi, err := host.Info(); err == nil {
+		snap.Host.Hostname = hi.Hostname
+		snap.Host.Platform = hi.Platform + " " + hi.PlatformVersion
+	}
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	snap.Process.HeapMB = round1(float64(ms.HeapAlloc) / 1024 / 1024)
+	snap.Process.Goroutines = runtime.NumGoroutine()
+
+	now := time.Now()
+	snap.At = now.Unix()
+
+	sysInfo.mu.Lock()
+	sysInfo.latest = snap
+	sysInfo.history = append(sysInfo.history, ResourceSample{
+		At: now.Unix(), CPU: snap.CPU.Percent,
+		Memory: snap.Memory.Percent, Disk: snap.Disk.Percent,
+	})
+	if len(sysInfo.history) > sysSampleKeep {
+		sysInfo.history = sysInfo.history[len(sysInfo.history)-sysSampleKeep:]
+	}
+	hist := make([]ResourceSample, len(sysInfo.history))
+	copy(hist, sysInfo.history)
+	sysInfo.latest.History = hist
+	sysInfo.mu.Unlock()
+}
+
+// systemResources 返回当前快照（含历史）。首次调用时同步采一次，避免空白。
+func systemResources() SystemResources {
+	sysInfo.mu.RLock()
+	has := sysInfo.latest.At > 0
+	out := sysInfo.latest
+	sysInfo.mu.RUnlock()
+	if !has {
+		sampleOnce()
+		sysInfo.mu.RLock()
+		out = sysInfo.latest
+		sysInfo.mu.RUnlock()
+	}
+	if out.History == nil {
+		out.History = []ResourceSample{}
+	}
+	if out.CPU.PerCore == nil {
+		out.CPU.PerCore = []float64{}
+	}
+	return out
+}
+
+func round1(f float64) float64 {
+	return float64(int(f*10+0.5)) / 10
+}
+
+// systemResourcesHandler 暴露给仪表盘。
+func (s *Server) systemResourcesHandler(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, systemResources())
+}
