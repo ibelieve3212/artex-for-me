@@ -478,9 +478,12 @@ func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMe
 // run ends (clearing busyKey). runConversation wraps it in a goroutine for the
 // fire-and-forget chat path; the P3 trigger queue calls it directly so it can wait
 // for completion before starting the next queued fire for the same agent.
-func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
+//
+// 返回会话终态（completed / failed / stopped）供调用方映射到自己的状态机——
+// 触发队列需要靠它判断这一条到底该封 done 还是留着下次启动续跑。
+func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) (finishStatus, finishReason string) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
-	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+	return s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
 // Register cancellation before returning 202, so an immediate stop/delete cannot
@@ -495,7 +498,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	return ctx, cancel
 }
 
-func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) (finishStatus, finishReason string) {
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
 		s.chatMu.Lock()
@@ -505,7 +508,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
-	finishStatus, finishReason := "failed", "复测未能启动"
+	finishStatus, finishReason = "failed", "复测未能启动"
 	if c.AgentKey == db.FindingVerifierAgentKey {
 		finishStatus, finishReason = "failed", "验证未能启动"
 		// Read without the run cancellation so an immediate stop still seals pending.
@@ -606,6 +609,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
+	return finishStatus, finishReason
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the
@@ -647,10 +651,22 @@ func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64
 	if s.m.pg == nil || s.chatAgentRef() == nil {
 		return
 	}
+	item := triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable}
+	// 先把本次触发落库，再入内存队列。这样重启后仍能捡回来续跑 ——
+	// 队列本身还是内存的（合并/并发逻辑不动），但每一条都有持久化凭据。
+	// 落库失败不拦本次触发：宁可这一条丢了，也不能让数据库抖动卡死整条管线。
+	if id, err := s.m.pg.EnqueueTriggerRun(&db.TriggerRun{
+		AgentKey: agentKey, Title: title, Message: message,
+		TaskID: taskID, TaskDesc: taskDesc, TaskGoal: taskGoal, Mergeable: mergeable,
+	}); err != nil {
+		log.Printf("[trigger] 落库失败（本条仅内存）%s: %v", agentKey, err)
+	} else if id > 0 {
+		item.runIDs = []int64{id}
+	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
 	s.queueMu.Lock()
 	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
+	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], item)
 	s.pumpLocked(agentKey)
 	s.queueMu.Unlock()
 }
@@ -783,6 +799,7 @@ func mergeTriggeredRuns(items []triggeredRun) triggeredRun {
 		taskID:    first.taskID,
 		mergeable: true,
 		// taskDesc/taskGoal left empty: header already embedded above.
+		runIDs: collectRunIDs(items),
 	}
 }
 
@@ -825,25 +842,70 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		taskID:    first.taskID,
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
+		runIDs: collectRunIDs(items),
 	}
+}
+
+// collectRunIDs 把被合并的几条触发对应的 trigger_runs 行 id 拼起来。
+// 合并跑完之后要把这一整组都封账，不然它们会永远停在 pending 被反复续跑。
+func collectRunIDs(items []triggeredRun) []int64 {
+	var ids []int64
+	for _, it := range items {
+		ids = append(ids, it.runIDs...)
+	}
+	return ids
 }
 
 // runTriggeredRun creates the conversation for one queued fire, records the human
 // turn, and runs it synchronously (blocks until the run ends). recover keeps a
 // panic from killing the drain loop and wedging the agent's queue.
+//
+// item.resumeConvID>0 时是重启续跑：不新建会话，直接在原会话上再跑一轮（会话
+// transcript 已落库，模型能接着上文走），跑完再把 trigger_runs 那一行封掉。
 func (s *Server) runTriggeredRun(item triggeredRun) {
+	status, reason := "failed", "未能启动"
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[trigger] run for %s panicked: %v", item.agentKey, r)
+			status, reason = "failed", fmt.Sprint("panic: ", r)
+		}
+		// 封账：done 才不会再续跑；failed 留给人工看，不再自动重试（坏输入反复烧 token）。
+		// running（服务正在关 / 手动停）不是失败，也不该封成 done —— 什么都不写，
+		// 下次启动自然会被 UnfinishedTriggerRuns 捡回来续跑。
+		for _, id := range item.runIDs {
+			if err := s.m.pg.FinishTriggerRun(id, status, reason); err != nil {
+				log.Printf("[trigger] finish run %d: %v", id, err)
+			}
 		}
 	}()
 	pg := s.m.pg
-	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
-	if err != nil {
-		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
-		return
+	var c *db.Conversation
+	if item.resumeConvID > 0 {
+		// 续跑：会话必须还在。被删掉了就退回新建，至少不把活丢掉。
+		if existing, err := pg.GetConversation(item.resumeConvID); err != nil {
+			log.Printf("[trigger] load conversation %d: %v", item.resumeConvID, err)
+		} else if existing != nil {
+			c = existing
+		}
+	}
+	if c == nil {
+		created, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+		if err != nil {
+			log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
+			reason = err.Error()
+			return
+		}
+		c = created
+	}
+	for _, id := range item.runIDs {
+		if err := pg.StartTriggerRun(id, c.ID); err != nil {
+			log.Printf("[trigger] start run %d: %v", id, err)
+		}
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
+	if item.resumeConvID > 0 {
+		msg = triggerResumeMessage(item)
+	}
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)
 	}
@@ -851,7 +913,22 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	convStatus, convReason := s.runConversationSync(c, msg, busyKey)
+	// 会话终态（completed / failed / stopped）→ trigger_runs 终态（done / failed / running）。
+	// 不映射就会把 completed 当成未知值落成 failed —— 那样会话明明回了「已落库完成」，
+	// trigger_runs 却是 failed，白白丢掉一次成功。
+	switch convStatus {
+	case "completed":
+		status, reason = "done", ""
+	case "stopped":
+		// 服务关闭 / 手动停。不封账，留给下次启动续跑。
+		status, reason = "running", convReason
+	default:
+		status, reason = "failed", convReason
+	}
+	if reason != "" {
+		log.Printf("[trigger] run %v for %s: state=%s reason=%s", item.runIDs, item.agentKey, status, reason)
+	}
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

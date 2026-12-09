@@ -1,0 +1,177 @@
+package server
+
+import (
+	"fmt"
+	"log"
+)
+
+// 被重启打断的 agent 活，自动捡回来接着跑。
+//
+// 老问题：进程被 SIGTERM 时，内存里的触发队列蒸发、正在跑的会话被砍在半路，
+// 而「已派发」的去重标记（如 settings.kb_curator_fired_findings）通常已经落库 ——
+// 结果是这条活既没做完、也不会再被派第二次，表现为「自动入库 / 验证」永久卡壳。
+// 用户看到的就是会话停在一句「（运行被中断：服务正在重启…）」。
+//
+// 这里三件事：
+//  1. resumeTriggerRuns   —— 把 trigger_runs 里 pending/running 的行重新入队，
+//     running 且带会话的复用原会话续跑（transcript 已落库，模型能接着上文走）。
+//  2. resumeFindingChecks —— 把上次留下的 pending/running 验证与复测接着做完，
+//     而不是像老代码那样直接封成 stopped 再把活扔回给人。
+//  3. resumeConversationRun —— 在已有会话上再跑一轮的公共帮手。
+//
+// 全部在启动收尾阶段调用，且必须放在 restoreTaskRuntimes 之后：续跑要能挂上
+// 任务探索图（落库工具需要）。
+
+// triggerResumeMaxAttempts 是自动续跑的次数上限。反复被重启打断的行会被放弃，
+// 避免一条坏输入每次启动都烧一遍 token。
+const triggerResumeMaxAttempts = 3
+
+// resumeTriggerRuns 把上次进程没跑完的触发式专家重新排进队列。
+// 非阻塞：只往队列里塞，由 pump 按原有并发 / 合并策略执行。
+func (s *Server) resumeTriggerRuns() {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	rows, err := s.m.pg.UnfinishedTriggerRuns()
+	if err != nil {
+		log.Printf("[trigger-resume] 读取未完成触发失败: %v", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	resumed, fresh, abandoned := 0, 0, 0
+	for i := range rows {
+		r := &rows[i]
+		if r.Attempts >= triggerResumeMaxAttempts {
+			if err := s.m.pg.AbandonTriggerRun(r.ID,
+				fmt.Sprintf("连续 %d 次被中断，已放弃自动续跑", r.Attempts)); err != nil {
+				log.Printf("[trigger-resume] 放弃 run %d: %v", r.ID, err)
+			}
+			abandoned++
+			continue
+		}
+		item := triggeredRun{
+			agentKey:  r.AgentKey,
+			title:     r.Title,
+			message:   r.Message,
+			taskID:    r.TaskID,
+			taskDesc:  r.TaskDesc,
+			taskGoal:  r.TaskGoal,
+			mergeable: r.Mergeable,
+			runIDs:    []int64{r.ID},
+		}
+		if r.ConversationID != nil && *r.ConversationID > 0 {
+			item.resumeConvID = *r.ConversationID
+			resumed++
+		} else {
+			fresh++
+		}
+		s.enqueueResumedTrigger(item)
+	}
+	log.Printf("[trigger-resume] 捡回 %d 条未完成触发（续跑 %d / 重排 %d，放弃 %d）",
+		len(rows), resumed, fresh, abandoned)
+}
+
+// enqueueResumedTrigger 把一条恢复出来的触发直接塞进队列（不重新落库 ——
+// 它已经有 trigger_runs 行了）。刻意跳过「新事件预算」：预算是给新事件用的，
+// 欠下的活必须先还完，否则这条会永远停在 pending。
+func (s *Server) enqueueResumedTrigger(item triggeredRun) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	cfg := s.readTriggerBehavior(item.agentKey)
+	s.queueMu.Lock()
+	s.triggerCfg[item.agentKey] = cfg
+	s.triggerQ[item.agentKey] = append(s.triggerQ[item.agentKey], item)
+	s.pumpLocked(item.agentKey)
+	s.queueMu.Unlock()
+}
+
+// triggerResumeMessage 是重启续跑的开场句。会话上文（含被打断的工具调用）
+// 已经在 transcript 里，所以这里只交代「你被打断了、接着做完」，不重述任务。
+func triggerResumeMessage(item triggeredRun) string {
+	head := "【续跑】上一次触发式运行被服务重启打断，工具调用可能停在半路。\n" +
+		"请接着把这件事做完：已经有结论的部分不用重做，缺什么补什么，" +
+		"最后按你原本的工具约定把结果落库（该入知识库的入库、该改状态的改状态）。\n" +
+		"如果上一轮其实已经做完并落库，直接回「已确认无遗留」结束。"
+	if item.taskID > 0 {
+		head = fmt.Sprintf("【续跑】任务 #%d 的触发式运行", item.taskID) +
+			"被服务重启打断，工具调用可能停在半路。\n" +
+			"请接着把这件事做完：已经有结论的部分不用重做，缺什么补什么，" +
+			"最后按你原本的工具约定把结果落库。\n" +
+			"如果上一轮其实已经做完并落库，直接回「已确认无遗留」结束。"
+	}
+	return head + "\n\n──── 原触发内容 ────\n" + item.message
+}
+
+// resumeFindingChecks 把上次进程留下的 pending/running 验证与复测重新跑起来。
+//
+// 和触发队列同一个病：session 一重启，验证会话被砍断，而 finding_checks /
+// finding_retests 那行躺着不动。老代码直接把它标成 stopped 并提示
+// 「服务重启，已中断，请重新发起」—— 等于把活扔回给人。这里改成续跑。
+//
+// 返回续跑条数（供日志）。
+func (s *Server) resumeFindingChecks() int {
+	if s.m == nil || s.m.pg == nil {
+		return 0
+	}
+	n := 0
+	// 验证（finding_checks）
+	if checks, err := s.m.pg.UnfinishedFindingChecks(); err != nil {
+		log.Printf("[check-resume] 读取未完成验证失败: %v", err)
+	} else {
+		for _, ck := range checks {
+			msg := fmt.Sprintf("【续跑】上一次验证（check #%d）被服务重启中断，工具调用可能停在半路。\n"+
+				"请接着把这次验证做完：已经有结论的部分不用重做，缺什么补什么，"+
+				"最后用工具给出最终验证结论（verified / false_positive / inconclusive）。\n"+
+				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", ck.ID)
+			if s.resumeConversationRun(ck.ConversationID, msg, fmt.Sprintf("check %d（finding %d）", ck.ID, ck.FindingID)) {
+				n++
+			}
+		}
+	}
+	// 复测（finding_retests）
+	if retests, err := s.m.pg.UnfinishedFindingRetests(); err != nil {
+		log.Printf("[check-resume] 读取未完成复测失败: %v", err)
+	} else {
+		for _, rt := range retests {
+			msg := fmt.Sprintf("【续跑】上一次复测（retest #%d）被服务重启中断，工具调用可能停在半路。\n"+
+				"请接着把这次复测做完：已有结论的部分不用重做，缺什么补什么，"+
+				"最后用工具给出复测结论（fixed / not_fixed / inconclusive）。\n"+
+				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", rt.ID)
+			if s.resumeConversationRun(rt.ConversationID, msg, fmt.Sprintf("retest %d（finding %d）", rt.ID, rt.FindingID)) {
+				n++
+			}
+		}
+	}
+	if n > 0 {
+		log.Printf("[check-resume] 共续跑 %d 条未完成的验证/复测", n)
+	}
+	return n
+}
+
+// resumeConversationRun 在一个已有会话上再跑一轮（异步）。返回是否真的拉起了。
+func (s *Server) resumeConversationRun(convID *int64, msg, label string) bool {
+	if convID == nil || *convID <= 0 {
+		// 没有会话可续（理论上 CreateFindingCheck 总是连会话建的）。
+		// 留着不动，交给 RecoverFindingChecks/Retests 的孤儿兜底封掉。
+		return false
+	}
+	conv, err := s.m.pg.GetConversation(*convID)
+	if err != nil || conv == nil {
+		log.Printf("[check-resume] %s 的会话 %d 不可用: %v", label, *convID, err)
+		return false
+	}
+	busyKey := s.convBusyKey(conv.ID)
+	s.chatMu.Lock()
+	if s.chatBusy[busyKey] {
+		s.chatMu.Unlock()
+		return false
+	}
+	s.chatBusy[busyKey] = true
+	s.chatMu.Unlock()
+	log.Printf("[check-resume] 续跑 %s（会话 %d）", label, conv.ID)
+	go s.runConversation(conv, msg, busyKey)
+	return true
+}

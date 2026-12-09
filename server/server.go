@@ -173,6 +173,11 @@ type triggeredRun struct {
 	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
 	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	// runIDs 指向 trigger_runs 表里对应的行（合并时是一组）。落库失败时为空，
+	// 此时行为退回改造前：纯内存，重启就丢。
+	runIDs []int64
+	// resumeConvID > 0 表示这是重启后续跑：不新建会话，直接在原会话上再跑一轮。
+	resumeConvID int64
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
@@ -328,6 +333,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	// 重启续跑：把上次进程没跑完的触发式专家 / 验证 / 复测重新拉起来。
+	// 必须放在 restoreTaskRuntimes 之后：续跑要能挂上任务探索图（落库工具需要）。
+	s.resumeTriggerRuns()
+	s.resumeFindingChecks()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定

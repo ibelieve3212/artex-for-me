@@ -413,10 +413,15 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)
 	}
-	// 只封「没有会话可续」的残留验证行，带会话的由 runConversationTurn 续跑。
+	// 只封「没有会话可续」的残留验证行，带会话的由 resumeFindingChecks 续跑。
 	if err := pg.RecoverFindingChecks(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding checks: %w", err)
+	}
+	// 触发式专家的内存队列落库表。建表失败不阻断启动 —— 退化成纯内存队列，
+	// 行为同改造前（重启丢队列），但服务本身还能用。
+	if err := pg.EnsureTriggerRunsTable(); err != nil {
+		log.Printf("[trigger_runs] create table: %v", err)
 	}
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)

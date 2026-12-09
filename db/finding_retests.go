@@ -253,7 +253,32 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	return tx.Commit()
 }
 
+// UnfinishedFindingRetests 取上次进程留下的未完成复测（带会话的），供启动续跑。
+func (d *DB) UnfinishedFindingRetests() ([]FindingRetest, error) {
+	rows, err := d.Query(`SELECT ` + retestCols + ` FROM finding_retests
+WHERE status IN ('pending','running') ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FindingRetest
+	for rows.Next() {
+		r, err := scanRetest(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// RecoverFindingRetests 是启动时的兜底：只把「没有会话可续」的残留行封成 stopped，
+// 避免它们永远占着 idx_finding_retests_active。带会话的行由 Server 侧续跑
+// （resumeFindingChecks），不在这里判死——transcript 明明是完整的，把活扔回给
+// 人重做是浪费。与 RecoverFindingChecks 保持同一口径。
 func (d *DB) RecoverFindingRetests() error {
-	_, err := d.Exec(`UPDATE finding_retests SET status='stopped', error='服务重启，复测已中断，请重新发起', finished_at=now() WHERE status IN ('pending','running')`)
+	_, err := d.Exec(`UPDATE finding_retests SET status='stopped',
+	error='服务重启，复测已中断，无会话可续，请重新发起', finished_at=now()
+	WHERE status IN ('pending','running') AND conversation_id IS NULL`)
 	return err
 }
