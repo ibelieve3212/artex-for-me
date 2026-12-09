@@ -67,22 +67,56 @@ func isTransientChatErr(err error) bool {
 //     而不是界面卡住半分钟毫无动静。
 func (s *Server) chatWithRetry(ctx context.Context, ca *agent.ChatAgent, agentKey, sessionID, msg string,
 	maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) error {
-	return s.runWithTransientRetry(ctx, agentKey, maxDuration, emit,
-		func(ctx context.Context, budget time.Duration) error {
-			_, err := ca.Chat(ctx, agentKey, sessionID, msg, maxTurns, budget, webSearch, emit)
+	return s.runWithTransientRetryE(ctx, agentKey, maxDuration, emit,
+		func(ctx context.Context, budget time.Duration, emitNow func(db.Activity)) error {
+			_, err := ca.Chat(ctx, agentKey, sessionID, msg, maxTurns, budget, webSearch, emitNow)
 			return err
 		})
 }
 
 // runWithTransientRetry 是重试骨架本身，把「跑一次」抽成回调 —— 这样不用造
 // ChatAgent 也能测清楚「重试几次、什么时候不重试、预算怎么算」。
+//
+// runWithEmit 与 run 的区别只在 emit：它拿到的是「扣住终态」的那个 emit。
 func (s *Server) runWithTransientRetry(ctx context.Context, agentKey string, maxDuration time.Duration,
 	emit func(db.Activity), run func(context.Context, time.Duration) error) error {
+	return s.runWithTransientRetryE(ctx, agentKey, maxDuration, emit,
+		func(ctx context.Context, budget time.Duration, _ func(db.Activity)) error {
+			return run(ctx, budget)
+		})
+}
+
+// runWithTransientRetryE 是真正干活的版本：把「扣住终态的 emit」交给调用方，
+// 调用方用它去跑一次（ChatAgent.Chat 的 emit 参数）。
+func (s *Server) runWithTransientRetryE(ctx context.Context, agentKey string, maxDuration time.Duration,
+	emit func(db.Activity), run func(context.Context, time.Duration, func(db.Activity)) error) error {
 
 	started := time.Now()
 	deadline := started.Add(maxDuration)
 
 	remaining := func() time.Duration { return time.Until(deadline) }
+
+	// 每次尝试的「终态」活动先扣在手里。
+	//
+	// 为什么必须扣：agent.Chat 在模型调用失败时会自己落一条 result 终态
+	// （「终态 model_error：…重试用尽后意图标记为 blocked」）。那一层不知道
+	// 我们还要重试 —— 直接落库的话，同一个会话里会先出现「已失败/已阻断」，
+	// 紧接着出现「已完成」，两个互相矛盾的终态并排摆着，界面和任何读终态的
+	// 消费者都会看糊涂。要重试就把这次尝试的终态作废；真的放弃时才补上。
+	var held []db.Activity
+	emitHold := func(a db.Activity) {
+		if a.Kind == "result" {
+			held = append(held, a)
+			return
+		}
+		emit(a)
+	}
+	flushHeld := func() {
+		for _, a := range held {
+			emit(a)
+		}
+		held = nil
+	}
 
 	var err error
 	for attempt := 0; ; attempt++ {
@@ -97,25 +131,32 @@ func (s *Server) runWithTransientRetry(ctx context.Context, agentKey string, max
 			if err == nil {
 				err = context.DeadlineExceeded
 			}
+			flushHeld()
 			return err
 		}
 
-		err = run(ctx, left)
+		err = run(ctx, left, emitHold)
 		if err == nil {
+			flushHeld()
 			return nil
 		}
 		if ctx.Err() != nil {
 			// 用户手动停 / 服务关闭：不是故障，不该重试。
+			flushHeld()
 			return err
 		}
 		if attempt >= chatTransientRetries || !isTransientChatErr(err) {
+			flushHeld()
 			return err
 		}
 
 		wait := chatRetryBackoff[min(attempt, len(chatRetryBackoff)-1)]
 		if wait >= remaining() {
+			flushHeld()
 			return err
 		}
+		// 这次尝试要作废了：它的终态不能落库。
+		held = nil
 		log.Printf("[conv] 上游抖动，%s 后自动重试（%d/%d）: %v",
 			wait, attempt+1, chatTransientRetries, err)
 		emit(db.Activity{Worker: agentKey, Kind: "text", IsError: true,
@@ -126,6 +167,7 @@ func (s *Server) runWithTransientRetry(ctx context.Context, agentKey string, max
 
 		select {
 		case <-ctx.Done():
+			flushHeld()
 			return err
 		case <-time.After(wait):
 		}

@@ -408,3 +408,60 @@ func TestConvResumeMessageDoesNotNest(t *testing.T) {
 		t.Fatalf("剥壳后重新包，原始输入必须原样在末尾，实际 %q", twice)
 	}
 }
+
+// 重试时，失败那次尝试的终态活动必须被丢掉 —— 否则同一个会话里会留下
+// 「终态 model_error」和「终态 completed」两个互相矛盾的结局。
+// 这正是端到端里看到的形态：result(model_error) → 重试 → result(completed)。
+func TestRetryDropsAbandonedAttemptsTerminal(t *testing.T) {
+	old := chatRetryBackoff
+	chatRetryBackoff = []time.Duration{time.Millisecond}
+	t.Cleanup(func() { chatRetryBackoff = old })
+
+	var got []string
+	emit := func(a db.Activity) { got = append(got, a.Kind+"|"+a.Summary) }
+
+	calls := 0
+	err := (&Server{}).runWithTransientRetryE(context.Background(), "a", time.Minute, emit,
+		func(ctx context.Context, budget time.Duration, emitNow func(db.Activity)) error {
+			calls++
+			if calls == 1 {
+				// 失败那一轮自己落的终态：不该出现在最终记录里。
+				emitNow(db.Activity{Kind: "result", Summary: "终态 model_error：重试用尽"})
+				return errors.New("llm: status 503: service unavailable")
+			}
+			emitNow(db.Activity{Kind: "result", Summary: "终态 completed：做完了"})
+			return nil
+		})
+	if err != nil {
+		t.Fatalf("重试后应成功，实际 %v", err)
+	}
+	joined := strings.Join(got, "\n")
+	if strings.Contains(joined, "model_error") {
+		t.Fatalf("作废那次的终态不该落库，实际收到:\n%s", joined)
+	}
+	if !strings.Contains(joined, "completed") {
+		t.Fatalf("成功那次的终态必须保留，实际收到:\n%s", joined)
+	}
+	// 顺序：重试提示要在成功终态之前。
+	iNote := strings.Index(joined, "自动重试")
+	iDone := strings.Index(joined, "completed")
+	if iNote < 0 || iDone < 0 || iNote > iDone {
+		t.Fatalf("「正在自动重试」应出现在成功终态之前，实际:\n%s", joined)
+	}
+
+	// 反过来：真的放弃时，最后一次的终态必须补上（否则用户看不到任何终态）。
+	calls = 0
+	got = nil
+	err = (&Server{}).runWithTransientRetryE(context.Background(), "a", time.Minute, emit,
+		func(ctx context.Context, budget time.Duration, emitNow func(db.Activity)) error {
+			calls++
+			emitNow(db.Activity{Kind: "result", Summary: "终态 model_error：重试用尽"})
+			return errors.New("llm: status 503: service unavailable")
+		})
+	if err == nil {
+		t.Fatal("一直失败必须返回错误")
+	}
+	if !strings.Contains(strings.Join(got, "\n"), "model_error") {
+		t.Fatalf("彻底放弃时终态必须补上，实际收到: %v", got)
+	}
+}
