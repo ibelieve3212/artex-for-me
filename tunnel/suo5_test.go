@@ -168,3 +168,64 @@ func TestSocks5AuthCodec(t *testing.T) {
 		t.Error("auth 失败/非子协商应答应判 false")
 	}
 }
+
+func TestPayloadDirCandidatesLinuxTomcat(t *testing.T) {
+	// Tomcat 实测形态：pwd 是 CATALINA_HOME，Web 根在 webapps/ROOT 下。
+	// 第一个候选必须仍是历史行为（pwd + URL 目录），兼容 Apache/IIS；
+	// 其中必须包含 webapps/ROOT 下的那个，否则 JSP 永远 404。
+	got := payloadDirCandidates("/usr/local/tomcat", "/hptest")
+	if got[0] != "/usr/local/tomcat/hptest" {
+		t.Fatalf("首选候选应保持历史行为(pwd+URL 目录)，实际 %q", got[0])
+	}
+	found := false
+	for _, d := range got {
+		if d == "/usr/local/tomcat/webapps/ROOT/hptest" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("候选里缺 webapps/ROOT 形态，实际 %v", got)
+	}
+	// URL 在根目录时不应该拼出尾部斜杠。
+	for _, d := range payloadDirCandidates("/var/www/html", "/") {
+		if d != "/var/www/html" && d[:len("/var/www/html")] != "/var/www/html" {
+			t.Fatalf("URL 目录为 / 时不应拼出怪路径: %q", d)
+		}
+		if strings.HasSuffix(d, "/") {
+			t.Fatalf("URL 目录为 / 时不应以斜杠结尾: %q", d)
+		}
+	}
+	if payloadDirCandidates("/var/www/html", "/")[0] != "/var/www/html" {
+		t.Fatalf("Apache 形态首选应为 pwd 本身，实际 %q",
+			payloadDirCandidates("/var/www/html", "/")[0])
+	}
+}
+
+func TestPayloadDirCandidatesWindows(t *testing.T) {
+	got := payloadDirCandidates(`C:\inetpub\wwwroot`, "/")
+	if got[0] != `C:\inetpub\wwwroot` {
+		t.Fatalf("Windows 首选应为 pwd 本身，实际 %q", got[0])
+	}
+	for _, d := range got {
+		if strings.Contains(d, "/") {
+			t.Fatalf("Windows 候选不应混用正斜杠: %q", d)
+		}
+	}
+	// URL 带目录时按反斜杠拼接。
+	got = payloadDirCandidates(`C:\inetpub\wwwroot`, "/app")
+	if got[0] != `C:\inetpub\wwwroot\app` {
+		t.Fatalf("Windows 首选应为 pwd 拼接 URL 目录，实际 %q", got[0])
+	}
+}
+
+func TestPayloadDirCandidatesDedup(t *testing.T) {
+	got := payloadDirCandidates("/var/www/html", "/html")
+	seen := map[string]bool{}
+	for _, d := range got {
+		if seen[d] {
+			t.Fatalf("候选有重复项: %q in %v", d, got)
+		}
+		seen[d] = true
+	}
+}
