@@ -2,7 +2,11 @@
 package tunnel
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -227,5 +231,48 @@ func TestPayloadDirCandidatesDedup(t *testing.T) {
 			t.Fatalf("候选有重复项: %q in %v", d, got)
 		}
 		seen[d] = true
+	}
+}
+
+func TestProbePayloadURLRetriesTransientButNot404(t *testing.T) {
+	// 404 是确定性答案：只打一次就返回，不能把重试预算浪费在「文件不在那」上。
+	var hits404 int32
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits404, 1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv404.Close()
+	if err := probePayloadURL(context.Background(), srv404.URL+"/x.jsp"); err == nil {
+		t.Fatal("404 应该返回错误")
+	}
+	if n := atomic.LoadInt32(&hits404); n != 1 {
+		t.Fatalf("404 应只探测 1 次，实际 %d 次", n)
+	}
+
+	// 非 404 的状态码（payload 不带隧道参数访问会回错误页）算「文件在」，放行。
+	var hits500 int32
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits500, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv500.Close()
+	if err := probePayloadURL(context.Background(), srv500.URL+"/x.jsp"); err != nil {
+		t.Fatalf("非 404 状态码应放行（文件已在 Web 根），实际报错 %v", err)
+	}
+
+	// 传输层失败（连接被断开，模拟新写入 JSP 首访编译超时/瞬时抖动）要重试。
+	var hits int32
+	srvFlaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			panic(http.ErrAbortHandler) // 掐断连接，让客户端拿到传输层错误
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srvFlaky.Close()
+	if err := probePayloadURL(context.Background(), srvFlaky.URL+"/x.jsp"); err != nil {
+		t.Fatalf("瞬时传输失败应重试后成功，实际报错 %v", err)
+	}
+	if n := atomic.LoadInt32(&hits); n != 2 {
+		t.Fatalf("应重试到第 2 次成功，实际 %d 次", n)
 	}
 }

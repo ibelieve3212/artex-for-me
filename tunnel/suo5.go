@@ -15,6 +15,7 @@ package tunnel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -406,8 +407,39 @@ var directHTTP = &http.Client{
 	Transport: &http.Transport{Proxy: nil},
 }
 
+// errPayloadNotFound 是「文件确实不在这个目录」的确定性答案（404）。
+// 与超时/连接失败区分开：前者该立刻换候选目录，后者该重试。
+var errPayloadNotFound = errors.New("payload 404")
+
 // probePayloadURL 平台直连 GET payload URL：可达且非 404 即过。
+//
+// 为什么不幂等：JSP（Tomcat）首次 GET 一个新写入的 .jsp 会触发即时编译，负载
+// 高时单次请求可能超过 directHTTP 的 10s 超时——实测就是这个导致候选目录被逐个
+// 误判成「URL 不可达」，最后部署失败。这类失败是瞬时的，重试两轮即可；而 404 是
+// 确定性答案，立即返回，不浪费重试预算。
 func probePayloadURL(ctx context.Context, rawURL string) error {
+	var last error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 2 * time.Second):
+			}
+		}
+		err := probePayloadURLOnce(ctx, rawURL)
+		if err == nil {
+			return nil
+		}
+		last = err
+		if errors.Is(err, errPayloadNotFound) {
+			return err
+		}
+	}
+	return last
+}
+
+func probePayloadURLOnce(ctx context.Context, rawURL string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return fmt.Errorf("payload URL 非法： %w", err)
@@ -419,7 +451,7 @@ func probePayloadURL(ctx context.Context, rawURL string) error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusNotFound {
-		return fmt.Errorf("payload URL %s 返回 404（写入目录与 URL 不同根？)", rawURL)
+		return fmt.Errorf("%w：%s 返回 404（写入目录与 URL 不同根？)", errPayloadNotFound, rawURL)
 	}
 	return nil
 }
