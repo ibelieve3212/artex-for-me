@@ -499,12 +499,27 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) (finishStatus, finishReason string) {
+	// 开跑前先落库打标记，收尾时清掉。进程被 SIGTERM / 容器重启砍断时这个
+	// defer 不会执行，残留的 turn_started_at 就是下一轮启动时唯一的
+	// 「这一轮没跑完」证据 —— 启动阶段的 resumeInterruptedConversations 靠它续跑。
+	if s.m != nil && s.m.pg != nil {
+		if err := s.m.pg.MarkConversationTurnStart(c.ID); err != nil {
+			log.Printf("[conv %d] 标记开跑失败（不影响本轮）: %v", c.ID, err)
+		}
+	}
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
 		s.chatMu.Lock()
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
 		s.chatMu.Unlock()
+		// 跑完（completed）才清零打断计数；失败/停止都算「这次没跑完」。
+		// 必须放在最后：先清标记再收尾，万一收尾 panic 也不会留下假标记。
+		if s.m != nil && s.m.pg != nil {
+			if err := s.m.pg.FinishConversationTurn(c.ID, finishStatus == "completed"); err != nil {
+				log.Printf("[conv %d] 清开跑标记失败: %v", c.ID, err)
+			}
+		}
 	}()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
@@ -610,7 +625,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
 	// step, so skip the raw-error entry — only surface genuine failures.
-	if _, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
+	if err := s.chatWithRetry(ctx, ca, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
 		finishReason = err.Error()
 		if ctx.Err() == nil {
 			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,

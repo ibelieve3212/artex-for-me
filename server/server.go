@@ -337,6 +337,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// 必须放在 restoreTaskRuntimes 之后：续跑要能挂上任务探索图（落库工具需要）。
 	s.resumeTriggerRuns()
 	s.resumeFindingChecks()
+	// 通用续跑放最后：上两条各自接管了自己派出去的活（未完成的触发行 / 活跃的
+	// 验证行），这里靠 ClaimedConversationIDs 跳过，避免同一轮被跑两遍。
+	// 它补的是前面两条都盖不住的那一类：用户在界面上发起的、跑到一半被重启砍断
+	// 的普通对话 —— 那类会话没有任何一张表记着「还没跑完」，以前直接成了孤儿。
+	s.resumeInterruptedConversations()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定

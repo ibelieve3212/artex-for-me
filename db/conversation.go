@@ -325,3 +325,119 @@ func (d *DB) ConvActivityDetail(convID, id int64) (string, error) {
 	}
 	return s.String, err
 }
+
+// ---------------------------------------------------------------------------
+// 被中断的对话轮次
+//
+// 老问题的根子是「跑没跑完」只存在内存里（s.chatBusy）。进程一被砍，这个信息
+// 就没了，于是重启后没人知道那个会话还有一轮没跑完 —— 用户看到的就是会话停在
+// 半句上，永远不会再有下文。触发式专家（kb_curator / verifier / retester）靠
+// trigger_runs / finding_checks 的行状态兜住了，但**普通对话没有那样一张表**：
+// 用户发一条消息、容器正好重启，这条对话就成了孤儿。
+//
+// 这里用 conversations 上的两个列把「一轮正在跑」持久化：
+//   turn_started_at  非空 = 有争议：要么正在跑，要么被砍在半路
+//   turn_attempts    连续被打断的次数，跑完一轮清零
+// 启动时所有 turn_started_at 非空的会话都值得捡回来 —— 因为那时不可能真有人在跑。
+// ---------------------------------------------------------------------------
+
+// InterruptedTurn 是上一进程留下的一条跑了一半的会话。
+type InterruptedTurn struct {
+	ConvID   int64
+	AgentKey string
+	Attempts int
+	// Msg 是那一轮的用户输入（最后一条 kind='user' 活动）。空表示连输入都没落库。
+	Msg string
+}
+
+// MarkConversationTurnStart 在开跑前打标记。故意先落库再跑：进程被砍时
+// 清标记的 defer 不会执行，这个残留值就是下一轮启动时的证据。
+func (d *DB) MarkConversationTurnStart(id int64) error {
+	_, err := d.Exec(`UPDATE conversations SET turn_started_at=now() WHERE id=$1`, id)
+	return err
+}
+
+// FinishConversationTurn 收尾并清标记。
+//
+// 计数只由续跑路径推进（BumpConversationTurnAttempt），这里**不**再加一 ——
+// 否则「续跑前 +1、收尾时又 +1」会把一次中断算成两次，三次上限实际只撑两次。
+// 正常跑完则清零：上限针对的是「连续被打断」，中间成功过一次就不该累计。
+func (d *DB) FinishConversationTurn(id int64, ok bool) error {
+	if ok {
+		_, err := d.Exec(`UPDATE conversations SET turn_started_at=NULL, turn_attempts=0 WHERE id=$1`, id)
+		return err
+	}
+	_, err := d.Exec(`UPDATE conversations SET turn_started_at=NULL WHERE id=$1`, id)
+	return err
+}
+
+// BumpConversationTurnAttempt 在每次续跑之前计入一次，这样即使这次续跑又被砍断
+// （defer 来不及跑），次数也在涨，不会无限重试。
+func (d *DB) BumpConversationTurnAttempt(id int64) error {
+	_, err := d.Exec(`UPDATE conversations SET turn_attempts=turn_attempts+1 WHERE id=$1`, id)
+	return err
+}
+
+// ClearConversationTurn 只清标记不动计数：用于「没什么可续的」的会话，
+// 免得它每次启动都被扫出来。
+func (d *DB) ClearConversationTurn(id int64) error {
+	_, err := d.Exec(`UPDATE conversations SET turn_started_at=NULL WHERE id=$1`, id)
+	return err
+}
+
+// InterruptedConversationTurns 取所有上一进程没跑完的会话。
+//
+// 续跑要带上一轮的输入，否则模型不知道要接着做什么；取最后一条 kind='user'
+// 活动即可 —— 一轮对话就是「一条 user + N 条助手活动」，中途被打断时那条 user
+// 仍是这一轮的输入。
+func (d *DB) InterruptedConversationTurns() ([]InterruptedTurn, error) {
+	rows, err := d.Query(`
+SELECT c.id, c.agent_key, c.turn_attempts,
+       coalesce((SELECT a.detail FROM conversation_activities a
+                 WHERE a.conversation_id=c.id AND a.kind='user'
+                 ORDER BY a.id DESC LIMIT 1), '')
+FROM conversations c
+WHERE c.turn_started_at IS NOT NULL
+ORDER BY c.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InterruptedTurn
+	for rows.Next() {
+		var r InterruptedTurn
+		if err := rows.Scan(&r.ConvID, &r.AgentKey, &r.Attempts, &r.Msg); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ClaimedConversationIDs 返回已经有别的续跑机制在管的会话：未跑完的触发行、
+// 活跃的验证/复测行。这些会被 resumeTriggerRuns / resumeFindingChecks 各自拉起，
+// 通用续跑再碰一次就是同一轮跑两遍（双倍 token，且两条路径互相覆盖状态）。
+func (d *DB) ClaimedConversationIDs() (map[int64]bool, error) {
+	out := map[int64]bool{}
+	rows, err := d.Query(`
+SELECT conversation_id FROM trigger_runs
+ WHERE state IN ('pending','running') AND conversation_id IS NOT NULL
+UNION
+SELECT conversation_id FROM finding_checks
+ WHERE status IN ('pending','running') AND conversation_id IS NOT NULL
+UNION
+SELECT conversation_id FROM finding_retests
+ WHERE status IN ('pending','running') AND conversation_id IS NOT NULL`)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return out, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
+}

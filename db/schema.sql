@@ -1011,6 +1011,16 @@ CREATE TABLE IF NOT EXISTS conversations (
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
+
+-- 一轮对话「正在跑」的标记。进程被 SIGTERM / 容器重启砍断时，清标记的 defer
+-- 没机会执行 —— 这个非空值就是下一轮启动时唯一的「这一轮被打断了」证据。
+-- 没有它就只能靠「最后一条活动是 user」推断，那漏掉所有已经产出过内容的轮次。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS turn_started_at TIMESTAMPTZ;
+-- 连续被打断的次数。跑完一轮清零；超上限就不再自动续跑，避免坏输入反复烧 token。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS turn_attempts INTEGER NOT NULL DEFAULT 0;
+-- 启动时的续跑查询只扫未封口的行，全表扫没意义。
+CREATE INDEX IF NOT EXISTS idx_conversations_turn_open ON conversations(id) WHERE turn_started_at IS NOT NULL;
+
 DROP TRIGGER IF EXISTS trg_conversations_upd ON conversations;
 CREATE TRIGGER trg_conversations_upd BEFORE UPDATE ON conversations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();

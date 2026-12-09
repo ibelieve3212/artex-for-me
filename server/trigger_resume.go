@@ -1,8 +1,10 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 )
 
 // 被重启打断的 agent 活，自动捡回来接着跑。
@@ -179,4 +181,110 @@ func (s *Server) resumeConversationRun(convID *int64, msg, label string) bool {
 	log.Printf("[check-resume] 续跑 %s（会话 %d）", label, conv.ID)
 	go s.runConversation(conv, msg, busyKey)
 	return true
+}
+
+// convResumeMaxAttempts 是普通对话轮次自动续跑的上限。和触发队列同一口径：
+// 连续被打断 3 次的会话不再自动拉起（多半是每次都把进程拖死的活），
+// 留给人工看一眼，而不是每次启动都再烧一遍 token。
+const convResumeMaxAttempts = 3
+
+// convResumeMessage 是「接着上文继续」的提示词。要点有三：
+//  1. 明说被打断、工具调用可能停在半路 —— 否则模型会当成用户新开的话题；
+//  2. 明说已确认的部分不要重做 —— 不然会把已经落库的东西再写一遍；
+//  3. 用醒目的画线把原消息隔开，避免和上面这段指令混成一句。
+func convResumeMessage(orig string) string {
+	return "【续跑】上一轮对话被服务重启打断（工具调用可能停在半路）。\n" +
+		"请接着把这件事做完：已经确认过的结论不用重做，缺什么补什么；" +
+		"如果你判断上一轮其实已经做完，直接回一句结论确认即可，不要重复执行。\n" +
+		"\n──── 上一轮你的输入 ────\n" + orig
+}
+
+// userMessageText 从最后一条 user 活动里取原文。带附件的消息 Detail 是
+// JSON {text, attachments}，不是纯文本 —— 直接拿去续跑会把一坨 JSON 塞给模型。
+func userMessageText(detail string) string {
+	detail = strings.TrimSpace(detail)
+	if detail == "" {
+		return ""
+	}
+	if strings.HasPrefix(detail, "{") {
+		var v struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal([]byte(detail), &v); err == nil && strings.TrimSpace(v.Text) != "" {
+			return v.Text
+		}
+	}
+	return detail
+}
+
+// resumeInterruptedConversations 捡回「跑到一半进程没了」的普通对话。
+//
+// 这是触发式专家之外的那一大类：用户在界面上发了一条消息、或者某个 agent 的
+// 会话正在跑，容器被重启/被 SIGTERM —— 会话停在半句上，之后永远没有下文。
+// trigger_runs / finding_checks 那两条路径各自兜住了自己派出去的活，但普通对话
+// 没有任何一张表记着「这一轮还没跑完」，于是彻底成了孤儿。用户看到的现象就是
+// 「会话被直接终止，后续没有任何恢复」。
+//
+// 判据不是「最后一条活动是 user」（那样会漏掉已经产出过内容的轮次），
+// 而是 conversations.turn_started_at 非空 —— 那个值只会在两种情况下残留：
+// 正在跑（启动阶段不可能）或被砍断。
+//
+// 必须放在 resumeTriggerRuns / resumeFindingChecks 之后：那两条路径已经接管了
+// 自己的会话，这里靠 ClaimedConversationIDs 跳过，避免同一轮跑两遍。
+func (s *Server) resumeInterruptedConversations() {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	rows, err := s.m.pg.InterruptedConversationTurns()
+	if err != nil {
+		log.Printf("[conv-resume] 读取未完成会话失败: %v", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	claimed, err := s.m.pg.ClaimedConversationIDs()
+	if err != nil {
+		// 拿不到就别续：宁可这一轮不捡，也不能和触发/验证续跑撞车跑两遍。
+		log.Printf("[conv-resume] 读取已接管会话失败，跳过续跑: %v", err)
+		return
+	}
+	resumed, abandoned, skipped := 0, 0, 0
+	for _, r := range rows {
+		if claimed[r.ConvID] {
+			skipped++
+			continue
+		}
+		msg := userMessageText(r.Msg)
+		if msg == "" {
+			// 连用户输入都没落库 —— 没有可续的内容。清掉标记，否则每次启动都扫到它。
+			if err := s.m.pg.ClearConversationTurn(r.ConvID); err != nil {
+				log.Printf("[conv-resume] 清理空会话 %d: %v", r.ConvID, err)
+			}
+			skipped++
+			continue
+		}
+		if r.Attempts >= convResumeMaxAttempts {
+			// 标记置空、计数留着：会话回到「闲置」状态，但不会再被自动拉起。
+			if err := s.m.pg.ClearConversationTurn(r.ConvID); err != nil {
+				log.Printf("[conv-resume] 放弃会话 %d: %v", r.ConvID, err)
+			}
+			log.Printf("[conv-resume] 放弃会话 %d（%s，已连续被打断 %d 次，不再自动续跑）",
+				r.ConvID, r.AgentKey, r.Attempts)
+			abandoned++
+			continue
+		}
+		// 先记一次再拉起：万一这次又被砍断（defer 来不及跑），次数也在涨。
+		if err := s.m.pg.BumpConversationTurnAttempt(r.ConvID); err != nil {
+			log.Printf("[conv-resume] 会话 %d 计次失败: %v", r.ConvID, err)
+		}
+		if s.resumeConversationRun(&r.ConvID, convResumeMessage(msg),
+			fmt.Sprintf("会话 %d（%s）", r.ConvID, r.AgentKey)) {
+			resumed++
+		}
+	}
+	if resumed > 0 || abandoned > 0 {
+		log.Printf("[conv-resume] 捡回 %d 条被中断的对话（放弃 %d 条，跳过 %d 条）",
+			resumed, abandoned, skipped)
+	}
 }
