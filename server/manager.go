@@ -377,7 +377,9 @@ func (m *Manager) startLLMRecordsRetention() {
 	}
 	clean()
 	go func() {
-		t := time.NewTicker(24 * time.Hour)
+		// 间隔与流量那条共用同一个可覆盖值（见 retentionTick）——两条循环
+		// 原本一个 6h 一个 24h，都硬编码，等于从未被真跑过。
+		t := time.NewTicker(retentionTick())
 		defer t.Stop()
 		for range t.C {
 			clean()
