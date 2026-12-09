@@ -47,6 +47,11 @@ func (s *Server) resumeTriggerRuns() {
 			if err := s.m.pg.AbandonTriggerRun(r.ID,
 				fmt.Sprintf("连续 %d 次被中断，已放弃自动续跑", r.Attempts)); err != nil {
 				log.Printf("[trigger-resume] 放弃 run %d: %v", r.ID, err)
+			} else {
+				// 成功也点名：否则运维只知道「放弃 1 条」，不知道是哪个 agent 的哪条活
+				// 被扔了，没法补跑。
+				log.Printf("[trigger-resume] 放弃 run %d（%s，已被中断 %d 次）",
+					r.ID, r.AgentKey, r.Attempts)
 			}
 			abandoned++
 			continue
