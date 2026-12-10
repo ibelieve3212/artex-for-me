@@ -1022,7 +1022,10 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
+	t := // 任务的 ExplorationStore 绑到**工作池**：引擎/派发器/agent 工具有 100+ 处
+		// task.Store.xxx 调用，它们全走这里。让它们用 worker 池，API/UI 继续用主池，
+		// 两类负载从此互不挤占 —— 这也是整个隔离方案唯一需要改的地方。
+		taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.interceptor, m.lane)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1221,7 +1224,10 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
+		t := // 任务的 ExplorationStore 绑到**工作池**：引擎/派发器/agent 工具有 100+ 处
+			// task.Store.xxx 调用，它们全走这里。让它们用 worker 池，API/UI 继续用主池，
+			// 两类负载从此互不挤占 —— 这也是整个隔离方案唯一需要改的地方。
+			taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.interceptor, m.lane)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

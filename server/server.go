@@ -3553,12 +3553,15 @@ func (s *Server) settingsPayload() map[string]any {
 		"workspace_cache_hours": s.m.workspaceCacheHours(),
 		// 运行期风控/并发开关（config.json 的 runtime 段 + 环境变量）。
 		// 这几项是部署级参数，UI 只做回显与临时调整，落盘改配置文件。
-		"endless_run":                rt.EndlessRun,
-		"endless_allow":              rt.EndlessAllow, // 全局熔断：压过任务级三态
-		"cmd_concurrency":            rt.CmdConcurrency,
-		"cmd_queue_limit":            rt.CmdQueueLimit,
-		"brute_force_block":          rt.BruteForceBlock,
-		"cmd_lane":                   lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
+		"endless_run":       rt.EndlessRun,
+		"endless_allow":     rt.EndlessAllow, // 全局熔断：压过任务级三态
+		"cmd_concurrency":   rt.CmdConcurrency,
+		"cmd_queue_limit":   rt.CmdQueueLimit,
+		"brute_force_block": rt.BruteForceBlock,
+		"cmd_lane":          lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
+		// 连接池实况。判定「API 池够不够」只看 api_wait_count 是否持续增长，
+		// 不看体感 —— 这正是拆池前后唯一能证伪的数字。
+		"db_pools":                   s.m.pg.Stats(),
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),

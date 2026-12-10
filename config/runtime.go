@@ -62,6 +62,9 @@ type runtimeFile struct {
 	CmdConcurrency  *int  `json:"cmd_concurrency"`
 	CmdQueueLimit   *int  `json:"cmd_queue_limit"`
 	BruteForceBlock *bool `json:"brute_force_block"`
+	// 连接预算。0/省略 = 用缺省（12/36）。
+	DBMaxConnsAPI    *int `json:"db_max_conns_api"`
+	DBMaxConnsWorker *int `json:"db_max_conns_worker"`
 }
 
 // RuntimePolicy 解析最终生效的运行期开关，优先级：
@@ -170,4 +173,69 @@ func envInt(key string) (int, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// ---------------------------------------------------------------------------
+// 数据库连接预算
+// ---------------------------------------------------------------------------
+
+// DBMaxConnsAPI / DBMaxConnsWorker 的缺省值。
+//
+// 12/36 = 48，与拆分前的单池上限相同 —— 也就是说这个改动**不增加**连接总数，
+// 只是把「谁用哪 12 条」定下来。这是刻意的：PostgreSQL 默认 max_connections=100，
+// 两个池各给 48 就是 96，加上运维 psql、健康检查、可能并存的第二个实例，很容易
+// 撞上 `FATAL: sorry, too many clients already` —— 那比「UI 慢」严重得多。
+const (
+	defaultDBMaxConnsAPI    = 12
+	defaultDBMaxConnsWorker = 36
+)
+
+// DBBudget 是连接预算：API 与 worker 各自的上限。
+type DBBudget struct {
+	// API 只给 API/UI 请求用。这个池永远有余量，所以界面在 worker 打满时仍然响应。
+	API int
+	// Worker 给引擎、派发器、agent 工具调用用。它可以被打满 —— 打满只影响任务快慢。
+	Worker int
+}
+
+// Total 是这条进程占用的连接上限。
+func (b DBBudget) Total() int { return b.API + b.Worker }
+
+// Split 表示是否真的拆成了两个池。Worker<=0 时退回单池（兼容旧配置）。
+func (b DBBudget) Split() bool { return b.Worker > 0 }
+
+// DBBudgetPolicy 解析连接预算，优先级：环境变量 > config.json 的 runtime 段 > 缺省。
+//
+// 向后兼容：老的 ARTEX_DB_MAX_CONNS 表示「单池总上限 T」，这里按 1:3 拆成
+// API=ceil(T/4)、Worker=T-API，语义仍是「总共 T 条」。
+func DBBudgetPolicy() DBBudget {
+	f := Load().Runtime
+	b := DBBudget{API: defaultDBMaxConnsAPI, Worker: defaultDBMaxConnsWorker}
+	if f.DBMaxConnsAPI != nil && *f.DBMaxConnsAPI > 0 {
+		b.API = *f.DBMaxConnsAPI
+	}
+	if f.DBMaxConnsWorker != nil && *f.DBMaxConnsWorker >= 0 {
+		b.Worker = *f.DBMaxConnsWorker
+	}
+
+	// 老开关：整池上限。设了就以它为准重新分配，避免两个语义打架。
+	if v, ok := envInt("ARTEX_DB_MAX_CONNS"); ok && v >= 8 {
+		api := v / 4
+		if api < 4 {
+			api = 4
+		}
+		b.API, b.Worker = api, v-api
+	}
+	if v, ok := envInt("ARTEX_PG_MAX_CONNS_API"); ok && v > 0 {
+		b.API = v
+	}
+	if v, ok := envInt("ARTEX_PG_MAX_CONNS_WORKER"); ok && v >= 0 {
+		b.Worker = v
+	}
+
+	// 下限保护：API 至少 2 条（一条查询 + 一条事务），否则拆了等于没拆。
+	if b.API < 2 {
+		b.API = 2
+	}
+	return b
 }

@@ -8,6 +8,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"strconv"
@@ -113,6 +114,15 @@ type DB struct {
 	// meta 缓存只读配置表（settings / agents / current_prompt / tools / visibility / mcp），
 	// 写路径同步失效，避免高并发 worker 启动时把连接池打满。
 	meta *metaCache
+	// work 是同一份数据库的**另一个连接池**，专供引擎/派发器/agent 工具使用。
+	//
+	// 为什么要拆：database/sql 的连接获取队列是先进先出、没有优先级。几百个 worker
+	// 同时要连接时，API 的请求和 worker 的请求排在同一条队里，API 只是「排得少的
+	// 那个」——它不插队，于是界面看起来像挂了，而 DB 本身毫无压力。
+	//
+	// 拆成两个池就给了 API 一条永远属于自己的 12 条，worker 打满只影响任务快慢。
+	// 注意总量不变（12+36=48）：这不是「更多连接」，是「谁能用哪几条」。
+	work *DB
 }
 
 // ensureDatabase connects to the postgres system database and creates the target
@@ -152,7 +162,8 @@ func Open(dsn string) (*DB, error) {
 	if err := ensureDatabase(dsn); err != nil {
 		return nil, err
 	}
-	sqlDB, err := sql.Open("pgx", dsn)
+	budget := config.DBBudgetPolicy()
+	sqlDB, err := openPool(dsn, budget.API)
 	if err != nil {
 		return nil, err
 	}
@@ -162,16 +173,24 @@ func Open(dsn string) (*DB, error) {
 	// 排队等待空闲连接——同样的负载下变成变慢而不是报错，调用方不必再去区分
 	// "读不到"和"没有"。maxOpenConns 要留出余量给 psql / reset-password.sh 以及
 	// 可能并存的其他实例；若 max_connections 调低过，这里也要跟着往下调。
-	poolMax := configuredMaxOpenConns()
-	sqlDB.SetMaxOpenConns(poolMax)
-	sqlDB.SetMaxIdleConns(poolMax)
-	sqlDB.SetConnMaxLifetime(30 * time.Minute)
-	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
 	d := &DB{DB: sqlDB, dsn: dsn, meta: newMetaCache()}
+	if budget.Split() {
+		workPool, err := openPool(dsn, budget.Worker)
+		if err != nil {
+			sqlDB.Close()
+			return nil, fmt.Errorf("open worker pool: %w", err)
+		}
+		// 两个句柄共享同一个 meta 缓存：配置表只有一份，缓存分两份会互相看不见失效。
+		d.work = &DB{DB: workPool, dsn: dsn, meta: d.meta}
+		log.Printf("[db] 连接预算：API=%d worker=%d 合计=%d（工作池与主池同库不同池，总量不变）",
+			budget.API, budget.Worker, budget.Total())
+	} else {
+		log.Printf("[db] 连接预算：单池 %d 条（worker 池已关闭）", budget.API)
+	}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -186,6 +205,10 @@ func Open(dsn string) (*DB, error) {
 	})
 	if err != nil {
 		sqlDB.Close()
+		return nil, err
+	}
+	if err := d.checkConnBudget(budget); err != nil {
+		d.Close()
 		return nil, err
 	}
 	return d, nil
@@ -639,4 +662,126 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// openPool 建一个封顶的连接池。
+//
+// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
+// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
+// `FATAL: sorry, too many clients already` 这种**错误**。封顶之后超额查询改为
+// 排队等待空闲连接 —— 同样的负载下变成变慢而不是报错。
+func openPool(dsn string, maxConns int) (*sql.DB, error) {
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	if maxConns < 1 {
+		maxConns = 1
+	}
+	sqlDB.SetMaxOpenConns(maxConns)
+	sqlDB.SetMaxIdleConns(maxConns)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
+	return sqlDB, nil
+}
+
+// Work 返回绑定「工作池」的同类型句柄。所有 API/UI 请求继续走主池，
+// 引擎、派发器、agent 工具走它 —— 两类负载的连接从此互不挤占。
+//
+// 返回的仍是 *DB，所以既有的 100 多处调用（task.Store.xxx）一行都不用改：
+// 隔离点靠「谁持有哪个 *DB」决定，不靠改查询。
+func (d *DB) Work() *DB {
+	if d == nil || d.work == nil {
+		return d
+	}
+	return d.work
+}
+
+// Close 关掉两个池。刻意遮蔽掉内嵌 *sql.DB 的 Close —— 否则只关主池，
+// worker 池的连接会留到进程退出才被回收。
+func (d *DB) Close() error {
+	if d == nil {
+		return nil
+	}
+	var first error
+	if d.work != nil {
+		if err := d.work.DB.Close(); err != nil {
+			first = err
+		}
+		d.work = nil
+	}
+	if d.DB != nil {
+		if err := d.DB.Close(); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// PoolStats 是给诊断/压测看的连接池实况。
+type PoolStats struct {
+	APIMax       int   `json:"api_max"`
+	APIInUse     int   `json:"api_in_use"`
+	APIIdle      int   `json:"api_idle"`
+	APIWait      int64 `json:"api_wait_count"` // 主池排队次数：>0 且持续涨 = API 在等连接
+	APIWaitMs    int64 `json:"api_wait_ms"`    // 主池累计等待毫秒
+	WorkerMax    int   `json:"worker_max"`
+	WorkerInUse  int   `json:"worker_in_use"`
+	WorkerIdle   int   `json:"worker_idle"`
+	WorkerWait   int64 `json:"worker_wait_count"`
+	WorkerWaitMs int64 `json:"worker_wait_ms"`
+}
+
+// Pools 汇报两个池的实况。判定「要不要拆/拆得够不够」靠它，不靠体感：
+// APIWait 一直在涨 = 主池不够；WorkerWait 涨而 APIWait 不动 = 工作池不够。
+//
+// 刻意不叫 Stats：*sql.DB 自带 Stats()（sql.DBStats），遮蔽它会让所有既有的
+// d.Stats().WaitDuration 调用编译不过 —— 单池时代的 1000-worker benchmark 就在用。
+func (d *DB) Pools() PoolStats {
+	var ps PoolStats
+	if d == nil {
+		return ps
+	}
+	apply := func(s sql.DBStats, max *int, inUse, idle *int, wait *int64, waitMs *int64) {
+		*max = s.MaxOpenConnections
+		*inUse = s.InUse
+		*idle = s.Idle
+		*wait = s.WaitCount
+		*waitMs = s.WaitDuration.Milliseconds()
+	}
+	if d.DB != nil {
+		apply(d.DB.Stats(), &ps.APIMax, &ps.APIInUse, &ps.APIIdle, &ps.APIWait, &ps.APIWaitMs)
+	}
+	if d.work != nil && d.work.DB != nil {
+		apply(d.work.DB.Stats(), &ps.WorkerMax, &ps.WorkerInUse, &ps.WorkerIdle, &ps.WorkerWait, &ps.WorkerWaitMs)
+	}
+	return ps
+}
+
+// checkConnBudget 核对 PostgreSQL 的 max_connections 够不够我们的预算。
+//
+// 两个池各给 48 就是 96，而 max_connections 默认 100 —— 加上运维 psql、
+// 健康检查、可能并存的第二个实例，撞 `too many clients` 是迟早的事。
+// 撞上去是**全站 500**，比「UI 慢」严重一个数量级，所以宁可启动就喊。
+func (d *DB) checkConnBudget(b config.DBBudget) error {
+	var maxConns int
+	if err := d.QueryRow(`SHOW max_connections`).Scan(&maxConns); err != nil {
+		log.Printf("[db] 读不到 max_connections，跳过连接预算校验: %v", err)
+		return nil
+	}
+	// 留 10 条给运维 psql / 健康检查 / 第二个实例。
+	const reserve = 10
+	if b.Total() > maxConns {
+		return fmt.Errorf("连接预算 %d（API=%d worker=%d）超过数据库 max_connections=%d，"+
+			"这会让高峰期收到 FATAL: sorry, too many clients already；"+
+			"请下调 ARTEX_PG_MAX_CONNS_API / ARTEX_PG_MAX_CONNS_WORKER 或提高 max_connections",
+			b.Total(), b.API, b.Worker, maxConns)
+	}
+	if b.Total() > maxConns-reserve {
+		log.Printf("[db] 警告：连接预算 %d 已接近 max_connections=%d（余量 < %d 条）。"+
+			"运维 psql、健康检查、并存实例都可能抢不到连接。", b.Total(), maxConns, reserve)
+		return nil
+	}
+	log.Printf("[db] max_connections=%d，预算 %d 留有余量 %d 条", maxConns, b.Total(), maxConns-b.Total())
+	return nil
 }
