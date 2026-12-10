@@ -323,6 +323,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingVerifier(); err != nil {
 			log.Printf("[verifier] seed: %v", err)
 		}
+		// 全部预置自定义 agent（reporter/retester/verifier）建完后再做一次技能可见性封口，
+		// 既补齐这批 agent 的默认技能，也写入一次性标志防止重启覆盖用户后续手动开关。
+		if err := m.pg.SeedBuiltinSkillVisibilityFinal(); err != nil {
+			log.Printf("[skills] seed visibility final: %v", err)
+		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent

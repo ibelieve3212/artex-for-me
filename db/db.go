@@ -315,7 +315,7 @@ ON CONFLICT (name) DO NOTHING`,
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
 	// disabled) is seeded directly in schema.sql §F so a raw `psql < schema.sql` init
 	// also gets it. schema.sql is Exec'd on every startup, so it stays idempotent.
-	if err := d.seedBuiltinSkillVisibility(); err != nil {
+	if err := d.SeedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
@@ -365,18 +365,113 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
 // agent keys that should see it by default. The skill FILES themselves live on the
 // filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
-// binding. Skills omitted here (e.g. playwright-cli, scopesentry) ship invisible by
-// default — the user turns them on per-agent when needed. scopesentry additionally
-// declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
-// that MCP is enabled/configured.
+// binding.
+//
+// 口径：以改版 ARTEX-private 的分配表为基底，按各 SKILL.md 正文职责与本仓实际
+// 存在的 agent 布局（worker / pentest / planner / mainagent / auto / verifier /
+// retester / reporter / kb_curator）逐一核对分配：
+//   - recon / vuln-scan / exploit / internal / chains-* / 专项：绑给 worker + pentest
+//     （本仓没有独立 exploit/cloud/avevasion/payout_analyst 四个角色，原本只给它们的
+//     memshell-fallback / c2-supershell / cloud-security / payout-flow-analysis 归并给
+//     worker + pentest，免得落在磁盘上完全孤立）；
+//   - chains-recon / chains-meta / redteam-setup 同时给 planner（规划期侦察收手与转向）；
+//   - playwright-cli（容器已常驻共享浏览器 broker）给 worker + pentest + verifier + retester；
+//   - chains-web / chains-priv / api-recon 同时给 verifier / retester（验证与复测期常用）；
+//   - kb-finding-merge 给 mainagent + pentest + reporter（收尾去重与报告汇总）；
+//   - 自包含且自带完整参考册的 kbc-*（kbc-cdn-origin-tracing / kbc-pentest-execution /
+//     kbc-pentest-redteam）给 worker + pentest；
+//   - 不默认开启（仍保留在技能库可手动按需开）：
+//   - redteam-kit-host-notes：正文专写 Windows PowerShell 路径（本仓主部署为 Linux 容器），
+//     给 Linux worker 读会误导路径；Windows 部署时可在界面手动开；
+//   - scopesentry：需先配 ScopeSentry MCP 的 URL/API Key；
+//   - 其余 kbc-* 与 tgsec-kb / tgsec-offensive：纯路由索引壳，正文指向外部未随镜像打包的
+//     `domains/` 或 `kb/tgsec-qtzuu/` 语料根，开了只会让 agent 读不存在的路径。
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	"api-recon": {"auto", "pentest", "worker", "verifier", "retester"},
+
+	// ── 红队技能包：recon / vuln-scan ──
+	"active-scan":       {"worker", "pentest"},
+	"asset-correlation": {"worker", "pentest", "planner"},
+	"passive-recon":     {"worker", "pentest"},
+	"recon-pipeline":    {"worker", "pentest"},
+	"web-fingerprint":   {"worker", "pentest"},
+	"fofa-recon":        {"worker", "pentest"},
+	"nuclei-scan":       {"worker", "pentest"},
+	"dir-bruteforce":    {"worker", "pentest"},
+	"cn-proxy-pool":     {"worker", "pentest"},
+	"host-enum":         {"worker", "pentest"},
+	"apk-recon":         {"worker", "pentest"},
+	"hunter-recon":      {"worker", "pentest"},
+	"quake-recon":       {"worker", "pentest"},
+	"shodan-recon":      {"worker", "pentest"},
+
+	// ── 红队技能包：exploit ──
+	"credential-attack": {"worker", "pentest"},
+	"unauth-exploit":    {"worker", "pentest"},
+	"shell-handler":     {"worker", "pentest"},
+	"vps-reverse-shell": {"worker", "pentest"},
+	"webshell-toolkit":  {"worker", "pentest"},
+	"memshell-fallback": {"worker", "pentest"},
+	"c2-supershell":     {"worker", "pentest"},
+	"db-utilization":    {"worker", "pentest"},
+
+	// ── 红队技能包：internal（内网渗透/隧道）──
+	"lateral-movement": {"worker", "pentest"},
+	"chisel-tunnel":    {"worker", "pentest"},
+	"frp-tunnel":       {"worker", "pentest"},
+	"fscan-intranet":   {"worker", "pentest"},
+	"gogo-scan":        {"worker", "pentest"},
+	"suo5-tunnel":      {"worker", "pentest"},
+	"tunnel-selection": {"worker", "pentest"},
+	"infra-pivot":      {"worker", "pentest"},
+
+	// ── 攻击链决策索引（chains-*，全部 8 个）──
+	"chains-recon": {"worker", "pentest", "planner"},
+	"chains-web":   {"worker", "pentest", "verifier", "retester"},
+	"chains-priv":  {"worker", "pentest", "verifier"},
+	"chains-app":   {"worker", "pentest"},
+	"chains-rev":   {"worker", "pentest"},
+	"chains-ad":    {"worker", "pentest"},
+	"chains-meta":  {"worker", "pentest", "planner"},
+	"chains-pivot": {"worker", "pentest"},
+
+	// ── 红队技能包：plan / 专项 / 浏览器 / 收尾 ──
+	"redteam-setup":        {"planner", "worker", "pentest"},
+	"cloud-security":       {"worker", "pentest"},
+	"code-audit":           {"worker", "pentest"},
+	"payout-flow-analysis": {"worker", "pentest"},
+	"playwright-cli":       {"worker", "pentest", "verifier", "retester"},
+	"kb-finding-merge":     {"mainagent", "pentest", "reporter"},
+
+	// ── 自包含参考型 kbc-*（自带 references/，不强依赖外部语料根）──
+	"kbc-cdn-origin-tracing": {"worker", "pentest"},
+	"kbc-pentest-execution":  {"worker", "pentest"},
+	"kbc-pentest-redteam":    {"worker", "pentest"},
 }
 
-// seedBuiltinSkillVisibility binds the shipped built-in skills to their default
-// agents. Insert-if-absent (ON CONFLICT DO NOTHING) so a user's later toggle-off is
-// never resurrected on restart — matches the browser-MCP / intercept-rule seed policy.
-func (d *DB) seedBuiltinSkillVisibility() error {
+// SeedBuiltinSkillVisibility binds the shipped built-in skills to their default
+// agents. Gated by a versioned settings flag so:
+//   - 老库升级后能补齐本版新增的默认绑定；
+//   - 用户之后在界面手动关掉某个可见性，重启时不会被重新拉回（ToggleSkillVisibility
+//     关闭时做 DELETE，所以不能每次启动无条件 INSERT）。
+//
+// 同时在 db.Open（覆盖内置 agent）和 server 启动所有预置子 agent（verifier/retester/
+// reporter 等）之后调用：先绑内置 agent，再在预置 agent 全部入库后补绑并置完成标志。
+func (d *DB) SeedBuiltinSkillVisibility() error {
+	return d.seedBuiltinSkillVisibility(false)
+}
+
+// SeedBuiltinSkillVisibilityFinal 在全部预置自定义 agent（verifier/retester/reporter）
+// 建完之后执行，补齐对它们的技能可见性并写入完成标志，避免重启后覆盖用户手动关闭。
+func (d *DB) SeedBuiltinSkillVisibilityFinal() error {
+	return d.seedBuiltinSkillVisibility(true)
+}
+
+func (d *DB) seedBuiltinSkillVisibility(markDone bool) error {
+	const flag = "builtin_skill_visibility_seed_v2"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
 	for skillName, agentKeys := range builtinSkillVisibility {
 		for _, key := range agentKeys {
 			if _, err := d.Exec(`
@@ -386,6 +481,9 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 				return fmt.Errorf("skill %s → agent %s: %w", skillName, key, err)
 			}
 		}
+	}
+	if markDone {
+		return d.SetSetting(flag, "done")
 	}
 	return nil
 }
