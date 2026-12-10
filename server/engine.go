@@ -686,18 +686,23 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	return false, []string{emptyTurnNudge}, ""
 }
 
-// plannerSteerHooks 把「空转回合」续跑那层挂到 planner 轮上。planner 不吃 guard
-// (它不调工具改目标,guard 的拦截规则据本就不适用),也没有 steer 队列(steer_work
-// 纠偏的是 worker 意图而非规划轮),所以 inner 留空、drain 给一个永不命中的空函数
+// plannerSteerHooks 把「空转回合」续跑那层挂到 planner 轮上。planner 手里有 Bash
+// 和默认工具集，所以和 worker 一样要过 guard（命令并发闸门 / 爆破拦截 / 审批规则）——
+// inner 挂任务的 guard，PreToolUse 会先看纠偏与停滞干预，再落到 guard 裁决。
+// 没有 steer 队列（steer_work 纠偏的是 worker 意图），drain 给一个永不命中的空函数
 // —— steerHooks.PreToolUse 会无条件调 drain,不能传 nil。计数与 worker 一样是「本轮
 // 的总量」:每轮 Plan() 新建一份,上限仍然读同一个旋钮。
 func plannerSteerHooks(e *Engine, t *Task) steerHooks {
-	return steerHooks{
+	h := steerHooks{
 		drain:  func() (string, bool) { return "", false },
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
 		label:  fmt.Sprintf("planner · task %s", t.ID),
 	}
+	if t != nil && t.Guard != nil {
+		h.inner = t.Guard.Hooks()
+	}
+	return h
 }
 
 // KillWork cancels the in-flight work running intentID (planner's kill_work tool).
@@ -958,6 +963,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
+		// guard 的 ask 审批要靠 ctx 里的任务信息落 pending 行并把审批卡片推进会话流；
+		// planner 现在也过 guard，不注入这段的话审批记录会变成无主的全局条目。
+		ectx = intercept.WithTaskContext(ectx, t.ID, "planner", emit)
 		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').

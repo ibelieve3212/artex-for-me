@@ -50,6 +50,12 @@ func (s *Server) resumeTriggerRuns() {
 		return
 	}
 	resumed, fresh, abandoned := 0, 0, 0
+	// 同一会话可能挂着多条 run 行（上一次合并触发一次跑 N 条，封账前进程被砍）。
+	// 这些行必须并成一次续跑：各自入队会让同一个会话被并发跑 N 遍（chatBusy 只是个
+	// 布尔，拦不住），transcript 重复、token 白烧。这里按会话归并，runIDs 全带上，
+	// 跑完一起封账。
+	var items []triggeredRun
+	byConv := map[int64]int{} // convID → items 下标
 	for i := range rows {
 		r := &rows[i]
 		if r.Attempts >= triggerResumeMaxAttempts {
@@ -65,6 +71,16 @@ func (s *Server) resumeTriggerRuns() {
 			abandoned++
 			continue
 		}
+		if r.ConversationID != nil && *r.ConversationID > 0 {
+			if idx, ok := byConv[*r.ConversationID]; ok {
+				items[idx].runIDs = append(items[idx].runIDs, r.ID)
+				continue
+			}
+			byConv[*r.ConversationID] = len(items)
+			resumed++
+		} else {
+			fresh++
+		}
 		item := triggeredRun{
 			agentKey:  r.AgentKey,
 			title:     r.Title,
@@ -77,10 +93,10 @@ func (s *Server) resumeTriggerRuns() {
 		}
 		if r.ConversationID != nil && *r.ConversationID > 0 {
 			item.resumeConvID = *r.ConversationID
-			resumed++
-		} else {
-			fresh++
 		}
+		items = append(items, item)
+	}
+	for _, item := range items {
 		s.enqueueResumedTrigger(item)
 	}
 	log.Printf("[trigger-resume] 捡回 %d 条未完成触发（续跑 %d / 重排 %d，放弃 %d）",
@@ -156,6 +172,10 @@ func (s *Server) resumeFindingChecks() int {
 				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", ck.ID)
 			if s.resumeConversationRun(ck.ConversationID, msg, fmt.Sprintf("check %d（finding %d）", ck.ID, ck.FindingID), "check-resume") {
 				n++
+			} else if err := s.m.pg.RollbackCheckResumeAttempt(ck.ID); err != nil {
+				// 续跑没拉起来（会话忙/不存在），这次计次不算数 —— 否则几次空转
+				// 就把 3 次预算耗光，这条验证一次都没真跑过却被封成 failed。
+				log.Printf("[check-resume] check %d 退回续跑计数失败: %v", ck.ID, err)
 			}
 		}
 	}
@@ -183,6 +203,8 @@ func (s *Server) resumeFindingChecks() int {
 				"如果上一轮其实已经得出结论并落库，直接回「已确认无遗留」结束。", rt.ID)
 			if s.resumeConversationRun(rt.ConversationID, msg, fmt.Sprintf("retest %d（finding %d）", rt.ID, rt.FindingID), "check-resume") {
 				n++
+			} else if err := s.m.pg.RollbackRetestResumeAttempt(rt.ID); err != nil {
+				log.Printf("[check-resume] retest %d 退回续跑计数失败: %v", rt.ID, err)
 			}
 		}
 	}
@@ -337,6 +359,9 @@ func (s *Server) resumeInterruptedConversations() {
 		if s.resumeConversationRun(&r.ConvID, convResumeMessage(msg),
 			fmt.Sprintf("会话 %d（%s）", r.ConvID, r.AgentKey), "conv-resume") {
 			resumed++
+		} else if err := s.m.pg.RollbackConversationTurnAttempt(r.ConvID); err != nil {
+			// 同上：没拉起来就不该占一次续跑预算。
+			log.Printf("[conv-resume] 会话 %d 退回续跑计数失败: %v", r.ConvID, err)
 		}
 	}
 	if resumed > 0 || abandoned > 0 {

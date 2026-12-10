@@ -425,6 +425,13 @@ func (d *DB) BumpConversationTurnAttempt(id int64) error {
 	return err
 }
 
+// RollbackConversationTurnAttempt 退回一次续跑计数，用于「记了次数但会话忙 /
+// 不存在，这一轮根本没跑起来」的情况，避免几次空转就把 3 次预算耗光。
+func (d *DB) RollbackConversationTurnAttempt(id int64) error {
+	_, err := d.Exec(`UPDATE conversations SET turn_attempts=GREATEST(turn_attempts-1,0) WHERE id=$1`, id)
+	return err
+}
+
 // ClearConversationTurn 只清标记不动计数：用于「没什么可续的」的会话，
 // 免得它每次启动都被扫出来。
 func (d *DB) ClearConversationTurn(id int64) error {

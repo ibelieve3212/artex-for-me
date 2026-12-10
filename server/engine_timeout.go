@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 )
 
 // 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
@@ -74,6 +75,13 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 	}
 	deadlineAt := t.lifecycleSnapshot().DeadlineAt
 	if deadlineAt > 0 {
+		// 本进程还没盖过章时，DB 里的 deadline_at 只可能是上一次运行的遗留。无休止
+		// 模式开着就不能认它：否则「重启前带超时跑过、之后改成 endless」的任务会在
+		// 重启后按旧期限被收尾，而 DTO 上 endless_run_effective 明明显示 true。
+		// 运行中切换 endless 不受影响 —— 那种情况 e.deadline 里已有本进程盖的章。
+		if config.EndlessEffective(t.EndlessRun) {
+			return 0
+		}
 		e.deadline.Store(t.ID, deadlineAt)
 		return deadlineAt
 	}
@@ -275,6 +283,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	}
 	defer e.decInflight(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
+	fctx = intercept.WithTaskContext(fctx, t.ID, "planner", emit)
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("任务超时收尾·终局判定(第 %d 轮)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)

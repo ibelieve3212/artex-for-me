@@ -294,6 +294,14 @@ func (d *DB) BumpCheckResumeAttempt(id int64) (int, error) {
 	return n, err
 }
 
+// RollbackCheckResumeAttempt 退回一次续跑计数。只在「记了次数但续跑根本没拉起来」
+// （会话正忙 / 已不存在）时调用：那一次没有跑，不该占用 3 次自动续跑预算 ——
+// 否则几条验证会纯靠启动次数被计满，然后封成 failed，一次都没真正跑过。
+func (d *DB) RollbackCheckResumeAttempt(id int64) error {
+	_, err := d.Exec(`UPDATE finding_checks SET resume_attempts=GREATEST(resume_attempts-1,0) WHERE id=$1`, id)
+	return err
+}
+
 // AbandonCheck 放弃自动续跑：封成 failed 并写明原因，让那条 pending/running
 // 行离开活跃占用索引 —— 否则它挡着同一 finding 之后所有的验证。
 func (d *DB) AbandonCheck(id int64, reason string) error {
@@ -306,6 +314,12 @@ func (d *DB) BumpRetestResumeAttempt(id int64) (int, error) {
 	err := d.QueryRow(`UPDATE finding_retests SET resume_attempts=resume_attempts+1
 		WHERE id=$1 RETURNING resume_attempts`, id).Scan(&n)
 	return n, err
+}
+
+// RollbackRetestResumeAttempt 同 RollbackCheckResumeAttempt，用于 finding_retests。
+func (d *DB) RollbackRetestResumeAttempt(id int64) error {
+	_, err := d.Exec(`UPDATE finding_retests SET resume_attempts=GREATEST(resume_attempts-1,0) WHERE id=$1`, id)
+	return err
 }
 
 // AbandonRetest 放弃自动续跑（封 failed + 原因）。
