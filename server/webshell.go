@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/session"
 )
@@ -188,6 +189,19 @@ func (s *Server) webshellCreate(w http.ResponseWriter, r *http.Request) {
 	// 探针预算放宽到 6 倍单次超时：auto 判型最多要顺序试三种马型。
 	ctx, cancel := context.WithTimeout(r.Context(), sessionProbeTimeout*6)
 	defer cancel()
+	// RoE 范围校验：和 agent 的 register_session 走同一条（strict 拦、warn 放行并回告警）。
+	// 驳回发生在探针之前 —— 越界目标连探测包都不该发出。
+	var roeWarn string
+	if b.TaskID > 0 {
+		ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: b.TaskID})
+		warn, roeErr := s.sessionRoECheck(ctx, b.URL)
+		if roeErr != nil {
+			s.webshellAudit(r, "create url=%s BLOCKED(roe): %v", b.URL, roeErr)
+			writeErr(w, 403, roeErr.Error())
+			return
+		}
+		roeWarn = warn
+	}
 	sh, info, err := probeShell(ctx, b)
 	if err != nil {
 		s.webshellAudit(r, "create url=%s FAILED: %v", b.URL, err)
@@ -209,10 +223,14 @@ func (s *Server) webshellCreate(w http.ResponseWriter, r *http.Request) {
 	sh.SetID(id)
 	s.sessReg.Add(sh)
 	s.webshellAudit(r, "create id=%d kind=%s url=%s", id, info.Kind, b.URL)
-	writeJSON(w, 200, map[string]any{
+	out := map[string]any{
 		"id": id, "kind": info.Kind, "lang": info.Lang, "platform": info.Platform,
 		"variant": info.Variant, "funcs": info.Funcs, "shell_type": shellTypeLabel(info),
-	})
+	}
+	if roeWarn != "" {
+		out["roe_warning"] = roeWarn
+	}
+	writeJSON(w, 200, out)
 }
 
 // PATCH /api/webshell/{id} — 部分更新：只覆盖请求里出现的字段；连接模型或口令变了

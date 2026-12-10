@@ -1950,14 +1950,17 @@ export interface C2ChatResult {
 // 对应后端 server/egress_probe.go 的 egressReport / egressCheck / egressProbeResult。
 
 export interface ShellSession {
-  id: string;
+  // 后端 JSON 是 int64 number（session_shared.go 的 "id": rec.ID）。
+  // 以前声明成 string，靠「比较的两边都来自后端」才没炸；一旦 id 来自 query/
+  // localStorage 就会 === 恒不等。
+  id: number;
   /** 马型，如 beholder / godzilla / antsword。 */
   kind: string;
   url: string;
   lang: string;
   platform: string;
-  /** 宿主标识（拓扑节点 id 或 ip）。 */
-  host_asset_id: string;
+  /** 宿主资产 id（后端 int64；0/缺省 = 未关联资产）。 */
+  host_asset_id?: number;
   status: string;
   last_beat: string;
   /** 创建该会话的任务 id（后端 JSON number，omitempty；0/缺省 = 未关联）。 */

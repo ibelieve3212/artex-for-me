@@ -352,7 +352,7 @@ export const api = {
   // ---- tasks ----
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
-  task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  task: (id: string | number) => get<Task>(`/tasks/${encodeURIComponent(String(id))}`),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -387,7 +387,7 @@ export const api = {
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean; endlessRun?: boolean | null }) => {
+  updateTask: (id: string | number, input: { name?: string; pinned?: boolean; endlessRun?: boolean | null }) => {
     const body: Record<string, unknown> = { ...input };
     if ("endlessRun" in input) {
       // 显式 null = 清空回「跟随全局默认」;后端靠字段出现与否区分「不动」
@@ -398,7 +398,7 @@ export const api = {
   },
   // 单独改无休止运行（任务详情页用）。null = 跟随全局默认。
   setTaskEndlessRun: (id: string, endlessRun: boolean | null) =>
-    patch<Task>(`/tasks/${encodeURIComponent(id)}`, { endless_run: endlessRun }),
+    patch<Task>(`/tasks/${encodeURIComponent(String(id))}`, { endless_run: endlessRun }),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -433,7 +433,7 @@ export const api = {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
-  deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
+  deleteTask: (id: string | number, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
@@ -450,7 +450,7 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
+  archiveTask: (id: string | number) => post<TaskArchive>(`/tasks/${id}/archive`),
   archiveTasks: (taskIds: string[]) =>
     post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
@@ -479,17 +479,17 @@ export const api = {
       accepted: true;
       request_id: string;
     }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
-  taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
+  taskLLMResolution: (id: string | number) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
   // 重跑一条没跑成功的意图(blocked/exhausted/stopped)：置回 open，worker 会重新认领、从头再跑。
   rerunIntent: (taskId: string, intentId: string) =>
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   // 批量重跑本任务全部 blocked 意图（一次网络/LLM 断连导致多条 blocked 时一键全部重试）。
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
-  setActive: (id: string) => post<{ active: string }>("/active", { id }),
+  setActive: (id: string | number) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact 碰过的占比 + 按类型的 总数/已测。
-  taskCoverage: (id: string) =>
+  taskCoverage: (id: string | number) =>
     get<{
       enabled: boolean; // 资产覆盖度功能是否开启；false 时其余字段为零值
       scope_rows: number;
@@ -499,12 +499,12 @@ export const api = {
       by_type: { type: string; total: number; tested: number }[];
     }>(`/tasks/${id}/coverage`),
   // 资产覆盖图：范围内全部资产 + 连接用的根域名/公司节点，含 tested/in_scope。
-  taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  taskCoverageGraph: (id: string | number) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
   // 全局 llm_usage 聚合（仪表盘新版 token 视图）：按 profile 总量 + 按天分桶。
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- 目标管理（总览）----
   // 本任务全部目标（text/vulnclass/state）。
-  taskGoals: (id: string) =>
+  taskGoals: (id: string | number) =>
     get<{ goals: TaskGoal[] | null }>(`/tasks/${id}/goals`).then((response) => ({ goals: arr(response.goals) })),
   // 人工新增目标：写入图谱并通知 planner、复活任务。
   addGoal: (id: string, text: string, vulnclass?: string) =>
@@ -517,7 +517,7 @@ export const api = {
 
   // ---- 操作约束管理（总览）----
   // 本任务全部操作约束（allow/deny）。
-  taskConstraints: (id: string) =>
+  taskConstraints: (id: string | number) =>
     get<{ constraints: TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((response) => ({
       constraints: arr(response.constraints),
     })),
@@ -532,7 +532,7 @@ export const api = {
     del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),
 
   // ---- 任务级资产拦截/允许规则（总览）----
-  taskInterceptRules: (id: string) =>
+  taskInterceptRules: (id: string | number) =>
     get<{ rules: AssetInterceptRule[] | null }>(`/tasks/${id}/intercept-rules`).then((r) => arr(r.rules)),
   createTaskInterceptRule: (id: string, rule: AssetInterceptRuleInput) =>
     post<AssetInterceptRule>(`/tasks/${id}/intercept-rules`, rule),
@@ -544,7 +544,7 @@ export const api = {
     post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
 
   // 本任务测试范围列表（含继承自来源任务的范围）。
-  taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
+  taskScope: (id: string | number) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
   addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
     post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
@@ -789,7 +789,7 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
-  findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
+  findingLineage: (id: string | number) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
   // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
@@ -798,15 +798,15 @@ export const api = {
     fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
-  deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
-  findingRetests: (id: string) =>
-    get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
+  deleteFinding: (id: string | number) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  findingRetests: (id: string | number) =>
+    get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(String(id))}/retests`).then((r) =>
       arr(r.retests),
     ),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
   startFindingRetest: (id: string, notes: string) =>
-    post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
+    post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(String(id))}/retests`, {
       notes,
     }),
   deepenFinding: (id: string, description: string) =>
@@ -930,7 +930,7 @@ export const api = {
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
     ),
-  trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
+  trafficExchange: (id: string | number) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(String(id))}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
   trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
@@ -1022,7 +1022,7 @@ export const api = {
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
     const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(String(id))}`, {
       method: "POST",
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
@@ -1105,8 +1105,8 @@ export const api = {
     session_header_key?: string; // 非空=每次请求带该 HTTP 头，头值=当前会话 session id；""=不发送
     retry?: LLMRetryOverride; // 本配置的重试覆盖；各项留 0 = 跟随全局重试策略
   }) => post<{ id: number }>("/llm/profiles", p),
-  deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
-  activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
+  deleteLLMProfile: (id: string | number) => del<{ deleted: number }>(`/llm/profiles/${id}`),
+  activateLLMProfile: (id: string | number) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   // 轮询链的实际顺序 + 各配置的熔断状态。
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
   // 清除熔断，让下一次调用立刻重试该配置；不传 id = 全部清除。
@@ -1504,40 +1504,40 @@ export const api = {
 
   // ---- 会话（立足点）管理 / WebShell 管理 / 内置 C2（移植自改版）----
   // timeout 单位为秒，省略则由后端用默认值。
-  sessionExec: (id: string, command: string, timeout?: number) =>
-    post<SessionExecResult>(`/sessions/${encodeURIComponent(id)}/exec`, {
+  sessionExec: (id: string | number, command: string, timeout?: number) =>
+    post<SessionExecResult>(`/sessions/${encodeURIComponent(String(id))}/exec`, {
       command,
       ...(timeout ? { timeout } : {}),
     }),
-  sessionList: (id: string, path: string) =>
-    post<{ entries: SessionFsEntry[] }>(`/sessions/${encodeURIComponent(id)}/list`, { path }).then((r) =>
+  sessionList: (id: string | number, path: string) =>
+    post<{ entries: SessionFsEntry[] }>(`/sessions/${encodeURIComponent(String(id))}/list`, { path }).then((r) =>
       arr(r.entries),
     ),
-  sessionRead: (id: string, path: string) =>
-    post<SessionReadResult>(`/sessions/${encodeURIComponent(id)}/read`, { path }),
-  sessionWrite: (id: string, path: string, contentBase64: string) =>
-    post<{ ok: boolean; bytes: number }>(`/sessions/${encodeURIComponent(id)}/write`, {
+  sessionRead: (id: string | number, path: string) =>
+    post<SessionReadResult>(`/sessions/${encodeURIComponent(String(id))}/read`, { path }),
+  sessionWrite: (id: string | number, path: string, contentBase64: string) =>
+    post<{ ok: boolean; bytes: number }>(`/sessions/${encodeURIComponent(String(id))}/write`, {
       path,
       content_base64: contentBase64,
     }),
   // PHP 马直接 eval PHP 代码（不经过 shell；safe_mode 目标的替代通道）。
-  sessionEval: (id: string, code: string, timeout?: number) =>
-    post<{ stdout: string; ms: number }>(`/sessions/${encodeURIComponent(id)}/eval`, {
+  sessionEval: (id: string | number, code: string, timeout?: number) =>
+    post<{ stdout: string; ms: number }>(`/sessions/${encodeURIComponent(String(id))}/eval`, {
       code,
       ...(timeout ? { timeout } : {}),
     }),
   // op: delete | rename | mkdir（delete 目录要求为空；rename 需要 to）。
-  sessionFileOp: (id: string, op: "delete" | "rename" | "mkdir", path: string, to?: string) =>
-    post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/fileop`, {
+  sessionFileOp: (id: string | number, op: "delete" | "rename" | "mkdir", path: string, to?: string) =>
+    post<{ ok: boolean }>(`/sessions/${encodeURIComponent(String(id))}/fileop`, {
       op,
       path,
       ...(to ? { to } : {}),
     }),
   // 原样下载目标侧文件（绕开 /read 的 64KB 展示截断，服务端 32MB 上限）。
-  sessionDownload: async (id: string, path: string): Promise<Blob> => {
+  sessionDownload: async (id: string | number, path: string): Promise<Blob> => {
     const token = getToken();
     const r = await fetch(
-      `/api/sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(path)}`,
+      `/api/sessions/${encodeURIComponent(String(id))}/download?path=${encodeURIComponent(path)}`,
       { headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } },
     );
     if (!r.ok) {
@@ -1553,12 +1553,12 @@ export const api = {
     return r.blob();
   },
   // 人工探活:成功 alive=true;失败 alive=false 且 error 带原因(后端已诚实标 dead)。
-  probeSession: (id: string) =>
-    post<{ alive: boolean; ms?: number; error?: string }>(`/sessions/${encodeURIComponent(id)}/probe`),
+  probeSession: (id: string | number) =>
+    post<{ alive: boolean; ms?: number; error?: string }>(`/sessions/${encodeURIComponent(String(id))}/probe`),
   // 移交内网:以该会话的立足点主机为初始 scope 创建新内网任务,返回新任务 id(字符串)。
   // 400 = 无法确定立足点 IP;404 = 会话不存在。
-  handoffSession: (id: string) => post<{ task_id: string }>(`/sessions/${encodeURIComponent(id)}/handoff`),
-  deleteSession: (id: string) => del<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}`),
+  handoffSession: (id: string | number) => post<{ task_id: string }>(`/sessions/${encodeURIComponent(String(id))}/handoff`),
+  deleteSession: (id: string | number) => del<{ ok: boolean }>(`/sessions/${encodeURIComponent(String(id))}`),
 
   // ---- webshell（WebShell 管理页）----
   // 执行/文件/探活沿用上面的 sessionExec/sessionList/sessionRead/sessionWrite/probeSession。
@@ -1568,37 +1568,37 @@ export const api = {
     method?: string; cmd_param?: string; encoding?: string; target_os?: string; remark?: string;
     task_id?: number;
   }) => post<WebShellCreateResult>("/webshell", input),
-  updateWebshell: (id: string, input: Record<string, unknown>) =>
-    patch<{ id: number; reprobed?: boolean; kind?: string; platform?: string }>(`/webshell/${encodeURIComponent(id)}`, input),
-  deleteWebshell: (id: string) => del<{ ok: boolean; id: number }>(`/webshell/${encodeURIComponent(id)}`),
-  testWebshell: (id: string) =>
-    post<{ alive: boolean; error?: string }>(`/webshell/${encodeURIComponent(id)}/test`),
-  webshellChat: (id: string, agentKey?: string) =>
-    post<WebShellChatResult>(`/webshell/${encodeURIComponent(id)}/chat`, agentKey ? { agent_key: agentKey } : {}),
-  webshellHistory: (id: string, limit = 100) =>
-    get<{ items: WebshellCommand[] }>(`/webshell/${encodeURIComponent(id)}/history?limit=${limit}`).then((r) =>
+  updateWebshell: (id: string | number, input: Record<string, unknown>) =>
+    patch<{ id: number; reprobed?: boolean; kind?: string; platform?: string }>(`/webshell/${encodeURIComponent(String(id))}`, input),
+  deleteWebshell: (id: string | number) => del<{ ok: boolean; id: number }>(`/webshell/${encodeURIComponent(String(id))}`),
+  testWebshell: (id: string | number) =>
+    post<{ alive: boolean; error?: string }>(`/webshell/${encodeURIComponent(String(id))}/test`),
+  webshellChat: (id: string | number, agentKey?: string) =>
+    post<WebShellChatResult>(`/webshell/${encodeURIComponent(String(id))}/chat`, agentKey ? { agent_key: agentKey } : {}),
+  webshellHistory: (id: string | number, limit = 100) =>
+    get<{ items: WebshellCommand[] }>(`/webshell/${encodeURIComponent(String(id))}/history?limit=${limit}`).then((r) =>
       arr(r.items),
     ),
-  clearWebshellHistory: (id: string) =>
-    del<{ ok: boolean }>(`/webshell/${encodeURIComponent(id)}/history`),
-  registerWebshellAsset: (id: string) =>
-    post<{ asset_id: number; existing: boolean }>(`/webshell/${encodeURIComponent(id)}/register-asset`),
+  clearWebshellHistory: (id: string | number) =>
+    del<{ ok: boolean }>(`/webshell/${encodeURIComponent(String(id))}/history`),
+  registerWebshellAsset: (id: string | number) =>
+    post<{ asset_id: number; existing: boolean }>(`/webshell/${encodeURIComponent(String(id))}/register-asset`),
   // ---- 内置 C2（/c2 页）----
   c2Listeners: () => get<{ items: C2Listener[] }>("/c2/listeners").then((r) => arr(r.items)),
   createC2Listener: (input: {
     name: string; kind: string; bind_host?: string; bind_port: number;
     path?: string; envelope?: string; remark?: string; start?: boolean;
   }) => post<{ id: number; started?: boolean; error?: string }>("/c2/listeners", input),
-  startC2Listener: (id: string) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}/start`),
-  stopC2Listener: (id: string) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}/stop`),
-  deleteC2Listener: (id: string) => del<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}`),
+  startC2Listener: (id: string | number) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(String(id))}/start`),
+  stopC2Listener: (id: string | number) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(String(id))}/stop`),
+  deleteC2Listener: (id: string | number) => del<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(String(id))}`),
   c2Payload: (id: string, os: "windows" | "linux") =>
-    get<C2PayloadResult>(`/c2/listeners/${encodeURIComponent(id)}/payload?os=${os}`),
+    get<C2PayloadResult>(`/c2/listeners/${encodeURIComponent(String(id))}/payload?os=${os}`),
   c2Sessions: (listenerId?: string, status?: string) =>
     get<{ items: C2Session[] }>(
       `/c2/sessions?listener_id=${encodeURIComponent(listenerId ?? "")}&status=${encodeURIComponent(status ?? "")}`,
     ).then((r) => arr(r.items)),
-  deleteC2Session: (id: string) => del<{ ok: boolean }>(`/c2/sessions/${encodeURIComponent(id)}`),
+  deleteC2Session: (id: string | number) => del<{ ok: boolean }>(`/c2/sessions/${encodeURIComponent(String(id))}`),
   c2CreateTask: (sessionId: string, input: { type?: string; command?: string; path?: string; data?: string; seconds?: number }) =>
     post<{ id: number; status: string; error?: string }>(`/c2/sessions/${encodeURIComponent(sessionId)}/tasks`, input),
   c2Chat: (sessionId: string, agentKey?: string) =>
@@ -1609,7 +1609,7 @@ export const api = {
     get<{ items: C2Task[] }>(`/c2/tasks?session_id=${encodeURIComponent(sessionId ?? "")}&limit=${limit}`).then((r) =>
       arr(r.items),
     ),
-  c2CancelTask: (id: string) => post<{ ok: boolean }>(`/c2/tasks/${encodeURIComponent(id)}/cancel`),
+  c2CancelTask: (id: string | number) => post<{ ok: boolean }>(`/c2/tasks/${encodeURIComponent(String(id))}/cancel`),
   c2Events: (sessionId?: string, limit = 200) =>
     get<{ items: C2Event[] }>(`/c2/events?session_id=${encodeURIComponent(sessionId ?? "")}&limit=${limit}`).then((r) =>
       arr(r.items),

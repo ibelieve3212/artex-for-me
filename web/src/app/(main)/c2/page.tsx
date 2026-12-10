@@ -12,6 +12,7 @@ import {
   BotIcon,
   CopyIcon,
   DownloadIcon,
+  FileIcon,
   Loader2Icon,
   PlusIcon,
   PowerIcon,
@@ -51,7 +52,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { C2Event, C2Listener, C2Session, C2Task } from "@/lib/types";
+import type { C2Event, C2File, C2Listener, C2Session, C2Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 5000;
@@ -241,14 +242,27 @@ function PayloadDialog({
   React.useEffect(() => {
     if (!listener) return;
     setLoading(true);
+    // 切换 OS 时先清空：请求失败若保留上一种 OS 的脚本，复制按钮会把旧
+    // oneliner 当成新系统的发出去。
+    setScript("");
+    setOneliner("");
+    let stale = false;
     api
       .c2Payload(String(listener.id), os)
       .then((r) => {
+        if (stale) return;
         setScript(r.script);
         setOneliner(r.oneliner);
       })
-      .catch((e: unknown) => toast.error(e instanceof Error ? e.message : "payload 生成失败"))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => {
+        if (!stale) toast.error(e instanceof Error ? e.message : "payload 生成失败");
+      })
+      .finally(() => {
+        if (!stale) setLoading(false);
+      });
+    return () => {
+      stale = true;
+    };
   }, [listener, os]);
 
   async function copy(text: string, label: string) {
@@ -313,11 +327,13 @@ export default function C2Page() {
   const [selectedSession, setSelectedSession] = React.useState<string>("");
   const [tasks, setTasks] = React.useState<C2Task[]>([]);
   const [events, setEvents] = React.useState<C2Event[]>([]);
+  const [files, setFiles] = React.useState<C2File[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState("");
   const [formOpen, setFormOpen] = React.useState(false);
   const [payloadTarget, setPayloadTarget] = React.useState<C2Listener | null>(null);
   const [confirmDelete, setConfirmDelete] = React.useState<C2Listener | null>(null);
+  const [confirmDeleteSession, setConfirmDeleteSession] = React.useState<C2Session | null>(null);
   const [command, setCommand] = React.useState("");
 
   const loadAll = React.useCallback(async () => {
@@ -346,15 +362,18 @@ export default function C2Page() {
     if (!selectedSession) {
       setTasks([]);
       setEvents([]);
+      setFiles([]);
       return;
     }
     try {
-      const [ts, es] = await Promise.all([
+      const [ts, es, fs] = await Promise.all([
         api.c2Tasks(selectedSession),
         api.c2Events(selectedSession),
+        api.c2Files(selectedSession),
       ]);
       setTasks(ts);
       setEvents(es);
+      setFiles(fs);
     } catch {
       /* 保留上一次 */
     }
@@ -408,6 +427,9 @@ export default function C2Page() {
       const r = await api.c2CreateTask(String(session.id), { type: "shell", command: cmd });
       if (r.status === "blocked") {
         toast.error(`任务被拒绝：${r.error ?? "审批未通过"}`);
+      } else if (r.status === "cancelled") {
+        // 审批等待期间用户点了取消：后端保留 cancelled，不能被报成「已排队」。
+        toast.info(`任务 #${r.id} 已取消`);
       } else {
         toast.success(`任务 #${r.id} 已排队，等待目标下次心跳执行`);
       }
@@ -454,6 +476,22 @@ export default function C2Page() {
       toast.success(`监听器 #${l.id} 已删除`);
       setConfirmDelete(null);
       await loadAll();
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "删除失败");
+    } finally {
+      setBusy("");
+    }
+  }
+
+  // 删除上线会话：僵死/已终结的 implant 不删就永远留在左栏（列表只增不减）。
+  // 会话下的任务与文件记录由后端级联清理。
+  async function removeSession(s: C2Session) {
+    setBusy("del-session-" + s.id);
+    try {
+      await api.deleteC2Session(String(s.id));
+      toast.success(`会话 #${s.id} 已删除`);
+      setConfirmDeleteSession(null);
+      await loadSessions();
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "删除失败");
     } finally {
@@ -608,8 +646,20 @@ export default function C2Page() {
         {/* detail */}
         <Card className="col-span-5 flex min-h-0 flex-col">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm">
-              {session ? `${session.hostname || session.implant_uuid} · 任务` : "选择一条会话"}
+            <CardTitle className="flex items-center gap-2 text-sm">
+              <span className="truncate">{session ? `${session.hostname || session.implant_uuid} · 任务` : "选择一条会话"}</span>
+              {session && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="ml-auto h-6 px-1.5 text-[11px] text-rose-600"
+                  disabled={busy === "del-session-" + session.id}
+                  onClick={() => setConfirmDeleteSession(session)}
+                >
+                  <Trash2Icon className="size-3" />
+                  删除会话
+                </Button>
+              )}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col gap-2 p-2 pt-0">
@@ -642,6 +692,10 @@ export default function C2Page() {
                 <TabsTrigger value="events">
                   <SkullIcon className="mr-1 size-3.5" />
                   事件
+                </TabsTrigger>
+                <TabsTrigger value="files">
+                  <FileIcon className="mr-1 size-3.5" />
+                  文件
                 </TabsTrigger>
               </TabsList>
               <TabsContent value="tasks" className="min-h-0 flex-1">
@@ -704,6 +758,34 @@ export default function C2Page() {
                   </div>
                 </ScrollArea>
               </TabsContent>
+              <TabsContent value="files" className="min-h-0 flex-1">
+                <ScrollArea className="h-full">
+                  <div className="space-y-1 pr-2">
+                    {files.length === 0 && (
+                      <p className="text-xs text-muted-foreground">暂无文件。上传/下载任务完成后会在这里留档。</p>
+                    )}
+                    {files.map((f) => (
+                      <div key={f.id} className="rounded-md border p-2 text-xs">
+                        <div className="flex items-center gap-2">
+                          <Badge variant="outline" className="text-[10px]">
+                            {f.direction === "download" ? "下载" : "上传"}
+                          </Badge>
+                          <span className="truncate font-mono">{f.remote_path || f.local_path}</span>
+                          <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">
+                            {f.size_bytes} B · {fmtTime(f.created_at)}
+                          </span>
+                        </div>
+                        {f.local_path && (
+                          <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground">{f.local_path}</div>
+                        )}
+                        {f.sha256 && (
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground">sha256 {f.sha256}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </ScrollArea>
+              </TabsContent>
             </Tabs>
           </CardContent>
         </Card>
@@ -711,6 +793,27 @@ export default function C2Page() {
 
       <ListenerDialog open={formOpen} onOpenChange={setFormOpen} onSaved={() => void loadAll()} />
       <PayloadDialog listener={payloadTarget} onClose={() => setPayloadTarget(null)} />
+
+      <AlertDialog open={!!confirmDeleteSession} onOpenChange={(v) => !v && setConfirmDeleteSession(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除会话 #{confirmDeleteSession?.id}？</AlertDialogTitle>
+            <AlertDialogDescription>
+              会删除这条上线会话及其任务/文件记录。目标机器上的植入体本身不会被卸载（它之后仍会尝试回连，
+              因监听器不再登记该 UUID 而失效）。此操作不可撤销。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => confirmDeleteSession && void removeSession(confirmDeleteSession)}
+              className="bg-rose-600 hover:bg-rose-700"
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={!!confirmDelete} onOpenChange={(v) => !v && setConfirmDelete(null)}>
         <AlertDialogContent>

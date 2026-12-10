@@ -329,6 +329,23 @@ func (s *Server) intranetListDir(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"entries": items})
 		return
 	}
+	// Windows 马不能发 `ls -la`（cmd.exe 直接报「不是内部或外部命令」→ 前端整页 502）。
+	// 用 forfiles 输出「是否目录 大小 相对路径」的稳定格式，不依赖 dir 的本地化表头。
+	if pl, ok := sess.(interface{ Platform() string }); ok && pl.Platform() == "windows" {
+		p := strings.TrimRight(a.Path, `\/`)
+		if p == "" {
+			p = a.Path // 根目录 "C:\" 去掉尾部反斜杠会变成 "C:"，语义会跑偏
+		}
+		stdout, _, err := sess.Exec(r.Context(),
+			`forfiles /p "`+p+`" /c "cmd /c echo @isdir @fsize @relpath"`, 20*time.Second)
+		s.sessStore.Touch(r.Context(), id)
+		if err != nil {
+			writeErr(w, 502, "列目录失败: "+err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"entries": parseForfiles(stdout)})
+		return
+	}
 	stdout, _, err := sess.Exec(r.Context(), "ls -la "+shellQuote(a.Path), 15*time.Second)
 	s.sessStore.Touch(r.Context(), id)
 	if err != nil {
@@ -613,6 +630,43 @@ func (s *Server) recordWebshellCommand(ctx context.Context, sessionID int64, kin
 }
 
 // clipUTF8 按字节上限截断，并退到合法的多字节边界（避免把 UTF-8 字符切一半）。
+
+// parseForfiles 解析 `forfiles /c "cmd /c echo @isdir @fsize @relpath"` 的输出：
+// 每行形如 `FALSE 1234 ".\a.txt"` / `TRUE <DIR> ".\sub"`。名字可能含空格，所以
+// 取整行第一个与最后一个双引号之间的内容，而不是按空白切分。目录为空时 forfiles
+// 以非零退出且无输出 —— 这里自然得到空列表。
+func parseForfiles(out string) []dirEntry {
+	entries := []dirEntry{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if line == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		isDir := strings.EqualFold(f[0], "TRUE")
+		var size int64
+		if !isDir {
+			size, _ = strconv.ParseInt(f[1], 10, 64)
+		}
+		i, j := strings.Index(line, `"`), strings.LastIndex(line, `"`)
+		if i < 0 || j <= i {
+			continue
+		}
+		name := line[i+1 : j]
+		if k := strings.LastIndexAny(name, `\/`); k >= 0 {
+			name = name[k+1:]
+		}
+		name = strings.TrimSpace(name)
+		if name == "" || name == "." || name == ".." {
+			continue
+		}
+		entries = append(entries, dirEntry{Name: name, IsDir: isDir, Size: size})
+	}
+	return entries
+}
 
 func parseLsLa(out string) []dirEntry {
 	entries := []dirEntry{}

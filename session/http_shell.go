@@ -221,6 +221,10 @@ func (s *HTTPShell) Encoding() string {
 }
 func (s *HTTPShell) TargetOS() string { return s.targetOS }
 
+// Platform 返回实际生效的平台（人工指定优先，其次语言族默认/探测结论）。列目录
+// 之类的命令要按它选 linux/windows 风格 —— TargetOS 只记人工指定值，auto 时为空。
+func (s *HTTPShell) Platform() string { return s.platform }
+
 // SetFuncs 恢复已探测的 PHP 执行函数清单。
 func (s *HTTPShell) SetFuncs(funcs []string) {
 	s.mu.Lock()

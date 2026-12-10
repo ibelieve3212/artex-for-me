@@ -11,6 +11,7 @@ import {
   BotIcon,
   ChevronRightIcon,
   Loader2Icon,
+  NetworkIcon,
   PencilIcon,
   PlugZapIcon,
   PlusIcon,
@@ -74,13 +75,15 @@ export default function WebShellPage() {
   const [bulkRunning, setBulkRunning] = React.useState(false);
   const [bulkDone, setBulkDone] = React.useState(0);
   const [assetBusy, setAssetBusy] = React.useState(false);
+  const [handoffTarget, setHandoffTarget] = React.useState<WebShellRow | null>(null);
+  const [handoffBusy, setHandoffBusy] = React.useState(false);
   const [collapsedGroups, setCollapsedGroups] = React.useState<Set<string>>(new Set());
 
   const load = React.useCallback(async () => {
     try {
       const items = await api.webshells();
       setRows(items);
-      setSelectedId((cur) => (items.some((r) => r.id === cur) ? cur : (items[0]?.id ?? "")));
+      setSelectedId((cur) => (items.some((r) => String(r.id) === cur) ? cur : String(items[0]?.id ?? "")));
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "读取 WebShell 列表失败");
     } finally {
@@ -107,7 +110,7 @@ export default function WebShellPage() {
       if (selectedId) setSelectedId("");
       return;
     }
-    if (!filtered.some((r) => r.id === selectedId)) setSelectedId(filtered[0].id);
+    if (!filtered.some((r) => String(r.id) === selectedId)) setSelectedId(String(filtered[0].id));
   }, [filtered, selectedId]);
 
   // 台账按所属任务分组：组名取任务名称（取不到用 "任务 #id"），未关联的放最后。
@@ -137,10 +140,10 @@ export default function WebShellPage() {
     });
   }, []);
 
-  const selected = rows.find((r) => r.id === selectedId) ?? null;
+  const selected = rows.find((r) => String(r.id) === selectedId) ?? null;
 
   async function testConn(row: WebShellRow) {
-    setBusyId(row.id);
+    setBusyId(String(row.id));
     try {
       const r = await api.testWebshell(row.id);
       if (r.alive) toast.success(`#${row.id} 连接正常`);
@@ -160,7 +163,7 @@ export default function WebShellPage() {
     let alive = 0;
     let dead = 0;
     for (const row of filtered) {
-      setBusyId(row.id);
+      setBusyId(String(row.id));
       try {
         const r = await api.testWebshell(row.id);
         if (r.alive) alive++;
@@ -207,6 +210,22 @@ export default function WebShellPage() {
       window.location.href = `/chat?c=${r.conversation_id}`;
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "建会话失败");
+    }
+  }
+
+  // 外网→内网移交：以这条立足点为起点建子任务（后端只放行有来源任务的会话，
+  // 初始 scope 只给立足点 /32，新网段走 pending_scope 人工审批）。
+  async function handoff(row: WebShellRow) {
+    setHandoffBusy(true);
+    try {
+      const r = await api.handoffSession(String(row.id));
+      toast.success(`已建内网任务 #${r.task_id}，正在打开…`);
+      setHandoffTarget(null);
+      window.location.href = `/function/tasks/detail?id=${r.task_id}`;
+    } catch (e: unknown) {
+      toast.error(e instanceof Error ? e.message : "移交失败");
+    } finally {
+      setHandoffBusy(false);
     }
   }
 
@@ -304,10 +323,10 @@ export default function WebShellPage() {
                           <button
                             key={row.id}
                             type="button"
-                            onClick={() => setSelectedId(row.id)}
+                            onClick={() => setSelectedId(String(row.id))}
                             className={cn(
                               "flex w-full min-w-0 flex-col gap-0.5 overflow-hidden border-b px-3 py-2 text-left transition-colors last:border-b-0",
-                              row.id === selectedId ? "bg-accent" : "hover:bg-accent/50",
+                              String(row.id) === selectedId ? "bg-accent" : "hover:bg-accent/50",
                             )}
                           >
                             <div className="flex items-center gap-1.5">
@@ -363,7 +382,7 @@ export default function WebShellPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={busyId === selected.id}
+                    disabled={busyId === String(selected.id)}
                     onClick={() => void testConn(selected)}
                   >
                     <PlugZapIcon className="size-3.5" />
@@ -382,6 +401,19 @@ export default function WebShellPage() {
                   </Button>
                   <Button size="sm" variant="outline" onClick={() => void openChat(selected)}>
                     <BotIcon className="size-3.5" />用 AI 对话操作
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!selected.created_by_task}
+                    title={
+                      selected.created_by_task
+                        ? "以这条立足点建一个内网横向子任务（初始 scope 仅立足点 /32）"
+                        : "人工登记的会话没有来源任务，无法继承 scope，不能移交"
+                    }
+                    onClick={() => setHandoffTarget(selected)}
+                  >
+                    <NetworkIcon className="size-3.5" />移交内网
                   </Button>
                   <Button
                     size="sm"
@@ -445,6 +477,24 @@ export default function WebShellPage() {
           void load();
         }}
       />
+
+      <AlertDialog open={handoffTarget !== null} onOpenChange={(o) => !o && !handoffBusy && setHandoffTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>以 WebShell #{handoffTarget?.id} 为立足点移交内网？</AlertDialogTitle>
+            <AlertDialogDescription>
+              会新建一个子任务，自动启动规划。初始授权范围只有立足点主机 /32：被动侦察发现的新网段会先登记为待审批，
+              批准前不会主动探测；原任务的已授权 scope 只作为背景参考，不会自动继承。原任务继续独立运行。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={handoffBusy}>取消</AlertDialogCancel>
+            <AlertDialogAction disabled={handoffBusy} onClick={() => handoffTarget && void handoff(handoffTarget)}>
+              {handoffBusy ? "创建中…" : "移交"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={confirming !== null} onOpenChange={(o) => !o && setConfirming(null)}>
         <AlertDialogContent>
