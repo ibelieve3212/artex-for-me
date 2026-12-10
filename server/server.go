@@ -317,6 +317,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.initC2()
 		s.seedC2Tools()
 		log.Printf("[c2] 内置 C2 已装配（store=%v, manager=%v）", s.c2Store != nil, s.c2mgr != nil)
+		// 专项 agent 的绑定横跨会话/隧道/投递/凭据/C2 工具，必须等上面这些 seed
+		// 全部落表后再执行，否则绑定被静默丢弃且不会重试（见 seedSpecialistAgents）。
+		s.seedSpecialistAgents()
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -330,6 +333,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		s.autoBindLocalTools()        // 随包/本机工具链登记成 shell 提示（缺二进制则跳过）
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
