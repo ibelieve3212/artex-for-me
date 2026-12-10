@@ -14,9 +14,11 @@ import {
   Network,
   Plug,
   Radio,
+  RadioTower,
   ScrollText,
   Settings2,
   ShieldAlert,
+  SquareTerminal,
   Swords,
   BookOpen,
   Crosshair,
@@ -79,6 +81,9 @@ export const sidebarItems: NavGroup[] = [
       { id: "assets", title: "资产", url: "/function/assets", icon: Network },
       { id: "sync", title: "资产同步", url: "/function/sync", icon: FolderSync },
       { id: "workspace", title: "工作空间", url: "/function/workspace", icon: FolderOpen },
+      // WebShell 管理 / 内置 C2：从改版移植的两块运维面（人工登记的马 + 自建监听器）。
+      { id: "webshell", title: "Shell 管理", url: "/webshell", icon: SquareTerminal },
+      { id: "c2", title: "C2 后门", url: "/c2", icon: RadioTower },
     ],
   },
   {

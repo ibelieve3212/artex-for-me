@@ -116,6 +116,21 @@ import type {
   UsageStats,
   WorkspaceFile,
   WorkspaceListing,
+  SessionFsEntry,
+  SessionExecResult,
+  SessionReadResult,
+  WebShellRow,
+  WebshellCommand,
+  WebShellCreateResult,
+  WebShellChatResult,
+  C2Listener,
+  C2Session,
+  C2Task,
+  C2Event,
+  C2File,
+  C2PayloadResult,
+  C2ChatResult,
+  ShellSession,
 } from "@/lib/types";
 
 function getToken(): string | null {
@@ -1461,4 +1476,118 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- 会话（立足点）管理 / WebShell 管理 / 内置 C2（移植自改版）----
+  // timeout 单位为秒，省略则由后端用默认值。
+  sessionExec: (id: string, command: string, timeout?: number) =>
+    post<SessionExecResult>(`/sessions/${encodeURIComponent(id)}/exec`, {
+      command,
+      ...(timeout ? { timeout } : {}),
+    }),
+  sessionList: (id: string, path: string) =>
+    post<{ entries: SessionFsEntry[] }>(`/sessions/${encodeURIComponent(id)}/list`, { path }).then((r) =>
+      arr(r.entries),
+    ),
+  sessionRead: (id: string, path: string) =>
+    post<SessionReadResult>(`/sessions/${encodeURIComponent(id)}/read`, { path }),
+  sessionWrite: (id: string, path: string, contentBase64: string) =>
+    post<{ ok: boolean; bytes: number }>(`/sessions/${encodeURIComponent(id)}/write`, {
+      path,
+      content_base64: contentBase64,
+    }),
+  // PHP 马直接 eval PHP 代码（不经过 shell；safe_mode 目标的替代通道）。
+  sessionEval: (id: string, code: string, timeout?: number) =>
+    post<{ stdout: string; ms: number }>(`/sessions/${encodeURIComponent(id)}/eval`, {
+      code,
+      ...(timeout ? { timeout } : {}),
+    }),
+  // op: delete | rename | mkdir（delete 目录要求为空；rename 需要 to）。
+  sessionFileOp: (id: string, op: "delete" | "rename" | "mkdir", path: string, to?: string) =>
+    post<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}/fileop`, {
+      op,
+      path,
+      ...(to ? { to } : {}),
+    }),
+  // 原样下载目标侧文件（绕开 /read 的 64KB 展示截断，服务端 32MB 上限）。
+  sessionDownload: async (id: string, path: string): Promise<Blob> => {
+    const token = getToken();
+    const r = await fetch(
+      `/api/sessions/${encodeURIComponent(id)}/download?path=${encodeURIComponent(path)}`,
+      { headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) } },
+    );
+    if (!r.ok) {
+      let msg = `下载失败: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: string };
+        if (payload?.error) msg = payload.error;
+      } catch {
+        /* 非 JSON 错误体，保留状态码文案 */
+      }
+      throw new Error(msg);
+    }
+    return r.blob();
+  },
+  // 人工探活:成功 alive=true;失败 alive=false 且 error 带原因(后端已诚实标 dead)。
+  probeSession: (id: string) =>
+    post<{ alive: boolean; ms?: number; error?: string }>(`/sessions/${encodeURIComponent(id)}/probe`),
+  // 移交内网:以该会话的立足点主机为初始 scope 创建新内网任务,返回新任务 id(字符串)。
+  // 400 = 无法确定立足点 IP;404 = 会话不存在。
+  handoffSession: (id: string) => post<{ task_id: string }>(`/sessions/${encodeURIComponent(id)}/handoff`),
+  deleteSession: (id: string) => del<{ ok: boolean }>(`/sessions/${encodeURIComponent(id)}`),
+
+  // ---- webshell（WebShell 管理页）----
+  // 执行/文件/探活沿用上面的 sessionExec/sessionList/sessionRead/sessionWrite/probeSession。
+  webshells: () => get<{ items: WebShellRow[] }>("/webshell").then((r) => arr(r.items)),
+  createWebshell: (input: {
+    name?: string; url: string; password?: string; lang?: string;
+    method?: string; cmd_param?: string; encoding?: string; target_os?: string; remark?: string;
+    task_id?: number;
+  }) => post<WebShellCreateResult>("/webshell", input),
+  updateWebshell: (id: string, input: Record<string, unknown>) =>
+    patch<{ id: number; reprobed?: boolean; kind?: string; platform?: string }>(`/webshell/${encodeURIComponent(id)}`, input),
+  deleteWebshell: (id: string) => del<{ ok: boolean; id: number }>(`/webshell/${encodeURIComponent(id)}`),
+  testWebshell: (id: string) =>
+    post<{ alive: boolean; error?: string }>(`/webshell/${encodeURIComponent(id)}/test`),
+  webshellChat: (id: string, agentKey?: string) =>
+    post<WebShellChatResult>(`/webshell/${encodeURIComponent(id)}/chat`, agentKey ? { agent_key: agentKey } : {}),
+  webshellHistory: (id: string, limit = 100) =>
+    get<{ items: WebshellCommand[] }>(`/webshell/${encodeURIComponent(id)}/history?limit=${limit}`).then((r) =>
+      arr(r.items),
+    ),
+  clearWebshellHistory: (id: string) =>
+    del<{ ok: boolean }>(`/webshell/${encodeURIComponent(id)}/history`),
+  registerWebshellAsset: (id: string) =>
+    post<{ asset_id: number; existing: boolean }>(`/webshell/${encodeURIComponent(id)}/register-asset`),
+  // ---- 内置 C2（/c2 页）----
+  c2Listeners: () => get<{ items: C2Listener[] }>("/c2/listeners").then((r) => arr(r.items)),
+  createC2Listener: (input: {
+    name: string; kind: string; bind_host?: string; bind_port: number;
+    path?: string; envelope?: string; remark?: string; start?: boolean;
+  }) => post<{ id: number; started?: boolean; error?: string }>("/c2/listeners", input),
+  startC2Listener: (id: string) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}/start`),
+  stopC2Listener: (id: string) => post<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}/stop`),
+  deleteC2Listener: (id: string) => del<{ ok: boolean }>(`/c2/listeners/${encodeURIComponent(id)}`),
+  c2Payload: (id: string, os: "windows" | "linux") =>
+    get<C2PayloadResult>(`/c2/listeners/${encodeURIComponent(id)}/payload?os=${os}`),
+  c2Sessions: (listenerId?: string, status?: string) =>
+    get<{ items: C2Session[] }>(
+      `/c2/sessions?listener_id=${encodeURIComponent(listenerId ?? "")}&status=${encodeURIComponent(status ?? "")}`,
+    ).then((r) => arr(r.items)),
+  deleteC2Session: (id: string) => del<{ ok: boolean }>(`/c2/sessions/${encodeURIComponent(id)}`),
+  c2CreateTask: (sessionId: string, input: { type?: string; command?: string; path?: string; data?: string; seconds?: number }) =>
+    post<{ id: number; status: string; error?: string }>(`/c2/sessions/${encodeURIComponent(sessionId)}/tasks`, input),
+  c2Chat: (sessionId: string, agentKey?: string) =>
+    post<C2ChatResult>(`/c2/sessions/${encodeURIComponent(sessionId)}/chat`, agentKey ? { agent_key: agentKey } : {}),
+  c2Files: (sessionId: string) =>
+    get<{ items: C2File[] }>(`/c2/sessions/${encodeURIComponent(sessionId)}/files`).then((r) => arr(r.items)),
+  c2Tasks: (sessionId?: string, limit = 100) =>
+    get<{ items: C2Task[] }>(`/c2/tasks?session_id=${encodeURIComponent(sessionId ?? "")}&limit=${limit}`).then((r) =>
+      arr(r.items),
+    ),
+  c2CancelTask: (id: string) => post<{ ok: boolean }>(`/c2/tasks/${encodeURIComponent(id)}/cancel`),
+  c2Events: (sessionId?: string, limit = 200) =>
+    get<{ items: C2Event[] }>(`/c2/events?session_id=${encodeURIComponent(sessionId ?? "")}&limit=${limit}`).then((r) =>
+      arr(r.items),
+    ),
+
 };

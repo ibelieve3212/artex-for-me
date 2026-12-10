@@ -1773,3 +1773,188 @@ export interface ArmorRefusalSample {
   sample: string;
   created_at: number;
 }
+
+// ---- 会话（立足点）管理 / WebShell 管理 / 内置 C2 三块的前端类型（移植自改版）----
+export interface SessionFsEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface SessionExecResult {
+  stdout: string;
+  stderr: string;
+  ms: number;
+  timed_out: boolean;
+  /** 通道侧错误（如会话已断），HTTP 层成功但执行失败时由后端填充。 */
+  error?: string;
+}
+
+export interface SessionReadResult {
+  content?: string;
+  content_base64?: string;
+  truncated: boolean;
+}
+
+export interface WebShellRow extends ShellSession {
+  /** created_by_task 关联任务的目标（取 Goal，空则 Name）；人工登记的马没有。 */
+  task_goal?: string;
+  /** 关联任务名称（台账分组显示这个；空则回落到 "任务 #id"）。 */
+  task_name?: string;
+}
+
+export interface WebshellCommand {
+  id: number;
+  session_id: number;
+  command: string;
+  stdout: string;
+  stderr: string;
+  ms: number;
+  ok: boolean;
+  created_at: string;
+}
+
+export interface WebShellCreateResult {
+  id: number;
+  kind: string;
+  lang: string;
+  platform?: string;
+  variant?: string;
+  funcs?: string[];
+  shell_type?: string;
+  roe_warning?: string;
+}
+
+export interface WebShellChatResult {
+  conversation_id: number;
+  agent_key: string;
+  title: string;
+}
+
+// ---- 内置 C2（/c2 页）----
+
+export interface C2Listener {
+  id: number;
+  name: string;
+  kind: "http_beacon" | "tcp_reverse";
+  bind_host: string;
+  bind_port: number;
+  path: string;
+  envelope: "auto" | "gcm" | "cbc-hmac";
+  status: "stopped" | "running" | "error";
+  running: boolean;
+  remark: string;
+  last_error: string;
+  created_at: string;
+  started_at?: string;
+  updated_at: string;
+}
+
+export interface C2Session {
+  id: number;
+  listener_id: number;
+  implant_uuid: string;
+  hostname: string;
+  username: string;
+  os: string;
+  arch: string;
+  pid: number;
+  process_name: string;
+  is_admin: boolean;
+  internal_ip: string;
+  external_ip: string;
+  user_agent: string;
+  sleep_seconds: number;
+  status: "active" | "dead" | "killed";
+  note: string;
+  first_seen_at: string;
+  last_check_in: string;
+}
+
+export interface C2Task {
+  id: number;
+  session_id: number;
+  task_type: string;
+  payload: Record<string, unknown>;
+  status: "queued" | "sent" | "running" | "success" | "failed" | "cancelled" | "blocked" | "awaiting_approval";
+  result_text: string;
+  error: string;
+  source: "manual" | "ai";
+  approval_status: "" | "pending" | "approved" | "rejected";
+  created_at: string;
+  sent_at?: string;
+  completed_at?: string;
+  duration_ms: number;
+}
+
+export interface C2Event {
+  id: number;
+  level: "info" | "warn" | "critical";
+  category: "listener" | "session" | "task" | "payload" | "opsec";
+  listener_id?: number;
+  session_id?: number;
+  task_id?: number;
+  message: string;
+  data?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface C2File {
+  id: number;
+  session_id: number;
+  task_id?: number;
+  direction: "upload" | "download";
+  remote_path: string;
+  local_path: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+export interface C2PayloadResult {
+  id: number;
+  kind: string;
+  os: string;
+  script: string;
+  oneliner: string;
+  host: string;
+  port: number;
+  path: string;
+}
+
+export interface C2ChatResult {
+  conversation_id: number;
+  agent_key: string;
+  title: string;
+}
+
+// ── 出口 IP 探测（POST /api/settings/proxy/test）──────────────────────────
+// 对应后端 server/egress_probe.go 的 egressReport / egressCheck / egressProbeResult。
+
+export interface ShellSession {
+  id: string;
+  /** 马型，如 beholder / godzilla / antsword。 */
+  kind: string;
+  url: string;
+  lang: string;
+  platform: string;
+  /** 宿主标识（拓扑节点 id 或 ip）。 */
+  host_asset_id: string;
+  status: string;
+  last_beat: string;
+  /** 创建该会话的任务 id（后端 JSON number，omitempty；0/缺省 = 未关联）。 */
+  created_by_task?: number;
+  /** WebShell 管理页专用（人工登记的马）：展示名/备注/连接模型。 */
+  name?: string;
+  remark?: string;
+  /** POST（默认）| GET */
+  method?: string;
+  /** 非空 = 传统双字段马（pass=<口令值> + 该字段 = 命令） */
+  cmd_param?: string;
+  /** auto | utf-8 | gbk | gb18030（响应体解码） */
+  encoding?: string;
+  /** 人工指定的目标系统：linux | windows */
+  target_os?: string;
+  /** 探测结论：目标禁止 shell 执行（safe_mode_exec_dir 等），用 PHP eval 代替 */
+  exec_blocked?: boolean;
+}

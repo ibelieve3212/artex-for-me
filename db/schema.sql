@@ -1009,6 +1009,17 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+-- 触发式专家运行的会话绑到任务：任务页的「专家」分组按 task_id 反查（不再从标题里抠 id）。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS task_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_conversations_task ON conversations(task_id) WHERE task_id IS NOT NULL;
+-- WebShell 会话：把一条对话绑到某个立足点会话（sessions.id），该会话的 agent 才会拿到
+-- webshell_exec / webshell_file_* 这几个工具（RunInfo 里带绑定，无绑定即拒绝）。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS webshell_session_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_conversations_webshell ON conversations(webshell_session_id) WHERE webshell_session_id IS NOT NULL;
+-- C2 会话：把一条对话绑到某个内置 C2 会话（c2_sessions.id），该对话的 agent
+-- 才能对这条会话下发任务（c2_exec 的会话级门控）。
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS c2_session_id BIGINT;
+CREATE INDEX IF NOT EXISTS idx_conversations_c2 ON conversations(c2_session_id) WHERE c2_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
 
@@ -1535,6 +1546,103 @@ CREATE TABLE IF NOT EXISTS webshell_commands (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_ws_cmd_session ON webshell_commands(session_id, id DESC);
+
+-- ============================================================ §C2 内置 C2（监听器 / 会话 / 任务 / 事件 / 文件）
+-- 设计边界（与 DO_NOT_DO 对齐）：不做模板 + go build 交叉编译，只做 oneliner / 手动投喂；
+-- 危险任务类型必须走 intercept 审批队列；密钥与 token 用 AES-GCM 加密落库（与 sessions
+-- 不同的域标签），列表/详情投影绝不回传。
+CREATE TABLE IF NOT EXISTS c2_listeners (
+  id              BIGSERIAL PRIMARY KEY,
+  name            TEXT NOT NULL DEFAULT '',
+  kind            TEXT NOT NULL CHECK (kind IN ('http_beacon','tcp_reverse')),
+  bind_host       TEXT NOT NULL DEFAULT '127.0.0.1',
+  bind_port       INT  NOT NULL CHECK (bind_port BETWEEN 1 AND 65535),
+  -- http_beacon：beacon 的 POST 路径；tcp_reverse 忽略。
+  path            TEXT NOT NULL DEFAULT '/updates/check',
+  encryption_key  TEXT NOT NULL DEFAULT '',   -- gcm1: 密文（AES-256 原始密钥的 base64）
+  implant_token   TEXT NOT NULL DEFAULT '',   -- gcm1: 密文（X-Implant-Token / 首帧 token）
+  envelope        TEXT NOT NULL DEFAULT 'auto' CHECK (envelope IN ('auto','gcm','cbc-hmac')),
+  status          TEXT NOT NULL DEFAULT 'stopped' CHECK (status IN ('stopped','running','error')),
+  remark          TEXT NOT NULL DEFAULT '',
+  last_error      TEXT NOT NULL DEFAULT '',
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  started_at      TIMESTAMPTZ,
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_c2_listeners_status ON c2_listeners(status, id);
+DROP TRIGGER IF EXISTS trg_c2_listeners_upd ON c2_listeners;
+CREATE TRIGGER trg_c2_listeners_upd BEFORE UPDATE ON c2_listeners
+  FOR EACH ROW EXECUTE PROCEDURE set_updated_at();
+
+CREATE TABLE IF NOT EXISTS c2_sessions (
+  id              BIGSERIAL PRIMARY KEY,
+  listener_id     BIGINT NOT NULL REFERENCES c2_listeners(id) ON DELETE CASCADE,
+  implant_uuid    TEXT NOT NULL,
+  hostname        TEXT NOT NULL DEFAULT '',
+  username        TEXT NOT NULL DEFAULT '',
+  os              TEXT NOT NULL DEFAULT '',
+  arch            TEXT NOT NULL DEFAULT '',
+  pid             INT  NOT NULL DEFAULT 0,
+  process_name    TEXT NOT NULL DEFAULT '',
+  is_admin        BOOLEAN NOT NULL DEFAULT FALSE,
+  internal_ip     TEXT NOT NULL DEFAULT '',
+  external_ip     TEXT NOT NULL DEFAULT '',
+  user_agent      TEXT NOT NULL DEFAULT '',
+  sleep_seconds   INT  NOT NULL DEFAULT 5,
+  status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','dead','killed')),
+  note            TEXT NOT NULL DEFAULT '',
+  first_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_check_in   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (listener_id, implant_uuid)
+);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_listener ON c2_sessions(listener_id, last_check_in DESC);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_status ON c2_sessions(status, last_check_in DESC);
+
+CREATE TABLE IF NOT EXISTS c2_tasks (
+  id              BIGSERIAL PRIMARY KEY,
+  session_id      BIGINT NOT NULL REFERENCES c2_sessions(id) ON DELETE CASCADE,
+  task_type       TEXT NOT NULL DEFAULT 'shell',
+  payload         JSONB NOT NULL DEFAULT '{}',
+  status          TEXT NOT NULL DEFAULT 'queued'
+                    CHECK (status IN ('queued','sent','running','success','failed','cancelled','blocked','awaiting_approval')),
+  result_text     TEXT NOT NULL DEFAULT '',
+  error           TEXT NOT NULL DEFAULT '',
+  source          TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual','ai')),
+  approval_status TEXT NOT NULL DEFAULT '' CHECK (approval_status IN ('','pending','approved','rejected')),
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  sent_at         TIMESTAMPTZ,
+  completed_at    TIMESTAMPTZ,
+  duration_ms     BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_session ON c2_tasks(session_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_status ON c2_tasks(status, id);
+
+CREATE TABLE IF NOT EXISTS c2_events (
+  id          BIGSERIAL PRIMARY KEY,
+  level       TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('info','warn','critical')),
+  category    TEXT NOT NULL DEFAULT 'listener' CHECK (category IN ('listener','session','task','payload','opsec')),
+  listener_id BIGINT,
+  session_id  BIGINT,
+  task_id     BIGINT,
+  message     TEXT NOT NULL DEFAULT '',
+  data        JSONB NOT NULL DEFAULT '{}',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_c2_events_recent ON c2_events(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_c2_events_session ON c2_events(session_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS c2_files (
+  id          BIGSERIAL PRIMARY KEY,
+  session_id  BIGINT NOT NULL REFERENCES c2_sessions(id) ON DELETE CASCADE,
+  task_id     BIGINT,
+  direction   TEXT NOT NULL CHECK (direction IN ('upload','download')),
+  remote_path TEXT NOT NULL DEFAULT '',
+  local_path  TEXT NOT NULL DEFAULT '',
+  size_bytes  BIGINT NOT NULL DEFAULT 0,
+  sha256      TEXT NOT NULL DEFAULT '',
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_c2_files_session ON c2_files(session_id, id DESC);
 
 -- =====================================================================
 -- K. 凭据台账（内网渗透期 2）

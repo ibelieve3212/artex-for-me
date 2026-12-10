@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/c2"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/kb"
@@ -76,7 +77,18 @@ type Server struct {
 	// 进程 + 会话登记。nil = 未启用（penelope.py 缺失或 DB 未就绪），此时
 	// reverse_listen 不注入。
 	reverse *PenelopeHandler
-	jwtKey  []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// c2Store / c2mgr / c2ApproveCancels 是内置 C2 子系统（见 server/c2_server.go）：
+	// 落库层（密钥/token AES-GCM）+ 监听器运行时 + 危险任务审批取消表。
+	// nil = DB 未就绪，此时 /api/c2/* 与 agent 的 c2_* 工具全部降级。
+	c2Store *db.C2Store
+	c2mgr   *c2.Manager
+	// c2ApprovalTimeout 是 C2 危险任务的审批等待上限（0 → 300s）。
+	c2ApprovalTimeout time.Duration
+	// c2ApproveCancels 让「取消任务」能立刻打断还在等审批的 HandleAsk，
+	// 而不是让提交端一直挂到超时。key = c2_tasks.id。
+	c2ApproveMu      sync.Mutex
+	c2ApproveCancels map[int64]context.CancelFunc
+	jwtKey           []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
 	// authLimit 是认证端点按来源 IP 的失败退避（见 ratelimit.go），零值可用。
 	// 没有它，监听 0.0.0.0 或被反代到公网时登录接口可无限爆破。
 	authLimit authLimiter
@@ -299,6 +311,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.seedCredentialTools()
 		log.Printf("[credential] 凭据工具已装配 %d 个（store=%v）",
 			len(s.credentialTools()), s.credStore != nil)
+		// 内置 C2：监听器运行时 + 上期 running 标 stopped + 会话巡检 + C2 工具 seed。
+		s.initC2()
+		s.seedC2Tools()
+		log.Printf("[c2] 内置 C2 已装配（store=%v, manager=%v）", s.c2Store != nil, s.c2mgr != nil)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
@@ -868,6 +884,46 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/activity", s.activity)
 	mux.HandleFunc("GET /api/exploration/activity/history", s.activityHistory)
 	mux.HandleFunc("GET /api/exploration/main-sessions", s.mainSessions)
+
+	// ---- 会话（立足点）管理 HTTP 面：WebShell 管理页的终端/文件操作直接调这些 ----
+	mux.HandleFunc("GET /api/sessions", s.intranetListSessions)
+	mux.HandleFunc("GET /api/sessions/{id}", s.intranetGetSession)
+	mux.HandleFunc("POST /api/sessions/{id}/exec", s.intranetExec)
+	mux.HandleFunc("POST /api/sessions/{id}/probe", s.intranetProbeSession)
+	mux.HandleFunc("POST /api/sessions/{id}/list", s.intranetListDir)
+	mux.HandleFunc("POST /api/sessions/{id}/read", s.intranetReadFile)
+	mux.HandleFunc("POST /api/sessions/{id}/write", s.intranetWriteFile)
+	mux.HandleFunc("GET /api/sessions/{id}/download", s.intranetDownloadFile)
+	mux.HandleFunc("POST /api/sessions/{id}/eval", s.intranetEval)
+	mux.HandleFunc("POST /api/sessions/{id}/fileop", s.intranetFileOp)
+	mux.HandleFunc("DELETE /api/sessions/{id}", s.intranetDeleteSession)
+
+	// ---- WebShell 管理（人工登记的 HTTP 马；执行/文件沿用上面 /api/sessions/{id}/* ）----
+	mux.HandleFunc("GET /api/webshell", s.webshellList)
+	mux.HandleFunc("POST /api/webshell", s.webshellCreate)
+	mux.HandleFunc("PATCH /api/webshell/{id}", s.webshellUpdate)
+	mux.HandleFunc("DELETE /api/webshell/{id}", s.webshellDelete)
+	mux.HandleFunc("POST /api/webshell/{id}/test", s.webshellTest)
+	mux.HandleFunc("POST /api/webshell/{id}/chat", s.webshellChat)
+	mux.HandleFunc("GET /api/webshell/{id}/history", s.webshellHistory)
+	mux.HandleFunc("DELETE /api/webshell/{id}/history", s.webshellClearHistory)
+	mux.HandleFunc("POST /api/webshell/{id}/register-asset", s.webshellRegisterAsset)
+
+	// ---- 内置 C2：监听器 / 会话 / 任务 / 事件 / 文件 / payload / AI 会话 ----
+	mux.HandleFunc("GET /api/c2/listeners", s.c2ListListeners)
+	mux.HandleFunc("POST /api/c2/listeners", s.c2CreateListener)
+	mux.HandleFunc("POST /api/c2/listeners/{id}/start", s.c2StartListener)
+	mux.HandleFunc("POST /api/c2/listeners/{id}/stop", s.c2StopListener)
+	mux.HandleFunc("DELETE /api/c2/listeners/{id}", s.c2DeleteListener)
+	mux.HandleFunc("GET /api/c2/listeners/{id}/payload", s.c2ListenerPayload)
+	mux.HandleFunc("GET /api/c2/sessions", s.c2ListSessions)
+	mux.HandleFunc("DELETE /api/c2/sessions/{id}", s.c2DeleteSession)
+	mux.HandleFunc("POST /api/c2/sessions/{id}/tasks", s.c2CreateTask)
+	mux.HandleFunc("POST /api/c2/sessions/{id}/chat", s.c2Chat)
+	mux.HandleFunc("GET /api/c2/sessions/{id}/files", s.c2ListFiles)
+	mux.HandleFunc("GET /api/c2/tasks", s.c2ListTasks)
+	mux.HandleFunc("POST /api/c2/tasks/{id}/cancel", s.c2CancelTask)
+	mux.HandleFunc("GET /api/c2/events", s.c2ListEvents)
 	mux.HandleFunc("POST /api/exploration/main-session/new", s.newMainSession)
 	mux.HandleFunc("GET /api/exploration/activity/stream", s.streamActivity)
 	mux.HandleFunc("GET /api/exploration/activity/{seq}", s.activityDetail)
