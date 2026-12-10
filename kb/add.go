@@ -16,11 +16,11 @@ import (
 // verified=true + verified_note. Missing pieces are returned to the caller so
 // an agent can fix and retry.
 type AddInput struct {
-	Title  string
-	Code   string // optional; derived from title+cve when empty
-	Kind   string // poc | exp | script | template | payload (default poc)
-	Category string
-	CVE      string
+	Title     string
+	Code      string // optional; derived from title+cve when empty
+	Kind      string // poc | exp | script | template | payload (default poc)
+	Category  string
+	CVE       string
 	Component string
 	Versions  string
 	Severity  string
@@ -51,6 +51,13 @@ type AddInput struct {
 	// agent-side "three-piece set" gate: engagement/asset_target become
 	// optional and verified defaults to whatever the operator ticked.
 	Manual bool
+
+	// Migrated marks an entry being moved in from another knowledge base
+	// (bundle import, 语料搬家). It is not a new claim, it is data that
+	// already existed — so the "must re-prove it" gates (verified_note,
+	// 实测类必须 verified) do not apply. Without this, importing a source
+	// library whose verified rows carry no note silently loses them.
+	Migrated bool
 }
 
 // MissingError reports the mandatory fields a rejected backfill did not provide.
@@ -223,7 +230,9 @@ func validateAdd(in AddInput) []string {
 	}
 	if in.Manual {
 		// 人工录入：只要求标题 + 归类；勾了已验证才要求证据。
-		if in.Verified && strings.TrimSpace(in.VerifiedNote) == "" {
+		// 迁移（Migrated）另算：那是把别人库里已有的条目搬进来，不是新声明，
+		// 不逼它重新举证 —— 否则源库里 verified=1 但没写 note 的行会被丢掉。
+		if in.Verified && !in.Migrated && strings.TrimSpace(in.VerifiedNote) == "" {
 			missing = append(missing, "verified_note（勾选已验证时必须填写证据）")
 		}
 		if p := strings.TrimSpace(in.Polarity); p != "" && p != "positive" && p != "negative" && p != "context" {

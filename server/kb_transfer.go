@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,9 +21,13 @@ import (
 //   - dry_run 默认开，用户先看清"会新增多少/覆盖多少"再真导
 
 const (
-	// kbImportMaxBytes 是导入文件的大小上限。纯 JSON 条目库通常几百 KB，
-	// 带正文导出也就几十 MB，给 64MB 足够，再大基本是传错文件。
-	kbImportMaxBytes = 64 << 20
+	// kbImportMaxBytes 是导入文件的大小上限（请求体字节数，不是内存占用）。
+	//
+	// 这个值曾经是 64MB，电平很危险：真实语料（9580 条、带正文）导出来就是 78MB，
+	// 于是「导出 → 导入」这条路在自己的数据上直接 413 —— 能导出来、却导不回去。
+	// 现在上限放到 1GB，因为下面改成**流式**解码，不再把整个 body ReadAll 进内存，
+	// 上限只用于挡住明显传错的文件。
+	kbImportMaxBytes = 1 << 30
 )
 
 // kbExport serves GET /api/kb/export
@@ -86,37 +91,33 @@ func (s *Server) kbImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, kbImportMaxBytes+1))
-	if err != nil {
-		writeErr(w, 400, "读取上传内容失败: "+err.Error())
-		return
+	// 流式解码：以前是 io.ReadAll(LimitReader(...))，88MB 的 bundle 要整块进内存，
+	// 所以上限只能卡在 64MB —— 而其实现有语料导出来就超了这个数。
+	// 换成 json.Decoder 直接读 body 后，内存只跟单条正文有关，不跟文件大小走。
+	body := http.MaxBytesReader(w, r.Body, kbImportMaxBytes)
+	// 兼容两种写法：裸 bundle，或者 {"bundle": {...}}。
+	// 用嵌入字段 + 显式 Bundle 字段，一次解码就能认两种，不需要先 Peek 前缀，
+	// 也不需要把 body 读成字符串再判 strings.HasPrefix。
+	var payload struct {
+		Bundle *kb.ExportBundle `json:"bundle"`
+		kb.ExportBundle
 	}
-	if len(raw) > kbImportMaxBytes {
-		writeErr(w, 413, fmt.Sprintf("文件超过上限 %d MB", kbImportMaxBytes>>20))
-		return
-	}
-	if len(raw) == 0 {
-		writeErr(w, 400, "上传内容为空")
-		return
-	}
-
-	// 兼容两种写法：裸 bundle，或者 {"bundle": {...}}
-	trimmed := strings.TrimSpace(string(raw))
-	var bundle kb.ExportBundle
-	if strings.HasPrefix(trimmed, "{\"bundle\"") || strings.Contains(trimmed[:min(64, len(trimmed))], `"bundle"`) {
-		var wrap struct {
-			Bundle kb.ExportBundle `json:"bundle"`
-		}
-		if err := json.Unmarshal(raw, &wrap); err != nil {
-			writeErr(w, 400, "解析失败: "+err.Error())
+	if err := json.NewDecoder(body).Decode(&payload); err != nil {
+		if err == io.EOF {
+			writeErr(w, 400, "上传内容为空")
 			return
 		}
-		bundle = wrap.Bundle
-	} else {
-		if err := json.Unmarshal(raw, &bundle); err != nil {
-			writeErr(w, 400, "解析失败: "+err.Error())
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeErr(w, 413, fmt.Sprintf("文件超过上限 %d MB", kbImportMaxBytes>>20))
 			return
 		}
+		writeErr(w, 400, "解析失败: "+err.Error())
+		return
+	}
+	bundle := payload.ExportBundle
+	if payload.Bundle != nil {
+		bundle = *payload.Bundle
 	}
 
 	q := r.URL.Query()

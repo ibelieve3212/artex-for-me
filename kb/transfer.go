@@ -3,6 +3,7 @@ package kb
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -50,8 +51,15 @@ type ExportEntry struct {
 	Tags         string `json:"tags,omitempty"`
 	Verified     bool   `json:"verified,omitempty"`
 	VerifiedNote string `json:"verified_note,omitempty"`
-	CreatedAt    string `json:"created_at,omitempty"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
+	// 发现来源三件套与极性：Add 的严格校验要求 engagement/asset_target，
+	// 早期语料里它们大量为空（本次验证的 9580 条里只有 9 条有值）。
+	// 导出必须带上——否则「导出 → 导入」会因必填项缺失而全军覆没。
+	EngagementID   string `json:"engagement_id,omitempty"`
+	EngagementName string `json:"engagement_name,omitempty"`
+	AssetTarget    string `json:"asset_target,omitempty"`
+	Polarity       string `json:"polarity,omitempty"`
+	CreatedAt      string `json:"created_at,omitempty"`
+	UpdatedAt      string `json:"updated_at,omitempty"`
 }
 
 // ExportBundle 是导出文件的外层结构。
@@ -88,6 +96,7 @@ func (c *Client) Export(opts ExportOptions) (*ExportBundle, error) {
 	             COALESCE(description,''), COALESCE(usage,''), COALESCE(content,''),
 	             COALESCE(path,''), COALESCE(tags,''),
 	             COALESCE(verified,0), COALESCE(verified_note,''),
+	             COALESCE(engagement_id,''), COALESCE(engagement_name,''), COALESCE(asset_target,''),
 	             COALESCE(created_at,''), COALESCE(updated_at,'')
 	      FROM poc ORDER BY code`
 
@@ -117,6 +126,7 @@ func (c *Client) Export(opts ExportOptions) (*ExportBundle, error) {
 			&e.Description, &e.Usage, &content,
 			&path, &e.Tags,
 			&verified, &e.VerifiedNote,
+			&e.EngagementID, &e.EngagementName, &e.AssetTarget,
 			&e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("解析条目失败: %w", err)
@@ -154,6 +164,26 @@ func (c *Client) Export(opts ExportOptions) (*ExportBundle, error) {
 	}
 
 	bundle.Count = len(bundle.Entries)
+
+	// polarity 存在 ARTEX 侧的 sidecar（不在 DSH 的 poc 表里），要单独批量取。
+	// 以前不导出它，结果是：导入时 Add 走严格校验，「实测类必须 verified」
+	// 这一条会把 context（资料类）条目全部判死 —— 即使它本来就不需要实测。
+	if c.meta != nil && len(bundle.Entries) > 0 {
+		codes := make([]string, 0, len(bundle.Entries))
+		for _, e := range bundle.Entries {
+			codes = append(codes, e.Code)
+		}
+		if metas, err := c.meta.LookupKB(codes); err == nil {
+			for i := range bundle.Entries {
+				if m, ok := metas[bundle.Entries[i].Code]; ok {
+					bundle.Entries[i].Polarity = m.Polarity
+				}
+			}
+		} else {
+			// 取不到 polarity 不应该让整次导出失败 —— 导出的是知识本身。
+			log.Printf("[kb] 导出 polarity 失败（继续）: %v", err)
+		}
+	}
 	return bundle, nil
 }
 
@@ -238,25 +268,36 @@ func (c *Client) Import(b *ExportBundle, opts ImportOptions) (*ImportResult, err
 		}
 
 		in := AddInput{
-			Title:        title,
-			Code:         code,
-			Kind:         e.Kind,
-			Category:     e.Category,
-			CVE:          e.CVE,
-			Component:    e.Component,
-			Versions:     e.Versions,
-			Severity:     e.Severity,
-			Language:     e.Language,
-			Source:       e.Source,
-			SourceURL:    e.SourceURL,
-			Description:  e.Description,
-			Usage:        e.Usage,
-			Content:      e.Content,
-			Filename:     filename,
-			Verified:     e.Verified,
-			VerifiedNote: e.VerifiedNote,
-			Tags:         e.Tags,
-			CreatedBy:    "import",
+			Title:          title,
+			Code:           code,
+			Kind:           e.Kind,
+			Category:       e.Category,
+			CVE:            e.CVE,
+			Component:      e.Component,
+			Versions:       e.Versions,
+			Severity:       e.Severity,
+			Language:       e.Language,
+			Source:         e.Source,
+			SourceURL:      e.SourceURL,
+			Description:    e.Description,
+			Usage:          e.Usage,
+			Content:        e.Content,
+			Filename:       filename,
+			Verified:       e.Verified,
+			VerifiedNote:   e.VerifiedNote,
+			EngagementID:   e.EngagementID,
+			EngagementName: e.EngagementName,
+			AssetTarget:    e.AssetTarget,
+			Polarity:       e.Polarity,
+			Tags:           e.Tags,
+			CreatedBy:      "import",
+			// 导入是人发起的搬迁，不是 agent 新挖的发现：走 Manual + Migrated 档。
+			// 走严格档时旧语料会全军覆没：本次实测的 9580 条里只有 9 条
+			// 有 engagement/asset_target（早期入库没记这两个字段），
+			// 严格校验会把剩下 9571 条全部判「缺少必填项」——
+			// 而它们本来就是库里正正经经存着的条目。
+			Manual:   true,
+			Migrated: true,
 		}
 
 		r, err := c.Add(in)
