@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Runtime 是运行期风控/并发开关，对应 config.json 的 runtime 段。
@@ -67,6 +68,66 @@ type runtimeFile struct {
 	DBMaxConnsWorker *int `json:"db_max_conns_worker"`
 }
 
+// RuntimeOverride 是**运行期**改动（系统配置界面改的那几项）。
+//
+// 为什么要单独一层：RuntimePolicy 的语义是「进程启动时算一次」——它读环境变量
+// 和 config.json，两者都是部署期的东西。而界面上的开关必须改完立刻生效，且
+// 重启后还在，所以真实优先级是：
+//
+//	环境变量（部署锁定）  >  界面设置（存库，运行期可改）  >  config.json  >  内置默认
+//
+// 环境变量压在最上面是刻意的：容器里显式写死 ARTEX_CMD_CONCURRENCY=4 的运维，
+// 不该被某个人在界面上改成 64。界面上这几项会显示为「由环境变量锁定、不可改」。
+//
+// 指针字段：nil = 界面没设置过这一项，继续走下面几层。
+type RuntimeOverride struct {
+	CmdConcurrency  *int
+	CmdQueueLimit   *int
+	BruteForceBlock *bool
+	EndlessRun      *bool
+	EndlessAllow    *bool
+}
+
+var (
+	overrideMu  sync.RWMutex
+	override    RuntimeOverride
+	overrideSet bool
+)
+
+// SetRuntimeOverride 用界面存的值覆盖运行期开关。传零值结构体等于清空。
+//
+// 立即生效：RuntimePolicy/EndlessEffective 每次调用都读这里，所以下一轮
+// 计划、下一条命令看到的就是新值，不需要重启进程。
+func SetRuntimeOverride(o RuntimeOverride) {
+	overrideMu.Lock()
+	override = o
+	overrideSet = true
+	overrideMu.Unlock()
+}
+
+// RuntimeOverrideSnapshot 返回当前界面设置的那一层（nil 字段表示没设）。
+func RuntimeOverrideSnapshot() RuntimeOverride {
+	overrideMu.RLock()
+	defer overrideMu.RUnlock()
+	return override
+}
+
+// RuntimeEnvLocks 报告哪些项被环境变量钉住了（界面据此禁用输入）。
+func RuntimeEnvLocks() map[string]bool {
+	_, c := envInt("ARTEX_CMD_CONCURRENCY")
+	_, q := envInt("ARTEX_CMD_QUEUE_LIMIT")
+	_, b := envBool("ARTEX_BRUTE_FORCE_BLOCK")
+	_, er := envBool("ARTEX_ENDLESS_RUN")
+	_, ea := envBool("ARTEX_ENDLESS_ALLOW")
+	return map[string]bool{
+		"cmd_concurrency":   c,
+		"cmd_queue_limit":   q,
+		"brute_force_block": b,
+		"endless_run":       er,
+		"endless_allow":     ea,
+	}
+}
+
 // RuntimePolicy 解析最终生效的运行期开关，优先级：
 //
 //	环境变量 > config.json 的 runtime 段 > 内置默认
@@ -98,20 +159,45 @@ func RuntimePolicy() Runtime {
 	}
 
 	// 环境变量覆盖（容器部署按机器规格调，不用改文件）。
-	if v, ok := envBool("ARTEX_ENDLESS_RUN"); ok {
-		rt.EndlessRun = v
+	envEndlessRun, hasEndlessRun := envBool("ARTEX_ENDLESS_RUN")
+	envEndlessAllow, hasEndlessAllow := envBool("ARTEX_ENDLESS_ALLOW")
+	envConc, hasConc := envInt("ARTEX_CMD_CONCURRENCY")
+	envQueue, hasQueue := envInt("ARTEX_CMD_QUEUE_LIMIT")
+	envBrute, hasBrute := envBool("ARTEX_BRUTE_FORCE_BLOCK")
+	if hasEndlessRun {
+		rt.EndlessRun = envEndlessRun
 	}
-	if v, ok := envBool("ARTEX_ENDLESS_ALLOW"); ok {
-		rt.EndlessAllow = v
+	if hasEndlessAllow {
+		rt.EndlessAllow = envEndlessAllow
 	}
-	if v, ok := envInt("ARTEX_CMD_CONCURRENCY"); ok {
-		rt.CmdConcurrency = v
+	if hasConc {
+		rt.CmdConcurrency = envConc
 	}
-	if v, ok := envInt("ARTEX_CMD_QUEUE_LIMIT"); ok {
-		rt.CmdQueueLimit = v
+	if hasQueue {
+		rt.CmdQueueLimit = envQueue
 	}
-	if v, ok := envBool("ARTEX_BRUTE_FORCE_BLOCK"); ok {
-		rt.BruteForceBlock = v
+	if hasBrute {
+		rt.BruteForceBlock = envBrute
+	}
+
+	// 界面设置层：只覆盖「环境变量没钉住」的那些项。
+	overrideMu.RLock()
+	ov := override
+	overrideMu.RUnlock()
+	if !hasEndlessRun && ov.EndlessRun != nil {
+		rt.EndlessRun = *ov.EndlessRun
+	}
+	if !hasEndlessAllow && ov.EndlessAllow != nil {
+		rt.EndlessAllow = *ov.EndlessAllow
+	}
+	if !hasConc && ov.CmdConcurrency != nil {
+		rt.CmdConcurrency = *ov.CmdConcurrency
+	}
+	if !hasQueue && ov.CmdQueueLimit != nil {
+		rt.CmdQueueLimit = *ov.CmdQueueLimit
+	}
+	if !hasBrute && ov.BruteForceBlock != nil {
+		rt.BruteForceBlock = *ov.BruteForceBlock
 	}
 
 	// 归一放在**环境变量覆盖之后**：env 是部署脚本写的，默认值常写成 0 表示「自动」。

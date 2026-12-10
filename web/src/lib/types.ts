@@ -962,6 +962,24 @@ export interface Settings {
   notify_enabled?: boolean; // 推送总开关，默认开；用于维护期一键止血
   notify_public_base_url?: string; // 漏洞详情回链的外部访问地址；空=消息不带回链
   notify_digest_interval_min?: number; // 汇总模式周期（分钟），默认 30
+  // ---- 运行期风控 / 命令并发闸门 / 无休止运行（环境变量 > 系统配置 > config.json > 默认）----
+  cmd_concurrency?: number; // 跨 agent 全局命令并发上限（0 = 自动 CPU×2）
+  cmd_queue_limit?: number; // 命令排队上限（0 = 不限）
+  brute_force_block?: boolean; // 暴力破解拦截（默认开，≤5 次样本放行）
+  endless_run?: boolean; // 新建任务的无休止运行默认值（默认关）
+  endless_allow?: boolean; // 全局熔断（false = 强制所有任务按有限预算跑，压过任务级设置）
+  runtime_env_locked?: Record<string, boolean>; // 哪些项由容器环境变量钉住（界面禁用编辑）
+  cmd_lane?: {
+    max: number;
+    in_use: number;
+    waiting: number;
+    queue_cap: number;
+    peak: number;
+    acquired_total: number;
+    queued_total: number;
+    rejected_total: number;
+    reclaimed_total: number;
+  };
 }
 
 // ---- 漏洞 IM 推送 ----

@@ -15,9 +15,11 @@ import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
+import { RuntimePolicyCard } from "./_components/runtime-policy-card";
 import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
+  const [rawSettings, setRawSettings] = React.useState<Settings | null>(null);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
@@ -47,6 +49,7 @@ export default function SystemSettingsPage() {
   const sendMode = useChatSendMode();
 
   const apply = React.useCallback((s: Settings) => {
+    setRawSettings(s);
     setTrafficCapture(!!s.traffic_capture);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setWebSearch(!!s.web_search_enabled);
@@ -676,6 +679,8 @@ export default function SystemSettingsPage() {
             </div>
           </CardContent>
         </Card>
+
+        <RuntimePolicyCard settings={rawSettings} loaded={loaded} onUpdated={apply} />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

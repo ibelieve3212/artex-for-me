@@ -29,7 +29,9 @@ func TestSettingsPayloadRuntimeKeysInSource(t *testing.T) {
 		"cmd_concurrency",
 		"cmd_queue_limit",
 		"brute_force_block",
+		"runtime_env_locked",
 		"cmd_lane",
+		"db_pools",
 	} {
 		// 必须是「map 字面量里的键」形态：行首缩进 + 引号 + 冒号。
 		// 只匹配前缀，不匹配后面的对齐空格 —— 对齐由 gofmt 决定，会变。

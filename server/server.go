@@ -3551,14 +3551,15 @@ func (s *Server) settingsPayload() map[string]any {
 		// 已结束意图工作区的缓存保留窗口（小时）。0 = 关闭自动清理。
 		// 回显生效值而不是原始存储值，UI 才能把当前真正在用的数字填进输入框。
 		"workspace_cache_hours": s.m.workspaceCacheHours(),
-		// 运行期风控/并发开关（config.json 的 runtime 段 + 环境变量）。
-		// 这几项是部署级参数，UI 只做回显与临时调整，落盘改配置文件。
-		"endless_run":       rt.EndlessRun,
-		"endless_allow":     rt.EndlessAllow, // 全局熔断：压过任务级三态
-		"cmd_concurrency":   rt.CmdConcurrency,
-		"cmd_queue_limit":   rt.CmdQueueLimit,
-		"brute_force_block": rt.BruteForceBlock,
-		"cmd_lane":          lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
+		// 运行期风控/并发开关（环境变量 > 系统配置存库 > config.json > 默认）。
+		// runtime_env_locked 标明哪些项被容器环境变量钉住，界面据此禁用编辑。
+		"endless_run":        rt.EndlessRun,
+		"endless_allow":      rt.EndlessAllow, // 全局熔断：压过任务级三态
+		"cmd_concurrency":    rt.CmdConcurrency,
+		"cmd_queue_limit":    rt.CmdQueueLimit,
+		"brute_force_block":  rt.BruteForceBlock,
+		"runtime_env_locked": config.RuntimeEnvLocks(),
+		"cmd_lane":           lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
 		// 连接池实况。判定「API 池够不够」只看 api_wait_count 是否持续增长，
 		// 不看体感 —— 这正是拆池前后唯一能证伪的数字。
 		"db_pools":                   s.m.pg.Pools(),
@@ -3640,10 +3641,38 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled       *bool   `json:"notify_enabled"`
 		NotifyBaseURL       *string `json:"notify_public_base_url"`
 		NotifyDigestMins    *int    `json:"notify_digest_interval_min"`
+		// 运行期风控/并发开关：落库并立即同步到全局闸门与 config 覆盖层（环境变量钉住的项不受影响）。
+		CmdConcurrency  *int  `json:"cmd_concurrency"`
+		CmdQueueLimit   *int  `json:"cmd_queue_limit"`
+		BruteForceBlock *bool `json:"brute_force_block"`
+		EndlessRun      *bool `json:"endless_run"`
+		EndlessAllow    *bool `json:"endless_allow"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.CmdConcurrency != nil && *req.CmdConcurrency < 0 {
+		writeErr(w, 400, "全局命令并发上限不能小于 0（0=自动）")
+		return
+	}
+	if req.CmdQueueLimit != nil && *req.CmdQueueLimit < 0 {
+		writeErr(w, 400, "命令排队上限不能小于 0（0=不限）")
+		return
+	}
+	if req.CmdConcurrency != nil || req.CmdQueueLimit != nil || req.BruteForceBlock != nil ||
+		req.EndlessRun != nil || req.EndlessAllow != nil {
+		if err := persistRuntimePatch(s.m.pg, RuntimePatch{
+			CmdConcurrency:  req.CmdConcurrency,
+			CmdQueueLimit:   req.CmdQueueLimit,
+			BruteForceBlock: req.BruteForceBlock,
+			EndlessRun:      req.EndlessRun,
+			EndlessAllow:    req.EndlessAllow,
+		}); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		applyStoredRuntime(s.m.pg, s.m.lane)
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {

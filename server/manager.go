@@ -442,15 +442,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
 
-	// 全局命令闸门：并发上限 / 排队上限 / 爆破拦截，来自 config.json 的 runtime 段
-	// （环境变量优先）。启动时建一次，所有任务的 Guard 共用这一个实例 —— 这是
-	// 「全局」两个字的唯一实现点：每个任务各建一个就只是任务级上限，管不住
-	// 「10 个任务各 50 条命令」的叠加。
-	if rt := config.RuntimePolicy(); true {
-		m.lane = guard.NewPolicy(rt.CmdConcurrency, rt.CmdQueueLimit, rt.BruteForceBlock)
-		log.Printf("[guard] 全局命令闸门：并发=%d 排队=%s 爆破拦截=%s",
-			rt.CmdConcurrency, queueCapText(rt.CmdQueueLimit), onOffText(rt.BruteForceBlock))
-	}
+	// 全局命令闸门：并发上限 / 排队上限 / 爆破拦截，先建实例再调 applyStoredRuntime
+	// 装入「环境变量 > 界面存库 > config.json > 内置默认」的最终生效值。
+	// 所有任务的 Guard 共用这一个实例 —— 「全局」二字的唯一实现点。
+	m.lane = guard.NewPolicy(0, 0, true)
+	applyStoredRuntime(pg, m.lane)
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {

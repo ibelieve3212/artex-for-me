@@ -110,3 +110,54 @@ func TestRuntimeZeroConcurrencyMeansAuto(t *testing.T) {
 		t.Fatal("并发上限绝不能是 0（那就是不限制）")
 	}
 }
+
+// TestRuntimeOverridePrecedence 验证四层优先级：
+// 环境变量 > 界面覆盖(SetRuntimeOverride) > config.json > 内置默认。
+func TestRuntimeOverridePrecedence(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeOverride(RuntimeOverride{}) })
+	writeCfg(t, `{"runtime":{"cmd_concurrency":4,"cmd_queue_limit":10,"brute_force_block":true,"endless_run":false,"endless_allow":true}}`)
+
+	// 1. 界面覆盖压过 config.json
+	conc, queue := 16, 25
+	bf, er, ea := false, true, false
+	SetRuntimeOverride(RuntimeOverride{
+		CmdConcurrency:  &conc,
+		CmdQueueLimit:   &queue,
+		BruteForceBlock: &bf,
+		EndlessRun:      &er,
+		EndlessAllow:    &ea,
+	})
+	rt := RuntimePolicy()
+	if rt.CmdConcurrency != 16 || rt.CmdQueueLimit != 25 || rt.BruteForceBlock != false || rt.EndlessRun != true || rt.EndlessAllow != false {
+		t.Fatalf("界面覆盖应压过 config.json，实际 %+v", rt)
+	}
+	if EndlessEffective(nil) != false {
+		t.Fatal("界面覆盖 endless_allow=false 应立刻熔断 EndlessEffective")
+	}
+
+	// 2. 环境变量压过界面覆盖，且 RuntimeEnvLocks 精确报出被锁的项
+	t.Setenv("ARTEX_CMD_CONCURRENCY", "6")
+	t.Setenv("ARTEX_BRUTE_FORCE_BLOCK", "1")
+	rt2 := RuntimePolicy()
+	if rt2.CmdConcurrency != 6 {
+		t.Fatalf("环境变量应压过界面覆盖 cmd_concurrency=16，实际 %d", rt2.CmdConcurrency)
+	}
+	if !rt2.BruteForceBlock {
+		t.Fatal("环境变量应压过界面覆盖 brute_force_block=false")
+	}
+	if rt2.CmdQueueLimit != 25 || !rt2.EndlessRun {
+		t.Fatalf("未被环境变量锁定的项应保留界面覆盖，实际 %+v", rt2)
+	}
+	locks := RuntimeEnvLocks()
+	if !locks["cmd_concurrency"] || !locks["brute_force_block"] || locks["cmd_queue_limit"] || locks["endless_run"] || locks["endless_allow"] {
+		t.Fatalf("RuntimeEnvLocks 不匹配: %+v", locks)
+	}
+
+	// 3. 界面填 0 同样归一为自动 CPU×2
+	zero := 0
+	t.Setenv("ARTEX_CMD_CONCURRENCY", "")
+	SetRuntimeOverride(RuntimeOverride{CmdConcurrency: &zero})
+	if got := RuntimePolicy().CmdConcurrency; got != autoConcurrency() {
+		t.Fatalf("界面写 cmd_concurrency=0 应归一为自动 %d，实际 %d", autoConcurrency(), got)
+	}
+}
