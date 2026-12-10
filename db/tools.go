@@ -39,6 +39,7 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -48,9 +49,11 @@ ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
 func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 	for _, k := range keys {
 		if _, err := d.Exec(`UPDATE tools SET agents = agents || to_jsonb($1::text) WHERE key=$2 AND NOT (agents ? $1)`, agentKey, k); err != nil {
+			d.meta.invalidateTools()
 			return err
 		}
 	}
+	d.meta.invalidateTools()
 	return nil
 }
 
@@ -59,6 +62,7 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 // binding. Uses jsonb `-` (remove array element) guarded by `?` (membership).
 func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE agents ? $1`, agentKey)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -67,6 +71,7 @@ func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 // (SeedTool is first-insert-only, so a changed default never reaches a seeded row).
 func (d *DB) RemoveAgentFromTool(agentKey, toolKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE key=$2 AND agents ? $1`, agentKey, toolKey)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -88,6 +93,7 @@ ON CONFLICT (key) DO UPDATE
       schema      = EXCLUDED.schema,
       agents      = EXCLUDED.agents,
       enabled     = true`, key, desc, schema, agents)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -101,6 +107,7 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 		schema = json.RawMessage("{}")
 	}
 	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -121,20 +128,42 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 
 // ListTools returns the whole tool catalog, ordered by key.
 func (d *DB) ListTools() ([]*Tool, error) {
-	rows, err := d.Query(`SELECT ` + toolCols + ` FROM tools ORDER BY key`)
-	if err != nil {
-		return nil, err
+	if cached, hit := d.meta.getTools(); hit {
+		return cached, nil
 	}
-	defer rows.Close()
-	var out []*Tool
-	for rows.Next() {
-		t, err := scanTool(rows)
+	v, err := d.meta.singleflightDo("tools:all", func() (any, error) {
+		if cached, hit := d.meta.getTools(); hit {
+			return cached, nil
+		}
+		rows, err := d.Query(`SELECT ` + toolCols + ` FROM tools ORDER BY key`)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, t)
+		defer rows.Close()
+		var out []*Tool
+		for rows.Next() {
+			t, err := scanTool(rows)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, t)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		d.meta.setTools(out)
+		return out, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	src := v.([]*Tool)
+	out := make([]*Tool, len(src))
+	for i, row := range src {
+		cp := *row
+		out[i] = &cp
+	}
+	return out, nil
 }
 
 // GetTool fetches one tool row (nil if absent).
@@ -166,6 +195,7 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
 		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+	d.meta.invalidateTools()
 	return err
 }
 
@@ -188,31 +218,32 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
 WHERE key=$1 AND system=false`,
 		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+	d.meta.invalidateTools()
 	return err
 }
 
 // DeleteCustomTool removes a custom tool (system=false only; built-ins protected).
 func (d *DB) DeleteCustomTool(key string) error {
 	_, err := d.Exec(`DELETE FROM tools WHERE key=$1 AND system=false`, key)
+	d.meta.invalidateTools()
 	return err
 }
 
 // ListCustomTools returns only the user-defined (system=false) tools.
+// 复用 ListTools 的短缓存过滤（按 key 有序且做深拷贝），避免 1000 个 worker 同时
+// 启动时把 ListCustomTools 打成 2000 次 DB 查询。
 func (d *DB) ListCustomTools() ([]*Tool, error) {
-	rows, err := d.Query(`SELECT ` + toolCols + ` FROM tools WHERE system=false ORDER BY key`)
+	all, err := d.ListTools()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []*Tool
-	for rows.Next() {
-		t, err := scanTool(rows)
-		if err != nil {
-			return nil, err
+	for _, t := range all {
+		if !t.System {
+			out = append(out, t)
 		}
-		out = append(out, t)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // UpdateTool saves the page-editable fields. key is never changed (it is welded to
@@ -228,5 +259,6 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	_, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 		key, desc, schema, agents, enabled)
+	d.meta.invalidateTools()
 	return err
 }

@@ -153,6 +153,9 @@ type Engine struct {
 	stamped      sync.Map // taskID -> bool, first_run_at 是否已盖章(本进程内只盖一次)
 	inflight     sync.Map // taskID -> *int64, 在跑的 planner.Plan + worker.Execute 计数(用于 drain)
 	coordStarted sync.Map // taskID -> bool, deadline 协调器是否已启动(Run/reload 去重)
+	dispatchers  sync.Map // taskID -> *taskDispatcher, 单任务统一意图批派发器（消灭 N worker 轮询惊群）
+	actWriters   sync.Map // taskID -> *taskActivityWriter, 按任务合批写 activity
+	stateWriters sync.Map // taskID -> *taskStateWriter, 按任务合批写意图终态 CAS
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
@@ -285,6 +288,9 @@ func (e *Engine) StopTask(taskID string) {
 	}
 	e.runtimeMu.Unlock()
 
+	e.stopActivityWriter(taskID)
+	e.stopStateWriter(taskID)
+	e.dispatchers.Delete(taskID)
 	e.started.Delete(taskID)
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
@@ -327,7 +333,15 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
+	e.wakeDispatcher(t.ID)
 	t.Notify()
+}
+
+// wakeDispatcher 立即唤醒任务的批派发器（如 Resume / planner 产新意图后）。
+func (e *Engine) wakeDispatcher(taskID string) {
+	if v, ok := e.dispatchers.Load(taskID); ok {
+		v.(*taskDispatcher).Wake()
+	}
 }
 
 // execContextFor returns a live per-task context derived from parent, recreating
@@ -485,6 +499,17 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 		current.action = ""
 	}
 	e.workMu.Unlock()
+}
+
+func (e *Engine) transitionIntent(t *Task, intentID int64, expected, state string) error {
+	changed, err := e.stateWriterFor(t).CompareAndSet(intentID, expected, state)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态", db.ErrIntentStateConflict, intentID, expected)
+	}
+	return nil
 }
 
 func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
@@ -729,12 +754,14 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 	return r
 }
 
-// appendActivity persists one activity row, retrying briefly on write failure.
-// Concurrent planner + worker inserts into the same exploration's activity log
-// occasionally fail; a couple of quick retries recover most. Crucially, every
-// failure is now LOGGED (it used to be swallowed by an `if err == nil`), so the
-// underlying DB error is finally visible for diagnosis.
+// appendActivity persists one activity row via the per-task batch writer
+// (coelesces bursts of concurrent worker emits into one multi-row INSERT).
 func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
+	return e.activityWriterFor(t).Write(r)
+}
+
+// appendActivityDirect persists one activity row directly with brief retries.
+func (e *Engine) appendActivityDirect(t *Task, r db.Activity) (int64, error) {
 	var id int64
 	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -810,16 +837,22 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 	}
 	if _, loaded := e.started.LoadOrStore(t.ID, true); loaded {
 		e.deleteMu.RUnlock()
+		e.wakeDispatcher(t.ID)
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
+	// 1 planner + 1 dispatcher + N workers：
+	// 所有 N 个 worker 共享 1 个 dispatcher 批量领取意图，彻底消除 N×轮询惊群。
+	disp := newTaskDispatcher(e, t, workers)
+	e.dispatchers.Store(t.ID, disp)
+	rt := e.registerTaskRoutines(ctx, t.ID, 2+workers)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
+	runTaskRoutine(rt, func(loopCtx context.Context) { disp.Run(loopCtx) })
 	for i := 0; i < workers; i++ {
 		name := fmt.Sprintf("work#%d", i+1)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
+		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoopDispatched(loopCtx, t, name, disp) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // 任务级超时定时器(仅 timeout>0;去重)
 	// 仅在「完全没有活动意图(open+running)」时才 kick 首轮规划。带种子意图的任务:种子已
@@ -962,6 +995,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		default:
 			plannerErrs = 0 // 一轮跑通即清零:上限管的是「连续失败」,不是任务生命周期总量
 			log.Printf("[planner] task %s 规划完成", t.ID)
+			e.wakeDispatcher(t.ID) // planner 刚产完新意图 → 立即唤醒批派发器（0ms 响应）
 		}
 		e.touch(t.ID)
 	}
@@ -978,6 +1012,45 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
 		resetPlannerTimer(heartbeat, interval)
+	}
+}
+
+// workerLoopDispatched 是高并发批派发版 worker 循环：空闲时阻塞在 disp.workCh 上，
+// 0 CPU / 0 DB 轮询，由单任务的 taskDispatcher 按空闲槽位数批量领取并派发。
+func (e *Engine) workerLoopDispatched(ctx context.Context, t *Task, name string, disp *taskDispatcher) {
+	for {
+		disp.idleCount.Add(1)
+		// 第一个或新回到空闲槽的 worker 唤醒一次 dispatcher（非阻塞），避免刚腾出槽位
+		// 还要等 dispatcher 睡完 100ms 才补领下一批。
+		disp.Wake()
+		var job dispatchedIntent
+		select {
+		case <-ctx.Done():
+			disp.idleCount.Add(-1)
+			return
+		case job = <-disp.workCh:
+			disp.idleCount.Add(-1)
+		}
+		intent := job.node
+		if intent == nil {
+			continue
+		}
+		_, worker := e.snapshotFor(t)
+		if worker == nil || e.IsPaused(t.ID) || e.isSettling(t.ID) || isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			// 在派发间隙任务状态变化 → 安全退回 open，避免丢意图
+			_ = transitionIntentState(t.Store, intent.ID, "running", "open")
+			if e.IsDeleting(t.ID) {
+				return
+			}
+			continue
+		}
+		if !e.beginTaskOperation(t.ID) {
+			_ = transitionIntentState(t.Store, intent.ID, "running", "open")
+			return
+		}
+		log.Printf("[worker %s] task %s 领取意图 #%d", name, t.ID, intent.ID)
+		e.runIntent(ctx, t, name, worker, intent, "", "")
+		e.decInflight(t.ID)
 	}
 }
 
@@ -1251,7 +1324,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
 	} else {
-		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
+		if stateErr := e.transitionIntent(t, intent.ID, "running", state); stateErr != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 终态 %s 落库失败: %v", name, t.ID, intent.ID, state, stateErr)
 		}
 	}

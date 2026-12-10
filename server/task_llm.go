@@ -107,30 +107,50 @@ type taskLLMStreamHooks struct {
 // 构建失败时才降级到任务链，任务链为空时再降级到全局配置。
 // 返回的 profile id 只有走任务链时才非零 —— streamTaskLLM 以此判断额度错误是否
 // 应该推进任务的故障转移状态（绑定/全局路径不改任务链状态，沿用既有语义）。
+//
+// 性能优化：优先从内存里的 Task 句柄直接读 LLM 状态（Set/Failover/syncTaskLLMState
+// 都会同步更新内存句柄），只有内存句柄尚未加载时才回退查 DB。把每次 worker LLM
+// 调用原本 4×6=24 条 SQL 压到 0 条，消除 1000 个并发 worker 对连接池的争抢。
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
-	taskNum, err := parseTaskID(r.taskID)
-	if err != nil {
-		return taskLLMSelection{}, err
+	t, hasMem := r.s.m.Task(r.taskID)
+	var (
+		profileIDs      []int64
+		activeProfileID *int64
+		revision        int64
+	)
+	if hasMem && t != nil {
+		snap := t.llmStateSnapshot()
+		activeProfileID = snap.ActiveID
+		profileIDs = snap.ProfileIDs
+		revision = snap.ChainRevision
+	} else {
+		taskNum, err := parseTaskID(r.taskID)
+		if err != nil {
+			return taskLLMSelection{}, err
+		}
+		pt, err := r.s.m.pg.GetTask(taskNum)
+		if err != nil {
+			return taskLLMSelection{}, err
+		}
+		if pt == nil {
+			return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
+		}
+		r.s.syncTaskLLMState(pt)
+		t, _ = r.s.m.Task(r.taskID)
+		profileIDs = pt.LLMProfileIDs
+		activeProfileID = pt.ActiveLLMProfileID
+		revision = pt.LLMChainRevision
 	}
-	pt, err := r.s.m.pg.GetTask(taskNum)
-	if err != nil {
-		return taskLLMSelection{}, err
-	}
-	if pt == nil {
-		return taskLLMSelection{}, fmt.Errorf("task %s not found", r.taskID)
-	}
-	r.s.syncTaskLLMState(pt)
-	t, _ := r.s.m.Task(r.taskID)
-	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	sel := taskLLMSelection{task: t, revision: revision}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
-	if len(pt.LLMProfileIDs) > 0 {
-		if pt.ActiveLLMProfileID == nil {
+	if len(profileIDs) > 0 {
+		if activeProfileID == nil {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
-		sel.profileID = *pt.ActiveLLMProfileID
+		sel.profileID = *activeProfileID
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
@@ -152,19 +172,31 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
-	taskNum, err := parseTaskID(r.taskID)
-	if err != nil {
-		return agent.Config{}, false
-	}
-	pt, err := r.s.m.pg.GetTask(taskNum)
-	if err != nil || pt == nil {
-		return agent.Config{}, false
-	}
 	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg, true
 	}
-	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
+	var (
+		profileIDs      []int64
+		activeProfileID *int64
+	)
+	if t, ok := r.s.m.Task(r.taskID); ok && t != nil {
+		snap := t.llmStateSnapshot()
+		activeProfileID = snap.ActiveID
+		profileIDs = snap.ProfileIDs
+	} else {
+		taskNum, err := parseTaskID(r.taskID)
+		if err != nil {
+			return agent.Config{}, false
+		}
+		pt, err := r.s.m.pg.GetTask(taskNum)
+		if err != nil || pt == nil {
+			return agent.Config{}, false
+		}
+		profileIDs = pt.LLMProfileIDs
+		activeProfileID = pt.ActiveLLMProfileID
+	}
+	if len(profileIDs) > 0 && activeProfileID != nil {
+		if _, cfg, ok := r.s.providerForProfile(*activeProfileID); ok {
 			return cfg, true
 		}
 	}

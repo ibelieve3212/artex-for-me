@@ -19,23 +19,42 @@ type Constraint struct {
 // ListConstraints returns this exploration's constraints, allow before deny, oldest
 // first within each group (stable render order for the prompt block + UI).
 func (s *ExplorationStore) ListConstraints() ([]Constraint, error) {
-	rows, err := s.db.Query(`
+	if cached, hit := s.db.meta.getConstraints(s.expID); hit {
+		return cached, nil
+	}
+	v, err := s.db.meta.singleflightDo(fmt.Sprintf("constraints:%d", s.expID), func() (any, error) {
+		if cached, hit := s.db.meta.getConstraints(s.expID); hit {
+			return cached, nil
+		}
+		rows, err := s.db.Query(`
 SELECT id, kind, text, COALESCE(origin,''), created_at
 FROM task_constraints WHERE exploration_id=$1
 ORDER BY (kind='deny'), id`, s.expID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []Constraint
+		for rows.Next() {
+			var c Constraint
+			if err := rows.Scan(&c.ID, &c.Kind, &c.Text, &c.Origin, &c.CreatedAt); err != nil {
+				return nil, err
+			}
+			out = append(out, c)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		s.db.meta.setConstraints(s.expID, out)
+		return out, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []Constraint
-	for rows.Next() {
-		var c Constraint
-		if err := rows.Scan(&c.ID, &c.Kind, &c.Text, &c.Origin, &c.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
+	src := v.([]Constraint)
+	cp := make([]Constraint, len(src))
+	copy(cp, src)
+	return cp, nil
 }
 
 // AddConstraint inserts one constraint (kind must be allow|deny) and returns its id.
@@ -50,6 +69,7 @@ func (s *ExplorationStore) AddConstraint(kind, text, origin string) (int64, erro
 	err := s.db.QueryRow(`
 INSERT INTO task_constraints(exploration_id, kind, text, origin)
 VALUES ($1, $2, $3, $4) RETURNING id`, s.expID, kind, text, origin).Scan(&id)
+	s.db.meta.invalidateConstraints(s.expID)
 	return id, err
 }
 
@@ -68,6 +88,7 @@ WHERE id=$3 AND exploration_id=$4`, kind, text, id, s.expID)
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("约束不存在")
 	}
+	s.db.meta.invalidateConstraints(s.expID)
 	return nil
 }
 
@@ -81,5 +102,6 @@ func (s *ExplorationStore) DeleteConstraint(id int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("约束不存在")
 	}
+	s.db.meta.invalidateConstraints(s.expID)
 	return nil
 }

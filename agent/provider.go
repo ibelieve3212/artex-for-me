@@ -419,6 +419,12 @@ func requestBodySnapshot(req *http.Request) string {
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// 支持 1000+ 并发 worker 复用连接，避免默认 MaxIdleConnsPerHost=2 造成大量短连接
+	// TIME_WAIT 与 TLS 握手开销。
+	transport.MaxIdleConns = 2048
+	transport.MaxIdleConnsPerHost = 1024
+	transport.MaxConnsPerHost = 0
+	transport.IdleConnTimeout = 90 * time.Second
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

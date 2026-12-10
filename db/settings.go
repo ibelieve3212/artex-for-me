@@ -7,13 +7,18 @@ import "database/sql"
 
 // GetSetting returns the stored value and ok=false when the key is unset.
 func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
+	if v, ok, hit := d.meta.getSetting(key); hit {
+		return v, ok, nil
+	}
 	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
 	if err == sql.ErrNoRows {
+		d.meta.setSetting(key, "", false)
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
+	d.meta.setSetting(key, value, true)
 	return value, true, nil
 }
 
@@ -22,6 +27,11 @@ func (d *DB) SetSetting(key, value string) error {
 	_, err := d.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
+	if err == nil {
+		d.meta.setSetting(key, value, true)
+	} else {
+		d.meta.invalidateSetting(key)
+	}
 	return err
 }
 
@@ -39,6 +49,9 @@ ON CONFLICT (key) DO NOTHING`, key, value)
 	n, err := res.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	if n > 0 {
+		d.meta.setSetting(key, value, true)
 	}
 	return n > 0, nil
 }

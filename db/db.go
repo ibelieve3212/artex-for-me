@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,10 +24,19 @@ var schemaSQL string
 
 const schemaMigrationLockKey int64 = 7337741001
 
-// maxOpenConns 是连接池上限，见 Open 里的说明。取值远低于 PostgreSQL 默认的
-// max_connections=100，同时远高于应用自身的嵌套取连接深度（启动期的 schema
-// advisory lock 会在持有一条连接的同时让 seedBuiltins 另取连接），不会自锁。
-const maxOpenConns = 32
+// maxOpenConns 是默认连接池上限。高并发（例如 1000 workers）场景下可通过
+// ARTEX_DB_MAX_CONNS 按 PostgreSQL 的 max_connections 上调（如 80~200）；默认值
+// 48 远低于 PG 默认 max_connections=100，留足余量给运维/并发实例。
+const maxOpenConns = 48
+
+func configuredMaxOpenConns() int {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_DB_MAX_CONNS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 8 && n <= 500 {
+			return n
+		}
+	}
+	return maxOpenConns
+}
 
 var schemaDeadlockRetryDelays = [...]time.Duration{
 	100 * time.Millisecond,
@@ -99,6 +110,9 @@ type DB struct {
 	*sql.DB
 	// dsn 仅供诊断用（如判断 PG 是否与本进程同机）。不含密码，用 config.Redact 取用时再说。
 	dsn string
+	// meta 缓存只读配置表（settings / agents / current_prompt / tools / visibility / mcp），
+	// 写路径同步失效，避免高并发 worker 启动时把连接池打满。
+	meta *metaCache
 }
 
 // ensureDatabase connects to the postgres system database and creates the target
@@ -148,15 +162,16 @@ func Open(dsn string) (*DB, error) {
 	// 排队等待空闲连接——同样的负载下变成变慢而不是报错，调用方不必再去区分
 	// "读不到"和"没有"。maxOpenConns 要留出余量给 psql / reset-password.sh 以及
 	// 可能并存的其他实例；若 max_connections 调低过，这里也要跟着往下调。
-	sqlDB.SetMaxOpenConns(maxOpenConns)
-	sqlDB.SetMaxIdleConns(maxOpenConns)
+	poolMax := configuredMaxOpenConns()
+	sqlDB.SetMaxOpenConns(poolMax)
+	sqlDB.SetMaxIdleConns(poolMax)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{DB: sqlDB, dsn: dsn}
+	d := &DB{DB: sqlDB, dsn: dsn, meta: newMetaCache()}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.

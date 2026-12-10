@@ -194,8 +194,18 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 }
 
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
+// 无锚点时（planner 批量派意图、worker 写事实等最常见路径）用单条 INSERT RETURNING，
+// 省去 BEGIN + COMMIT 两次额外网络往返。
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
+	if len(anchors) == 0 {
+		var id int64
+		err := s.db.QueryRow(`
+INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
+VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+			s.expID, kind, string(raw), priority, state, origin).Scan(&id)
+		return id, err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -398,6 +408,68 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 	}
 	n, err := res.RowsAffected()
 	return n == 1, err
+}
+
+// IntentStateCAS 描述批量 CAS 更新中的一条状态转移。
+type IntentStateCAS struct {
+	ID       int64
+	Expected string
+	State    string
+}
+
+// CompareAndSetIntentStatesBatch 在单条 SQL 里批量原子转移多条意图状态，返回实际
+// 命中并更新成功的 intent ID 集合。1000 个并发 worker 完工时合批落库，可将 DB 往返
+// 从 N 次压到 ceil(N/64) 次，消灭完工风暴对连接池的占满。
+func (s *ExplorationStore) CompareAndSetIntentStatesBatch(ops []IntentStateCAS) (map[int64]bool, error) {
+	if len(ops) == 0 {
+		return map[int64]bool{}, nil
+	}
+	if len(ops) == 1 {
+		ok, err := s.CompareAndSetIntentState(ops[0].ID, ops[0].Expected, ops[0].State)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return map[int64]bool{ops[0].ID: true}, nil
+		}
+		return map[int64]bool{}, nil
+	}
+	// 用 VALUES (...) AS v(id, expected, new_state, terminal) 单条 UPDATE ... FROM ... RETURNING id
+	args := make([]any, 0, 1+len(ops)*4)
+	args = append(args, s.expID)
+	var sb strings.Builder
+	sb.WriteString(`UPDATE exploration_nodes AS n
+SET state = v.new_state,
+    blocked_reason = NULL,
+    content_version = n.content_version + 1,
+    completed_at = CASE WHEN v.terminal THEN now() ELSE NULL END
+FROM (VALUES `)
+	for i, op := range ops {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		terminal := op.State == "done" || op.State == "blocked" || op.State == "exhausted" || op.State == "stopped"
+		base := 1 + i*4
+		fmt.Fprintf(&sb, "($%d::bigint,$%d::text,$%d::text,$%d::boolean)", base+1, base+2, base+3, base+4)
+		args = append(args, op.ID, op.Expected, op.State, terminal)
+	}
+	sb.WriteString(`) AS v(id, expected, new_state, terminal)
+WHERE n.id = v.id AND n.exploration_id = $1 AND n.kind = 'intent' AND n.state = v.expected
+RETURNING n.id`)
+	rows, err := s.db.Query(sb.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	changed := make(map[int64]bool, len(ops))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		changed[id] = true
+	}
+	return changed, rows.Err()
 }
 
 // IntentCleanup summarizes the blackboard records removed when a user cancels
@@ -1236,6 +1308,97 @@ RETURNING `+nodeCols, s.expID, owner)
 		return nil, err
 	}
 	return n, nil
+}
+
+// ClaimNextIntentsBatch 一次性批量原子领取最多 limit 条最高优先级 open 意图（单条
+// UPDATE ... FOR UPDATE SKIP LOCKED RETURNING）。用于高并发多 worker 调度器：
+// 1000 个 worker 共享一个任务级 dispatcher，只发 1 次 SQL 即可按批派发给空闲 worker，
+// 彻底消灭 1000 个 worker 同时打爆 DB 连接池的惊群效应。
+func (s *ExplorationStore) ClaimNextIntentsBatch(owner string, limit int) ([]*Node, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`UPDATE exploration_nodes SET state='running', owner=$2
+WHERE id IN (
+  SELECT id FROM exploration_nodes
+  WHERE exploration_id=$1 AND kind='intent' AND state='open'
+  ORDER BY priority DESC, id ASC
+  LIMIT $3
+  FOR UPDATE SKIP LOCKED
+)
+RETURNING `+nodeCols, s.expID, owner, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	nodes, err := scanNodes(rows)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		if nodes[i].Priority != nodes[j].Priority {
+			return nodes[i].Priority > nodes[j].Priority
+		}
+		return nodes[i].ID < nodes[j].ID
+	})
+	return nodes, nil
+}
+
+// AppendActivitiesBatch 在一条多值 INSERT ... RETURNING id 里批量落库多条活动记录，
+// 返回与入参等长、按顺序对应的 id 列表。单条调用直接复用 AppendActivity；多条并发
+// 写入合批后可以把 1000 workers 的 activity 写库往返压低 10~50 倍。
+func (s *ExplorationStore) AppendActivitiesBatch(items []Activity) ([]int64, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if len(items) == 1 {
+		id, err := s.AppendActivity(items[0])
+		if err != nil {
+			return nil, err
+		}
+		return []int64{id}, nil
+	}
+	const colsPerRow = 15
+	args := make([]any, 0, len(items)*colsPerRow)
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, is_error, summary, detail, metadata, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, main_seg) VALUES `)
+	for i, a := range items {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		metadata := a.Metadata
+		if len(metadata) == 0 {
+			metadata = json.RawMessage(`{}`)
+		}
+		base := i * colsPerRow
+		fmt.Fprintf(&sb, "($%d,$%d,NULLIF($%d,''),NULLIF($%d,''),NULLIF($%d,''),NULLIF($%d,''),$%d,NULLIF($%d,''),NULLIF($%d,''),$%d,$%d,$%d,$%d,$%d,$%d)",
+			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10, base+11, base+12, base+13, base+14, base+15)
+		args = append(args,
+			s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool),
+			utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
+			metadata, a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg)
+	}
+	sb.WriteString(` RETURNING id`)
+	rows, err := s.db.Query(sb.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]int64, 0, len(items))
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) != len(items) {
+		return nil, fmt.Errorf("append activities batch: returned %d ids for %d rows", len(ids), len(items))
+	}
+	return ids, nil
 }
 
 // Stats returns node counts grouped by kind (for dashboard).

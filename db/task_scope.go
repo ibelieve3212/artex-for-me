@@ -318,11 +318,24 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 	if taskID <= 0 {
 		return true
 	}
-	var enabled bool
-	if err := s.db.QueryRow(`SELECT COALESCE(coverage_enabled,true) FROM tasks WHERE id=$1`, taskID).Scan(&enabled); err != nil {
+	if v, hit := s.db.meta.getTaskCoverage(taskID); hit {
+		return v
+	}
+	v, err := s.db.meta.singleflightDo(fmt.Sprintf("cov:%d", taskID), func() (any, error) {
+		if v, hit := s.db.meta.getTaskCoverage(taskID); hit {
+			return v, nil
+		}
+		var enabled bool
+		if err := s.db.QueryRow(`SELECT COALESCE(coverage_enabled,true) FROM tasks WHERE id=$1`, taskID).Scan(&enabled); err != nil {
+			return true, nil
+		}
+		s.db.meta.setTaskCoverage(taskID, enabled)
+		return enabled, nil
+	})
+	if err != nil {
 		return true
 	}
-	return enabled
+	return v.(bool)
 }
 
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.

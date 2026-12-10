@@ -748,10 +748,46 @@ func sessionToolKeys(tools []actool.CoreTool) []string {
 // 判据两条，命中任一即内网期：本任务有存活隧道（tunnels 表），或本任务有存活
 // 立足点会话。隧道也算，是因为隧道本身就是「已经进了内网」的证据 —— 有隧道
 // 但会话恰好刚死时，正文不该退回基础版。
+//
+// 按 taskID 做 2s 短缓存（写侧由 session/tunnel 变更即时清理或自然过期），避免
+// 1000 个 worker 同时启动时对 tunnels / sessions 表打 2000 次查询。
+type intranetCacheEntry struct {
+	val bool
+	exp time.Time
+}
+
+var intranetCache sync.Map // taskID -> intranetCacheEntry
+
+const intranetCacheTTL = 2 * time.Second
+
+func invalidateTaskIntranetCache(taskID int64) {
+	if taskID <= 0 {
+		intranetCache.Range(func(k, _ any) bool {
+			intranetCache.Delete(k)
+			return true
+		})
+		return
+	}
+	intranetCache.Delete(taskID)
+}
+
 func (s *Server) taskIntranet(taskID int64) bool {
 	if taskID <= 0 {
 		return false
 	}
+	now := time.Now()
+	if v, ok := intranetCache.Load(taskID); ok {
+		e := v.(intranetCacheEntry)
+		if now.Before(e.exp) {
+			return e.val
+		}
+	}
+	res := s.taskIntranetUncached(taskID)
+	intranetCache.Store(taskID, intranetCacheEntry{val: res, exp: now.Add(intranetCacheTTL)})
+	return res
+}
+
+func (s *Server) taskIntranetUncached(taskID int64) bool {
 	if s.tunnels != nil {
 		if recs, err := s.tunnels.TaskRecords(s.ctx, taskID); err == nil {
 			for _, r := range recs {

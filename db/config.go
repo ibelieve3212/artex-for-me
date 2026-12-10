@@ -495,13 +495,18 @@ func (d *DB) ListAgents() ([]*Agent, error) {
 }
 
 func (d *DB) GetAgentByKey(key string) (*Agent, error) {
+	if a, hit := d.meta.getAgent(key); hit {
+		return a, nil
+	}
 	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
 	if err == sql.ErrNoRows {
+		d.meta.setAgent(key, nil)
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	d.meta.setAgent(key, a)
 	return a, nil
 }
 
@@ -563,6 +568,7 @@ RETURNING `+agentCols, key, name, description))
 	if err != nil {
 		return nil, err
 	}
+	d.meta.setAgent(key, a)
 	return a, nil
 }
 
@@ -570,6 +576,7 @@ RETURNING `+agentCols, key, name, description))
 // agents are left untouched (guarded by the caller / the builtin flag).
 func (d *DB) UpdateAgentMeta(key, name, description string) error {
 	_, err := d.Exec(`UPDATE agents SET name=$2, description=NULLIF($3,'') WHERE key=$1 AND builtin=false`, key, name, description)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -578,6 +585,7 @@ func (d *DB) UpdateAgentMeta(key, name, description string) error {
 // via FK; tools.agents bindings for the key are cleaned by the caller.
 func (d *DB) DeleteAgent(key string) error {
 	_, err := d.Exec(`DELETE FROM agents WHERE key=$1 AND builtin=false`, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -587,6 +595,7 @@ func (d *DB) SetAgentMaxTurns(key string, maxTurns int) error {
 		maxTurns = 0
 	}
 	_, err := d.Exec(`UPDATE agents SET max_turns=$1 WHERE key=$2`, maxTurns, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -616,7 +625,9 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 	if _, err := tx.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); err != nil {
 		return err
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	d.meta.invalidateAgent(key)
+	return err
 }
 
 // lockLLMProfileForReference makes the profile side of the shared lock-order
@@ -639,6 +650,7 @@ func lockLLMProfileForReference(tx *sql.Tx, profileID *int64) error {
 // the global web-search master switch + backend/key config).
 func (d *DB) SetAgentWebSearch(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET web_search=$1 WHERE key=$2`, on, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -646,6 +658,7 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 // (持久 PTY 会话) tool family + Bash 提示词联动(见 docs/交互式shell设计.md §14.2).
 func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -653,6 +666,7 @@ func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
 // means "use the code built-in default" — resolved at runtime by resolveWrapup.
 func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
 	_, err := d.Exec(`UPDATE agents SET wrapup_prompt=$1 WHERE key=$2`, prompt, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -660,6 +674,7 @@ func (d *DB) SetAgentWrapupPrompt(key, prompt string) error {
 // the code built-in default" — resolved at runtime by resolveWrapupTurns.
 func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
 	_, err := d.Exec(`UPDATE agents SET wrapup_max_turns=$1 WHERE key=$2`, n, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -668,6 +683,7 @@ func (d *DB) SetAgentWrapupMaxTurns(key string, n int) error {
 // (0 = default). Resolved at runtime by resolveTaskTimeoutWrapup / …Turns.
 func (d *DB) SetAgentTaskTimeoutWrapup(key, prompt string, maxTurns int) error {
 	_, err := d.Exec(`UPDATE agents SET task_timeout_wrapup_prompt=$1, task_timeout_wrapup_max_turns=$2 WHERE key=$3`, prompt, maxTurns, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -677,6 +693,7 @@ func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
 		runSecs = 0
 	}
 	_, err := d.Exec(`UPDATE agents SET run_seconds=$1 WHERE key=$2`, runSecs, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -699,6 +716,7 @@ func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel
 	}
 	_, err := d.Exec(`UPDATE agents SET trigger_run_mode=$1, trigger_merge_mode=$2, trigger_max_parallel=$3 WHERE key=$4`,
 		runMode, mergeMode, maxParallel, key)
+	d.meta.invalidateAgent(key)
 	return err
 }
 
@@ -728,12 +746,20 @@ func (d *DB) PromptVars(agentID int64) ([]PromptVar, error) {
 
 // CurrentPrompt returns the agent's active template text ("" if none set yet).
 func (d *DB) CurrentPrompt(agentID int64) (string, error) {
+	if tmpl, hit := d.meta.getPrompt(agentID); hit {
+		return tmpl, nil
+	}
 	var tmpl sql.NullString
 	err := d.QueryRow(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
 	if err == sql.ErrNoRows {
+		d.meta.setPrompt(agentID, "")
 		return "", nil
 	}
-	return tmpl.String, err
+	if err != nil {
+		return "", err
+	}
+	d.meta.setPrompt(agentID, tmpl.String)
+	return tmpl.String, nil
 }
 
 // SeedPromptIfEmpty writes the code-default template as the agent's first prompt
@@ -777,7 +803,13 @@ func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	if _, err := tx.Exec(`UPDATE agents SET current_prompt_id=$1 WHERE id=$2`, pid, agentID); err != nil {
 		return 0, err
 	}
-	return ver, tx.Commit()
+	err = tx.Commit()
+	if err == nil {
+		d.meta.setPrompt(agentID, template)
+	} else {
+		d.meta.invalidatePrompt(agentID)
+	}
+	return ver, err
 }
 
 type PromptVersion struct {
@@ -820,6 +852,9 @@ type MCPServer struct {
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
+	if cached, hit := d.meta.getMCPList(); hit {
+		return cached, nil
+	}
 	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -844,6 +879,7 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	for _, m := range out {
 		m.Tools, _ = d.MCPToolNames(m.ID)
 	}
+	d.meta.setMCPList(out)
 	return out, nil
 }
 
@@ -905,7 +941,11 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.meta.invalidateMCPList()
+	return nil
 }
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
@@ -920,10 +960,12 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
+		d.meta.invalidateMCPList()
 		return id, err
 	}
 	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
+	d.meta.invalidateMCPList()
 	return m.ID, err
 }
 
@@ -939,13 +981,19 @@ func (d *DB) DeleteMCP(id int64) error {
 	if _, err := tx.Exec(`DELETE FROM mcp_servers WHERE id=$1`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	d.meta.invalidateMCPList()
+	d.meta.invalidateVisibleIDs(0, "mcp")
+	return err
 }
 
 // ---------- Skill visibility (agent × skill_name) ----------
 
 // AgentSkillNames returns the skill directory names visible to an agent.
 func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
+	if cached, hit := d.meta.getSkillNames(agentID); hit {
+		return cached, nil
+	}
 	rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
 	if err != nil {
 		return nil, err
@@ -959,7 +1007,11 @@ func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
 		}
 		out = append(out, name)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	d.meta.setSkillNames(agentID, out)
+	return out, nil
 }
 
 // SkillAgents returns the agent IDs that can see a skill.
@@ -996,23 +1048,28 @@ ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); e
 			return err
 		}
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	d.meta.invalidateSkillNames(agentID)
+	return err
 }
 
 // ToggleSkillVisibility sets one (agent, skill_name) visibility on/off.
 func (d *DB) ToggleSkillVisibility(agentID int64, skillName string, on bool) error {
+	var err error
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
+		_, err = d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, skillName)
-		return err
+	} else {
+		_, err = d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
 	}
-	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
+	d.meta.invalidateSkillNames(agentID)
 	return err
 }
 
 // DeleteSkillVisibility removes all visibility rows for a skill (called on skill delete).
 func (d *DB) DeleteSkillVisibility(skillName string) error {
 	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE skill_name=$1`, skillName)
+	d.meta.invalidateSkillNames(0)
 	return err
 }
 
@@ -1020,6 +1077,9 @@ func (d *DB) DeleteSkillVisibility(skillName string) error {
 
 // AgentVisible returns the resource ids of a kind visible to an agent.
 func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
+	if cached, hit := d.meta.getVisibleIDs(agentID, kind); hit {
+		return cached, nil
+	}
 	rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
 	if err != nil {
 		return nil, err
@@ -1033,7 +1093,11 @@ func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
 		}
 		out = append(out, id)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	d.meta.setVisibleIDs(agentID, kind, out)
+	return out, nil
 }
 
 // ResourceAgents returns the agent ids that can see a resource.
@@ -1072,16 +1136,20 @@ ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET ena
 			return err
 		}
 	}
-	return tx.Commit()
+	err = tx.Commit()
+	d.meta.invalidateVisibleIDs(agentID, kind)
+	return err
 }
 
 // ToggleVisibility sets one (agent, kind, resource) visibility on/off (idempotent).
 func (d *DB) ToggleVisibility(agentID int64, kind string, resourceID int64, on bool) error {
+	var err error
 	if on {
-		_, err := d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
+		_, err = d.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,$2,$3,true)
 ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, kind, resourceID)
-		return err
+	} else {
+		_, err = d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
 	}
-	_, err := d.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND resource_id=$3`, agentID, kind, resourceID)
+	d.meta.invalidateVisibleIDs(agentID, kind)
 	return err
 }
