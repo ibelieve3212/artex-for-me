@@ -909,6 +909,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sessions/{id}/download", s.intranetDownloadFile)
 	mux.HandleFunc("POST /api/sessions/{id}/eval", s.intranetEval)
 	mux.HandleFunc("POST /api/sessions/{id}/fileop", s.intranetFileOp)
+	mux.HandleFunc("POST /api/sessions/{id}/handoff", s.sessionHandoff) // 外网→内网任务移交（以立足点为起点建子任务）
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.intranetDeleteSession)
 
 	// ---- WebShell 管理（人工登记的 HTTP 马；执行/文件沿用上面 /api/sessions/{id}/* ）----
@@ -3992,6 +3993,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: req.Message})
+	// 主 Agent 的工具调用也过 guard：审批卡片要能落到本任务名下并推进会话流，
+	// 否则 ask 规则命中时会生成一条无主 pending，界面上谁也看不到。
+	mainEmit := func(rec db.Activity) { s.engine.emitActivity(t, rec) }
+	ctx = intercept.WithTaskContext(ctx, t.ID, "mainagent", mainEmit)
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()

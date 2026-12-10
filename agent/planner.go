@@ -9,6 +9,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent/chainskel"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
@@ -41,6 +42,7 @@ type Planner struct {
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	guard             *guard.Guard                           // 审批门 + 全局命令闸门（nil = planner 的工具不过 guard）
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -125,6 +127,13 @@ func (p *Planner) SetKillWork(fn func(intentID int64) error) { p.killWork = fn }
 // SetSteerWork wires the engine's per-work steering callback so the planner's
 // steer_work tool can inject a mid-run course-correction into a running worker.
 func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.steerWork = fn }
+
+// SetGuard attaches a guard (intercept rules + 全局命令闸门) to the planner, so its
+// tool calls pass the same PreToolUse gate as the worker's —— planner 手里有 Bash，
+// 不接这一层就等于「命令并发上限 / 爆破拦截 / 审批规则」对规划轮全不生效。
+// 引擎侧会把 guard 挂在 steerHooks.inner 上（和 worker 同一条链）；这里再留一份，
+// 兜住不带 hooks 的调用点（如超时收尾轮）。nil = 不过 guard。
+func (p *Planner) SetGuard(g *guard.Guard) { p.guard = g }
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
@@ -450,6 +459,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
+	} else if p.guard != nil { // 无 steer 层的调用点（超时收尾轮）也要过 guard
+		opts.Hooks = p.guard.Hooks()
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
