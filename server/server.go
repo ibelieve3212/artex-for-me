@@ -3554,6 +3554,7 @@ func (s *Server) settingsPayload() map[string]any {
 		// 运行期风控/并发开关（config.json 的 runtime 段 + 环境变量）。
 		// 这几项是部署级参数，UI 只做回显与临时调整，落盘改配置文件。
 		"endless_run":                rt.EndlessRun,
+		"endless_allow":              rt.EndlessAllow, // 全局熔断：压过任务级三态
 		"cmd_concurrency":            rt.CmdConcurrency,
 		"cmd_queue_limit":            rt.CmdQueueLimit,
 		"brute_force_block":          rt.BruteForceBlock,
