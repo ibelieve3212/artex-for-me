@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
@@ -220,9 +221,12 @@ type Manager struct {
 	dir         string
 	pg          *pgdb.DB
 	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	traffic     *traffic.Traffic // process-wide recording proxy (may be nil)
+	enrich      *enrich.Engine   // engine-side asset auto-completion (DNS/HTTP)
+	interceptor *intercept.Interceptor
+	// lane 是跨 agent 的全局命令闸门（并发/排队/爆破拦截），由 config.json 的
+	// runtime 段 + 环境变量决定。所有任务的 Guard 共用同一个实例。
+	lane *guard.Policy // user-configured tool-call interception rules
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -432,6 +436,16 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+
+	// 全局命令闸门：并发上限 / 排队上限 / 爆破拦截，来自 config.json 的 runtime 段
+	// （环境变量优先）。启动时建一次，所有任务的 Guard 共用这一个实例 —— 这是
+	// 「全局」两个字的唯一实现点：每个任务各建一个就只是任务级上限，管不住
+	// 「10 个任务各 50 条命令」的叠加。
+	if rt := config.RuntimePolicy(); true {
+		m.lane = guard.NewPolicy(rt.CmdConcurrency, rt.CmdQueueLimit, rt.BruteForceBlock)
+		log.Printf("[guard] 全局命令闸门：并发=%d 排队=%s 爆破拦截=%s",
+			rt.CmdConcurrency, queueCapText(rt.CmdQueueLimit), onOffText(rt.BruteForceBlock))
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -905,7 +919,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor, lane *guard.Policy) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -923,12 +937,42 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: newGuardWith(ic, lane), notify: make(chan struct{}, 1),
 	}
 }
 
 // UpdateTaskMetadata changes list-only task metadata without interrupting any
 // planner, main-agent, or worker call.
+// newGuard 建一个挂了全局命令闸门的 Guard。所有 task/chat 的 guard 都从这里出，
+// 保证「全局并发上限」真的是全局的，而不是每个任务各一份。
+func newGuardWith(ic *intercept.Interceptor, lane *guard.Policy) *guard.Guard {
+	g := guard.NewWithInterceptor(ic)
+	if lane != nil {
+		g.SetPolicy(lane)
+	}
+	return g
+}
+
+// queueCapText / onOffText 只用于启动日志，把 0 读成「不限」而不是「0」。
+func queueCapText(n int) string {
+	if n <= 0 {
+		return "不限"
+	}
+	return strconv.Itoa(n)
+}
+
+func onOffText(b bool) string {
+	if b {
+		return "开"
+	}
+	return "关"
+}
+
+// newGuard 让 Server/Manager 用一个统一入口建 guard（共享同一个全局闸门）。
+func (m *Manager) newGuard(ic *intercept.Interceptor) *guard.Guard {
+	return newGuardWith(ic, m.lane)
+}
+
 func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -974,7 +1018,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1173,7 +1217,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}

@@ -10,10 +10,13 @@ package guard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
+	"strconv"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
 )
@@ -34,6 +37,12 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	// policy 是跨 agent 的全局命令闸门（并发上限/排队上限/爆破拦截）。
+	// nil = 不做限制，行为与旧版一致。
+	policy *Policy
+	// slotsHeld 是本 Guard 当前占着、尚未在 PostToolUse 归还的槽数。
+	// 用计数而不是布尔：同一个 Guard 上可能有多条调用在飞（并行工具调用）。
+	slotsHeld int
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -47,9 +56,19 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 	g := &Guard{attrib: map[string]int{}, interceptor: ic}
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
-		On(hook.PostToolUse, g.postToolUse)
+		On(hook.PostToolUse, g.postToolUse).
+		// 工具执行失败走的是 PostToolUseFailure，不是 PostToolUse。不注册这条，
+		// 每次失败的命令都会永久漏掉一个槽 —— 跑几十条错命令后所有 worker 卡死。
+		On(hook.PostToolUseFailure, g.postToolUse)
 	return g
 }
+
+// SetPolicy 装上全局命令闸门。server 在装配时调用一次；运行期改设置走
+// Policy 自己的 SetMax/SetQueueCap/SetBruteForceBlock。
+func (g *Guard) SetPolicy(p *Policy) { g.policy = p }
+
+// Policy 返回当前闸门（可能为 nil）。
+func (g *Guard) Policy() *Policy { return g.policy }
 
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
@@ -74,8 +93,35 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Text
 	}
+	// 全局命令闸门：拦截规则先判，判过之后才占执行槽 —— 否则被拦的调用会白占
+	// 一个槽，还会因为拿不到 PostToolUse 而泄漏（见 Policy.reclaimLocked）。
+	if cmd != "" && g.policy != nil && g.policy.BruteForceBlockEnabled() {
+		if blocked, why := ClassifyBruteForce(cmd, config.BruteSampleAllow); blocked {
+			g.record(ev.ToolName, "block", why, cmd)
+			return hook.Result{Decision: "block", Message: systemBlockMessage(why + "；平台已开启暴力破解拦截，少量样本（≤" +
+				itoa(config.BruteSampleAllow) + " 次）仍可尝试")}
+		}
+	}
+	if res := g.applyIntercept(ctx, ev); res.Decision == "block" {
+		g.record(ev.ToolName, "block", res.Message, cmd)
+		return res
+	}
+	// 通过所有拦截后才排队占槽。
+	if cmd != "" && g.policy != nil {
+		if err := g.policy.Acquire(ctx); err != nil {
+			why := "全局命令并发已满（排队上限已达），本次未执行"
+			if errors.Is(err, ErrQueueFull) {
+				why = "全局命令并发 " + itoa(g.policy.Stats().Max) + " 已满且排队已达上限，本次未执行"
+			}
+			g.record(ev.ToolName, "block", why, cmd)
+			return hook.Result{Decision: "block", Message: systemBlockMessage(why)}
+		}
+		g.mu.Lock()
+		g.slotsHeld++
+		g.mu.Unlock()
+	}
 	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	return hook.Result{}
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
@@ -140,12 +186,33 @@ func systemBlockMessage(reason string) string {
 		"原因：" + reason + "。此操作被禁止。"
 }
 
+// itoa 避免每处都 import strconv 的噪音。
+func itoa(n int) string { return strconv.Itoa(n) }
+
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
+// releaseSlot 归还一个执行槽（若有）。PostToolUse 与 PostToolUseFailure 都调它。
+func (g *Guard) releaseSlot() {
+	if g.policy == nil {
+		return
+	}
+	g.mu.Lock()
+	held := g.slotsHeld
+	if held > 0 {
+		g.slotsHeld--
+	}
+	g.mu.Unlock()
+	if held > 0 {
+		g.policy.Release()
+	}
+}
+
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+	// 先还槽，再做归因：还槽不能依赖后面任何分支提前 return，否则槽泄漏。
+	g.releaseSlot()
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}

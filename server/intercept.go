@@ -25,7 +25,8 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	// 走 manager.newGuard：普通对话里的命令执行同样受全局并发上限约束。
+	return s.m.newGuard(s.m.interceptor)
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The

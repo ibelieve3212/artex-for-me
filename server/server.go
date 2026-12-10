@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/guard"
 	"io"
 	"log"
 	"net"
@@ -3507,6 +3509,11 @@ func (s *Server) settingsPayload() map[string]any {
 	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
+	rt := config.RuntimePolicy()
+	var lane guard.Stats
+	if s.m.lane != nil {
+		lane = s.m.lane.Stats()
+	}
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
@@ -3538,7 +3545,14 @@ func (s *Server) settingsPayload() map[string]any {
 		// 这里只放「作用于全部渠道」的三项。
 		// 已结束意图工作区的缓存保留窗口（小时）。0 = 关闭自动清理。
 		// 回显生效值而不是原始存储值，UI 才能把当前真正在用的数字填进输入框。
-		"workspace_cache_hours":      s.m.workspaceCacheHours(),
+		"workspace_cache_hours": s.m.workspaceCacheHours(),
+		// 运行期风控/并发开关（config.json 的 runtime 段 + 环境变量）。
+		// 这几项是部署级参数，UI 只做回显与临时调整，落盘改配置文件。
+		"endless_run":                rt.EndlessRun,
+		"cmd_concurrency":            rt.CmdConcurrency,
+		"cmd_queue_limit":            rt.CmdQueueLimit,
+		"brute_force_block":          rt.BruteForceBlock,
+		"cmd_lane":                   lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),

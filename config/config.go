@@ -40,6 +40,10 @@ type Config struct {
 	// 目标侧 payload，反弹 shell 的 payload 也用它。空 = 未配置，隧道部署会明确
 	// 报错而不是猜一个地址。
 	CallbackAddr string `json:"callback_addr"`
+	// Runtime 是运行期风控/并发开关（无休止运行、全局命令并发上限、排队上限、
+	// 暴力破解拦截）。字段是指针，用来区分「没写」和「写了 false」——见
+	// config/runtime.go 的 RuntimePolicy。环境变量优先，不会被这里覆盖。
+	Runtime runtimeFile `json:"runtime"`
 }
 
 // KnowledgeDir 解析知识库目录，优先级：ARTEX_KB_DIR 环境变量 > config.json

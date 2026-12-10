@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"github.com/Autumn-27/artex/config"
 	"log"
 	"strconv"
 	"sync/atomic"
@@ -95,6 +96,13 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 // of a timeout task, once per process. No-op when the task has no timeout.
 func (e *Engine) stampFirstRun(t *Task) {
 	if t.TimeoutSeconds <= 0 {
+		return
+	}
+	// 无休止运行：任务级超时整体失效。刻意在盖章处短路，而不是在协调器里判断 ——
+	// 没有 deadline 就没有超时收尾，协调器自然什么都不做；已经盖过章的任务
+	// （运行中切开关）不受影响，只在下次真正起跑时生效。
+	if config.RuntimePolicy().EndlessRun {
+		log.Printf("[deadline] task %s 处于无休止运行模式，不盖超时章", t.ID)
 		return
 	}
 	if _, loaded := e.stamped.LoadOrStore(t.ID, true); loaded {
