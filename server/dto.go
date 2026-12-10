@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/Autumn-27/artex/config"
 	"strconv"
 	"time"
 
@@ -61,6 +62,10 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	// EndlessRun 三态无休止运行：null=跟随全局默认、true=本任务不收尾、false=本任务按预算收尾。
+	// EndlessRunEffective 是最终生效值（全局熔断 > 任务级 > 全局默认），前端直接用它显示。
+	EndlessRun          *bool `json:"endless_run"`
+	EndlessRunEffective bool  `json:"endless_run_effective"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -110,30 +115,32 @@ func taskDTO(t *Task, status string) TaskDTO {
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
 	return TaskDTO{
-		ID:                 t.ID,
-		ExplorationID:      t.ExpID,
-		Name:               lifecycle.Name,
-		CategoryID:         lifecycle.CategoryID,
-		CategoryName:       lifecycle.CategoryName,
-		Pinned:             lifecycle.PinnedAt > 0,
-		PinnedAt:           completedRFC(lifecycle.PinnedAt),
-		Description:        t.Description,
-		Goal:               t.Goal,
-		Status:             status,
-		CreatedAt:          rfc3339(time.Unix(t.CreatedAt, 0)),
-		CreatedUnix:        t.CreatedAt,
-		CompletedAt:        completedRFC(lifecycle.CompletedAt),
-		CompletedUnix:      lifecycle.CompletedAt,
-		Paused:             lifecycle.Paused,
-		Queued:             lifecycle.Queued,
-		LLMProfileID:       llmState.ProfileID,
-		LLMProfileIDs:      profileIDs,
-		ActiveLLMProfileID: llmState.ActiveID,
-		LLMFailoverState:   llmState.FailoverState,
-		LLMFailoverReason:  llmState.FailoverReason,
-		SourceTaskIDs:      sourceIDs,
-		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
+		ID:                  t.ID,
+		ExplorationID:       t.ExpID,
+		Name:                lifecycle.Name,
+		CategoryID:          lifecycle.CategoryID,
+		CategoryName:        lifecycle.CategoryName,
+		Pinned:              lifecycle.PinnedAt > 0,
+		PinnedAt:            completedRFC(lifecycle.PinnedAt),
+		Description:         t.Description,
+		Goal:                t.Goal,
+		Status:              status,
+		CreatedAt:           rfc3339(time.Unix(t.CreatedAt, 0)),
+		CreatedUnix:         t.CreatedAt,
+		CompletedAt:         completedRFC(lifecycle.CompletedAt),
+		CompletedUnix:       lifecycle.CompletedAt,
+		Paused:              lifecycle.Paused,
+		Queued:              lifecycle.Queued,
+		LLMProfileID:        llmState.ProfileID,
+		LLMProfileIDs:       profileIDs,
+		ActiveLLMProfileID:  llmState.ActiveID,
+		LLMFailoverState:    llmState.FailoverState,
+		LLMFailoverReason:   llmState.FailoverReason,
+		SourceTaskIDs:       sourceIDs,
+		CompanyIDs:          lifecycle.CompanyIDs,
+		CoverageEnabled:     t.CoverageEnabled,
+		EndlessRun:          t.EndlessRun,
+		EndlessRunEffective: config.EndlessEffective(t.EndlessRun),
 	}
 }
 

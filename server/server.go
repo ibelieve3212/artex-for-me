@@ -3561,7 +3561,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"cmd_lane":          lane, // 闸门实时状态：在跑/在排/峰值/拒绝次数
 		// 连接池实况。判定「API 池够不够」只看 api_wait_count 是否持续增长，
 		// 不看体感 —— 这正是拆池前后唯一能证伪的数字。
-		"db_pools":                   s.m.pg.Stats(),
+		"db_pools":                   s.m.pg.Pools(),
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),

@@ -96,6 +96,7 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	EndlessRun    *bool
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -123,6 +124,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
 		CategoryName:  t.CategoryName,
+		EndlessRun:    cloneBoolPtr(t.EndlessRun),
 	}
 }
 
@@ -135,6 +137,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	update(&state)
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
+	t.EndlessRun = state.EndlessRun
 	t.Status = state.Status
 	t.Paused = state.Paused
 	t.Queued = state.Queued
@@ -907,6 +910,16 @@ func (m *Manager) Close() error {
 func isTerminalStatus(status string) bool { return pgdb.IsTerminal(status) }
 
 // unixOrZero returns t's unix seconds, or 0 when the time is nil.
+// cloneBoolPtr 复制三态布尔的指针：state 与 Task 共用同一个指针会让
+// 「改任务设置」和「读旧快照」互相污染。
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v
+	return &b
+}
+
 func unixOrZero(t *time.Time) int64 {
 	if t == nil {
 		return 0
@@ -997,6 +1010,9 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		// 三态必须一起回填：只写库不回填内存，PATCH 的响应里就永远是旧值
+		// （真实踩过：PATCH endless_run 返回 endless_run_effective 不变）。
+		state.EndlessRun = cloneBoolPtr(updated.EndlessRun)
 	})
 	return task, nil
 }
