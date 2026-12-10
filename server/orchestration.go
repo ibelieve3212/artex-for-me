@@ -53,6 +53,9 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.stageTools()...)
 	tools = append(tools, s.tunnelTools()...)
 	tools = append(tools, s.reverseTools()...)
+	// C2 工具同样 seed 进表只是登记，运行时必须经这里注入；漏了这一步的后果
+	// 是绑定看起来正常、模型调用时却 unknown tool。
+	tools = append(tools, s.c2Tools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()
 	if err != nil {
@@ -480,6 +483,17 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	return "created"
 }
 
+// seedSpecialistAgents 预置三个专项 agent（漏洞利用 / 云安全接管 / 免杀）。
+//
+// 必须在【全部工具 seed 完成之后】调用（见 server.New）：它们绑定的会话、隧道、
+// 投递、凭据工具由更靠后的 seed 函数写进 tools 表，提前调用会让
+// AddAgentToToolBinding 静默丢绑定，而 seed 的一次性 flag 又不会重试。
+func (s *Server) seedSpecialistAgents() {
+	s.seedExploitAgent()   // 「漏洞利用」agent：提示词 + 利用链工具绑定 + finding 触发器(一次性)
+	s.seedCloudAgent()     // 「云安全接管」agent：提示词 + 云路径工具绑定 + 凭据落库触发器(一次性)
+	s.seedAVEvasionAgent() // 「免杀」agent：提示词 + 载荷改造工具绑定 + 生成 webshell 触发器(一次性)
+}
+
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
@@ -512,12 +526,13 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
 	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
-	// 「漏洞利用」agent：提示词 + 利用链工具绑定 + finding 触发器(一次性)
-	// 「云安全接管」agent：提示词 + 云路径工具绑定 + 凭据落库触发器(一次性)
-	// 「免杀」agent：提示词 + 载荷改造工具绑定 + 生成 webshell 触发器(一次性)
-	s.seedExploitAgent()
-	s.seedCloudAgent()
-	s.seedAVEvasionAgent()
+	// 注：exploit / cloud / avevasion 三个专项 agent 的 seed **不能**放在这里。
+	// 它们绑定 register_session / tunnel_* / stage_share / list_credentials 等工具，
+	// 而这些工具由 server.New 里更靠后的 seedSessionTools / seedTunnelTools /
+	// seedStageShareTool / seedCredentialTools 才写进 tools 表。AddAgentToToolBinding
+	// 只 UPDATE 已存在的行，对尚未 seed 的行是静默 no-op；又因为这几个 seed 有
+	// 一次性 flag 守卫，新库上这些绑定会永久丢失。统一由 seedSpecialistAgents()
+	// 在全部工具 seed 之后调用。
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
