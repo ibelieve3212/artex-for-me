@@ -3099,6 +3099,9 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // 创建时下发种子意图,worker 免等首轮 planner 直接开跑;默认关闭,走标准先规划再执行
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // 资产覆盖度功能;默认开。关闭=不计算/展示覆盖度、不累积范围、隐藏范围类工具(company 关联不受影响)
+  // 无休止运行(三态): ""=跟随系统默认(发 null)、"on"=本任务不收尾、"off"=本任务按预算收尾。
+  // 用字符串而不是 boolean,因为必须能表达「没表态」——那是三种状态里的第一种。
+  const [endlessRun, setEndlessRun] = React.useState<"" | "on" | "off">("");
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // 任务级资产拦截规则(仅本任务生效,不进全局表)
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
@@ -3166,6 +3169,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        endlessRun: endlessRun === "" ? null : endlessRun === "on",
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3183,6 +3187,7 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setEndlessRun("");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3407,6 +3412,21 @@ function CreateTaskSheet({
                   <p className="text-muted-foreground text-xs">
                     默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
                     态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <label htmlFor="endless-run" className="flex items-center gap-2 text-sm">
+                    <Checkbox
+                      id="endless-run"
+                      checked={endlessRun === "on"}
+                      onCheckedChange={(v) => setEndlessRun(v ? "on" : "off")}
+                    />
+                    无休止运行（本任务永不自动收官）
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    开启后本任务不受任务级超时约束，只有手动停止才结束——挂长周期的深挖用。
+                    代价是它只受「无成果」提示、不再被自动收尾，会持续消耗额度。
+                    系统配置里 <code>endless_allow</code> 关闭时会强制压回有限预算（运维熔断优先于本设置）。
                   </p>
                 </div>
               </CollapsibleContent>

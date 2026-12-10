@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -27,6 +28,10 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Name   *string `json:"name"`
 		Pinned *bool   `json:"pinned"`
+		// EndlessRun 三态无休止运行：true/false 直接落库，null 表示「清空回跟随全局」。
+		// 用 RawMessage 是为了区分「字段没出现」（不动）和「字段是 null」（清空）——
+		// 一个 *bool 做不到，两者都会是 nil。
+		EndlessRun json.RawMessage `json:"endless_run"`
 	}
 	if err := decode(r, &request); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -37,8 +42,8 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Name == nil && request.Pinned == nil {
-		writeErr(w, http.StatusBadRequest, "至少需要提供 name 或 pinned")
+	if request.Name == nil && request.Pinned == nil && len(request.EndlessRun) == 0 {
+		writeErr(w, http.StatusBadRequest, "至少需要提供 name、pinned 或 endless_run")
 		return
 	}
 	if request.Name != nil {
@@ -53,7 +58,20 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		request.Name = &name
 	}
-	task, err := s.m.UpdateTaskMetadata(taskID, db.TaskPatch{Name: request.Name, Pinned: request.Pinned})
+	patch := db.TaskPatch{Name: request.Name, Pinned: request.Pinned}
+	if len(request.EndlessRun) > 0 {
+		if string(request.EndlessRun) == "null" {
+			patch.ClearEndlessRun = true
+		} else {
+			var v bool
+			if err := json.Unmarshal(request.EndlessRun, &v); err != nil {
+				writeErr(w, http.StatusBadRequest, "endless_run 必须是 true、false 或 null")
+				return
+			}
+			patch.EndlessRun = &v
+		}
+	}
+	task, err := s.m.UpdateTaskMetadata(taskID, patch)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

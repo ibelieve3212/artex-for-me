@@ -550,6 +550,11 @@ CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
 -- 并发上限挂起态;补旧库。true=因并发上限排队、等待空位自动启动。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
+-- 无休止运行(任务级)。NULL=跟随全局默认(config runtime.endless_run)、
+-- true=本任务永不自动收官、false=本任务按有限预算收尾(即使全局默认是开)。
+-- 刻意用 NULL 而不是 NOT NULL DEFAULT false：必须能区分「用户明确选了 false」和
+-- 「用户没选、跟随默认」，否则改全局默认时推不动存量任务。
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS endless_run BOOLEAN;
 -- 资产覆盖度功能开关;补旧库。true(默认)=计算/展示测试覆盖度、自动累积测试范围、
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。

@@ -34,6 +34,13 @@ type Runtime struct {
 	// 在跑，实际等了几十分钟，任务看起来像卡死。
 	CmdQueueLimit int `json:"cmd_queue_limit"`
 
+	// EndlessAllow 是无休止运行的**熔断**（最高优先级）。
+	//
+	// false 时，无论任务自己怎么设、全局默认怎么设，所有任务都按有限预算跑。
+	// 这是给运维的刹车：LLM 欠费、磁盘快满、目标方投诉时一键收口。
+	// 默认 true（不拦），因为它只在出事时用，不能默认把功能关死。
+	EndlessAllow bool `json:"endless_allow"`
+
 	// BruteForceBlock 暴力破解拦截。
 	//
 	// 默认开（配置文件缺省、环境变量未设时都是开）。开启后拦截口令/目录/本地
@@ -51,6 +58,7 @@ const BruteSampleAllow = 5
 // brute_force_block 缺省必须是 true，用 bool 会得到一个静默的 false。
 type runtimeFile struct {
 	EndlessRun      *bool `json:"endless_run"`
+	EndlessAllow    *bool `json:"endless_allow"`
 	CmdConcurrency  *int  `json:"cmd_concurrency"`
 	CmdQueueLimit   *int  `json:"cmd_queue_limit"`
 	BruteForceBlock *bool `json:"brute_force_block"`
@@ -65,12 +73,16 @@ func RuntimePolicy() Runtime {
 	f := Load().Runtime
 	rt := Runtime{
 		EndlessRun:      false,
+		EndlessAllow:    true,
 		CmdConcurrency:  autoConcurrency(),
 		CmdQueueLimit:   0,
 		BruteForceBlock: true, // 缺省开：拦截是保守方向，误拦只损失一次调用
 	}
 	if f.EndlessRun != nil {
 		rt.EndlessRun = *f.EndlessRun
+	}
+	if f.EndlessAllow != nil {
+		rt.EndlessAllow = *f.EndlessAllow
 	}
 	if f.CmdConcurrency != nil {
 		rt.CmdConcurrency = *f.CmdConcurrency
@@ -85,6 +97,9 @@ func RuntimePolicy() Runtime {
 	// 环境变量覆盖（容器部署按机器规格调，不用改文件）。
 	if v, ok := envBool("ARTEX_ENDLESS_RUN"); ok {
 		rt.EndlessRun = v
+	}
+	if v, ok := envBool("ARTEX_ENDLESS_ALLOW"); ok {
+		rt.EndlessAllow = v
 	}
 	if v, ok := envInt("ARTEX_CMD_CONCURRENCY"); ok {
 		rt.CmdConcurrency = v
@@ -104,6 +119,22 @@ func RuntimePolicy() Runtime {
 		rt.CmdQueueLimit = 0
 	}
 	return rt
+}
+
+// EndlessEffective 判定「某个任务」最终是否无休止运行，优先级：
+//
+//	全局熔断 EndlessAllow=false  >  任务级 EndlessRun（三态，nil=跟随默认）  >  全局默认 EndlessRun
+//
+// 熔断压过一切：运维刹车不能被任务自己的设置否决。
+func EndlessEffective(taskLevel *bool) bool {
+	rt := RuntimePolicy()
+	if !rt.EndlessAllow {
+		return false
+	}
+	if taskLevel != nil {
+		return *taskLevel
+	}
+	return rt.EndlessRun
 }
 
 // autoConcurrency 是 CmdConcurrency=0 时的取值：CPU 核数 ×2。

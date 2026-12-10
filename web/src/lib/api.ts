@@ -365,6 +365,9 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    // 无休止运行三态: undefined=跟随全局默认; true=本任务永不自动收官;
+    // false=本任务按有限预算收尾(即使全局默认是开)。
+    endlessRun?: boolean | null;
     interceptRules?: AssetInterceptRuleInput[];
   }) =>
     post<Task>("/tasks", {
@@ -379,10 +382,23 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
+      // 三态: undefined/null=跟随全局默认(不发或发 null),true/false=本任务显式设定
+      endless_run: input.endlessRun ?? null,
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
+  updateTask: (id: string, input: { name?: string; pinned?: boolean; endlessRun?: boolean | null }) => {
+    const body: Record<string, unknown> = { ...input };
+    if ("endlessRun" in input) {
+      // 显式 null = 清空回「跟随全局默认」;后端靠字段出现与否区分「不动」
+      body.endless_run = input.endlessRun ?? null;
+      delete body.endlessRun;
+    }
+    return patch<Task>(`/tasks/${id}`, body);
+  },
+  // 单独改无休止运行（任务详情页用）。null = 跟随全局默认。
+  setTaskEndlessRun: (id: string, endlessRun: boolean | null) =>
+    patch<Task>(`/tasks/${encodeURIComponent(id)}`, { endless_run: endlessRun }),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
