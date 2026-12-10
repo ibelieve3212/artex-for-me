@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
@@ -61,8 +62,12 @@ func TestWireTools(t *testing.T) {
 	// non-catalog rows, so future user-defined custom tools survive too.
 	if bash, ok := worker["Bash"]; !ok {
 		t.Error("worker lost Bash (should pass through)")
-	} else if bash.Description() != actool.NewBash().Description() {
-		t.Error("Bash should pass through undecorated, but description changed")
+	} else if want := actool.NewBash().Description(); !strings.HasPrefix(bash.Description(), want) {
+		// SDK generic tools aren't seeded → ToolResolve passes them through unchanged.
+		// 但 kind='shell' 的随包工具提示会按绑定追加到 Bash 描述末尾（见 assembly.go 的
+		// shell hints），这是设计行为，库里有壳行时就会出现。所以这里断言原描述是前缀
+		// （没有被改写），而不是整段相等 —— 后者会随库里的工具链状态随机失败。
+		t.Errorf("Bash 原描述被改写：want prefix %q, got %q", want, bash.Description())
 	}
 	// planner is not bound to record_fact → resolving a base that contains it drops it.
 	planner := names(agent.ToolResolve(ctx, "planner", base))
