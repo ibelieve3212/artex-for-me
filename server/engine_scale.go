@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +43,19 @@ const (
 	stateBatchMaxWait  = 3 * time.Millisecond
 	stateQueueCapacity = 8192
 )
+
+// errDatabaseClosedText 是 database/sql 在连接池被 Close() 后返回的错误文案。
+// 该错误值（errDBClosed）在标准库里是未导出的（Go 1.27.4 仍如此），没有
+// errors.Is 可用的导出哨兵，只能按文案比对。
+//
+// 安全性：这句话只由 sql.DB.Close() 产生，不会由瞬时故障（连接重置、池等满、
+// 上下文超时）产生 —— 所以拿它当「进程级终态」判据不会误杀可重试的故障。
+const errDatabaseClosedText = "sql: database is closed"
+
+// isDBClosedErr 判断错误是否意味着连接池已被永久关闭。
+func isDBClosedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), errDatabaseClosedText)
+}
 
 type activityWriteReq struct {
 	act  db.Activity
@@ -216,7 +230,8 @@ type taskDispatcher struct {
 	workers   int
 	workCh    chan dispatchedIntent
 	wakeCh    chan struct{}
-	idleCount atomic.Int64 // 当前阻塞等待领活的空闲 worker 数
+	done      chan struct{} // Run 退出时关闭，供测试/诊断观测派发器是否还活着
+	idleCount atomic.Int64  // 当前阻塞等待领活的空闲 worker 数
 }
 
 func newTaskDispatcher(e *Engine, t *Task, workers int) *taskDispatcher {
@@ -233,7 +248,16 @@ func newTaskDispatcher(e *Engine, t *Task, workers int) *taskDispatcher {
 		workers: workers,
 		workCh:  make(chan dispatchedIntent, capSz),
 		wakeCh:  make(chan struct{}, 1),
+		done:    make(chan struct{}),
 	}
+}
+
+// dispatcherDone 返回任务派发器的退出信号（nil = 该任务没有注册派发器）。
+func (e *Engine) dispatcherDone(taskID string) <-chan struct{} {
+	if v, ok := e.dispatchers.Load(taskID); ok {
+		return v.(*taskDispatcher).done
+	}
+	return nil
 }
 
 // Wake 非阻塞唤醒 dispatcher 立即检查 frontier（planner 产新意图 / 任务恢复 / worker 空闲时调用）。
@@ -247,6 +271,7 @@ func (d *taskDispatcher) Wake() {
 // Run 独占执行本任务的批量领取循环：无论挂了 3 个还是 1000 个 worker，
 // 本任务对 DB 的 frontier 领取并发恒为 1。
 func (d *taskDispatcher) Run(ctx context.Context) {
+	defer close(d.done)
 	idlePoll := workerIdlePollMin
 	t := d.task
 	for {
@@ -295,6 +320,12 @@ func (d *taskDispatcher) Run(ctx context.Context) {
 		nodes, err := t.Store.ClaimNextIntentsBatch("pool", want)
 		d.e.decInflight(t.ID)
 		if err != nil {
+			// 连接池被永久关闭（进程收尾 / 测试掀库）：继续退避重试毫无意义，
+			// 只会永久空转刷日志 —— 直接退出，把日志留一行。
+			if isDBClosedErr(err) {
+				log.Printf("[dispatcher] task %s DB 已关闭，派发器退出: %v", t.ID, err)
+				return
+			}
 			log.Printf("[dispatcher] task %s 批量领取意图失败: %v", t.ID, err)
 			if waitCtxOrWake(ctx, d.wakeCh, idlePoll) {
 				return
