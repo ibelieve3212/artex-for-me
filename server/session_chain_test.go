@@ -510,42 +510,15 @@ func TestTunnelAndStageToolsInjectedIntoHostTools(t *testing.T) {
 	}
 }
 
-// TestSpecialistAgentToolBindingsExist 钉住 exploit / cloud / avevasion 三个专项
-// agent 绑定的每个名字都是真实存在的工具，并且绑定真的落到了 tools 表里。
+// bootAllToolSubsystems 在测试库里按真实启动顺序把各子系统的工具 seed 进 tools 表，
+// 并把隧道/C2/凭据/反弹这几族的 manager 都拉起来。
 //
-// AddAgentToToolBinding 对不存在的 key 是静默 no-op（UPDATE 一行都不匹配也不报错），
-// 加上这几个 agent 的 seed 一跑即止，拼错、名字与登记清单不一致、或 seed 顺序靠前
-// （工具行还没建）都不会有任何报错 —— 线上只会表现为模型调用时 unknown tool，
-// 或 agent 手里根本没有这个工具。这条测试是唯一兜底。
-//
-// 两类名字分开核对：
-//   - 可调用工具（hostTools/内置领域/流量）：必须出现在运行时注入集里；
-//   - 壳行（kind='shell'，武器库/工具链）：不是可调用工具，只把描述追加到 Bash，
-//     所以核对它是否在 autoBindLocalTools 的登记清单里（名字对不上 = 绑定丢失）。
-func TestSpecialistAgentToolBindingsExist(t *testing.T) {
-	s, _ := newSessionChainServer(t)
+// 为什么要这么做：seed 与运行时注入是两件事，而绑定只对「已存在的行」生效
+// （AddAgentToToolBinding 是 UPDATE）。裸 Server 上做工具存在性核对，会把
+// 「子系统没初始化」误判成「工具不存在」。
+func bootAllToolSubsystems(t *testing.T, s *Server) {
+	t.Helper()
 	pg := s.m.pg
-
-	// 0) 快照 tools.agents，结束后原样还原 —— dev 库上跑也不留痕。
-	type snapRow struct{ key, agents string }
-	var snapshot []snapRow
-	if rows, err := pg.Query(`SELECT key, agents::text FROM tools`); err == nil {
-		for rows.Next() {
-			var r snapRow
-			if rows.Scan(&r.key, &r.agents) == nil {
-				snapshot = append(snapshot, r)
-			}
-		}
-		rows.Close()
-	}
-	t.Cleanup(func() {
-		for _, r := range snapshot {
-			_, _ = pg.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1`, r.key, r.agents)
-		}
-	})
-
-	// 1) 按真实启动顺序把各子系统的工具登记进 tools 表。绑定的前提是行已存在，
-	//    所以这里不能只看代码常量 —— 必须让登记真的发生。
 	oldResolve := agent.ToolResolve
 	wireTools(pg, nil) // 内置领域工具 + 流量工具
 	t.Cleanup(func() { agent.ToolResolve = oldResolve })
@@ -580,19 +553,64 @@ func TestSpecialistAgentToolBindingsExist(t *testing.T) {
 		}
 	})
 	s.seedC2Tools()
+}
 
-	// 2) 运行时真正注入的工具名。
-	callable := map[string]bool{}
+// runtimeToolNames 返回运行时真正能注入给 agent 的工具名集合：
+// 内置领域工具 + hostTools（会话/凭据/投递/隧道/反弹/C2/编排/流量/自定义）+ 流量工具。
+func runtimeToolNames(s *Server) map[string]bool {
+	out := map[string]bool{}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		callable[sd.Key] = true
+		out[sd.Key] = true
 	}
 	host, _ := s.hostTools()
 	for _, tl := range host {
-		callable[tl.Name()] = true
+		out[tl.Name()] = true
 	}
 	for _, tl := range traffic.SeedToolMetas() {
-		callable[tl.Name()] = true
+		out[tl.Name()] = true
 	}
+	return out
+}
+
+// TestSpecialistAgentToolBindingsExist 钉住 exploit / cloud / avevasion 三个专项
+// agent 绑定的每个名字都是真实存在的工具，并且绑定真的落到了 tools 表里。
+//
+// AddAgentToToolBinding 对不存在的 key 是静默 no-op（UPDATE 一行都不匹配也不报错），
+// 加上这几个 agent 的 seed 一跑即止，拼错、名字与登记清单不一致、或 seed 顺序靠前
+// （工具行还没建）都不会有任何报错 —— 线上只会表现为模型调用时 unknown tool，
+// 或 agent 手里根本没有这个工具。这条测试是唯一兜底。
+//
+// 两类名字分开核对：
+//   - 可调用工具（hostTools/内置领域/流量）：必须出现在运行时注入集里；
+//   - 壳行（kind='shell'，武器库/工具链）：不是可调用工具，只把描述追加到 Bash，
+//     所以核对它是否在 autoBindLocalTools 的登记清单里（名字对不上 = 绑定丢失）。
+func TestSpecialistAgentToolBindingsExist(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	pg := s.m.pg
+
+	// 0) 快照 tools.agents，结束后原样还原 —— dev 库上跑也不留痕。
+	type snapRow struct{ key, agents string }
+	var snapshot []snapRow
+	if rows, err := pg.Query(`SELECT key, agents::text FROM tools`); err == nil {
+		for rows.Next() {
+			var r snapRow
+			if rows.Scan(&r.key, &r.agents) == nil {
+				snapshot = append(snapshot, r)
+			}
+		}
+		rows.Close()
+	}
+	t.Cleanup(func() {
+		for _, r := range snapshot {
+			_, _ = pg.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1`, r.key, r.agents)
+		}
+	})
+
+	// 1) 按真实启动顺序把各子系统的工具登记进 tools 表。
+	bootAllToolSubsystems(t, s)
+
+	// 2) 运行时真正注入的工具名。
+	callable := runtimeToolNames(s)
 	// 3) 壳行登记清单（含按环境条件才登记的工具名）。
 	shellKeys := map[string]bool{}
 	for _, e := range autoToolCatalog {
@@ -631,6 +649,37 @@ func TestSpecialistAgentToolBindingsExist(t *testing.T) {
 				t.Errorf("%s 绑定工具 %q 后 agents 列里仍没有它 —— 绑定没落表", key, k)
 			}
 		}
+	}
+}
+
+// TestSeededToolsAreAllInjected 是「seed ≠ 能调」的兜底：tools 表里 system=true、
+// kind 不是 shell 的每一行，都必须在运行时注入集里能找到。
+//
+// 这条覆盖的是一整类 bug，而不是某一个工具：某族工具 seed 进表、按 agent 绑定，
+// 看起来一切正常，但 hostTools 忘了 append 对应 provider（C2 就是这么漏的），
+// 结果模型调用时报 unknown tool。新增工具族时漏接这里，测试会立刻点名。
+func TestSeededToolsAreAllInjected(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	bootAllToolSubsystems(t, s)
+	callable := runtimeToolNames(s)
+
+	rows, err := s.m.pg.Query(`SELECT key FROM tools WHERE system AND COALESCE(kind,'') <> 'shell' ORDER BY key`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var missing []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		if !callable[key] {
+			missing = append(missing, key)
+		}
+	}
+	for _, key := range missing {
+		t.Errorf("tools 表里 seed 了 %q，但运行时注入集里没有它 —— 绑定可见、调用却 unknown tool", key)
 	}
 }
 
