@@ -135,10 +135,13 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 		t.Fatalf("stream=%+v, want the 20 / 1h caps", got)
 	}
 
-	// 键不存在 = 全默认。
+	// 键不存在 = 全默认。这里用裸 SQL 删（不走 SetSetting），所以必须显式清缓存：
+	// 元数据短缓存（db/meta_cache.go）只在写 API 上做即时失效，绕过 API 的带外
+	// 改库仅靠 5s TTL 兜底。带外写后要立即读到新值，就得手动失效。
 	if _, err := d.Exec(`DELETE FROM settings WHERE key=$1`, settingLLMRetryPolicy); err != nil {
 		t.Fatal(err)
 	}
+	d.InvalidateMetaCache()
 	if got := d.LLMRetryPolicy(); got != (LLMRetryPolicy{}) {
 		t.Fatalf("unset policy=%+v, want zero", got)
 	}
