@@ -100,6 +100,50 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	return id, err
 }
 
+// ImportedFinding 是从外部文档（导出的汇总 Markdown）导入的一条漏洞。
+// 与 AddFinding 的差别：导入要能显式指定 status / report / created_at ——
+// 这三样在正常流程里是由 agent 或后续操作写的，但导入时必须一次写对，
+// 否则导入进来的「已确认」漏洞会变回 pending，发现时间也变成导入时刻。
+type ImportedFinding struct {
+	VulnClass string
+	Name      string
+	Severity  string
+	Summary   string
+	Evidence  string
+	Report    string
+	Status    string
+	Worker    string
+	CreatedAt time.Time
+}
+
+// ImportFinding 把一条导入的漏洞落库，返回新 id。
+// task_id/node_id 一律置 NULL：文档里只有任务描述文字，没有可对应的真实任务行，
+// 乱猜一个 task_id 会让漏洞错误地挂到无关任务上（“所属任务”原文已存进 summary 之外的字段？
+// 没有 —— 所以这里把任务描述写进 worker 前缀不合适，见调用方：由调用方决定是否保留）。
+func (d *DB) ImportFinding(f ImportedFinding) (int64, error) {
+	status := strings.TrimSpace(f.Status)
+	if status == "" {
+		status = "pending"
+	}
+	worker := strings.TrimSpace(f.Worker)
+	if worker == "" {
+		worker = "import"
+	}
+	createdAt := f.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now()
+	}
+	var id int64
+	err := d.QueryRow(`
+INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker,
+                     asset_ids, status, report, created_at)
+VALUES (NULL, NULL, $1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9)
+RETURNING id`,
+		f.VulnClass, f.Name, strings.ToLower(strings.TrimSpace(f.Severity)),
+		f.Summary, f.Evidence, worker, status, f.Report, createdAt).Scan(&id)
+	return id, err
+}
+
 // findingSelectCols is the column list (with task_description join) every finding
 // list query selects, so scanFinding stays in sync across callers.
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,

@@ -58,6 +58,12 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "doctor" {
 		return runDoctor(os.Args[2:])
 	}
+	// `artex import-findings`：把导出的汇总 Markdown 灌回 findings 表。
+	// 同样在 flag 解析之前拦 —— 它的 -file/-dsn 与主程序同名参数语义不同，
+	// 且导入是短命命令，不该顺手去起服务器、绑端口、跑 selfupdate。
+	if len(os.Args) > 1 && os.Args[1] == "import-findings" {
+		return runImportFindings(os.Args[2:])
+	}
 
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
