@@ -1,0 +1,1054 @@
+{
+  "generated_at": "2026-10-14 23:28:10",
+  "source": "lanyz1/TGSEC-Qtzuu · ROUTING.md + MASTER.md（提炼，非原文）",
+  "kb_root": "kb/tgsec-qtzuu",
+  "read_order": [
+    "domains/<面>/README.md",
+    "case-lessons/（同面有则必读 ≥1）",
+    "playbook-6000/",
+    "hunter-6000/",
+    "src-methods/"
+  ],
+  "hard_index": [
+    "MASTER.md",
+    "ROUTING.md",
+    "domains/CASE-INDEX.md",
+    "AGENTS.md"
+  ],
+  "routes": [
+    {
+      "keywords": [
+        "渗透",
+        "打点",
+        "审计",
+        "漏洞",
+        "SRC",
+        "报告"
+      ],
+      "paths": [
+        "domains/MASTER.md",
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "渗透、打点、审计、漏洞、SRC、报告 → `MASTER.md` + `domains/CASE-INDEX.md` + 本表继续往下"
+    },
+    {
+      "keywords": [
+        "实战报告",
+        "同类案",
+        "Evidence",
+        "怎么写报告"
+      ],
+      "paths": [
+        "domains/CASE-INDEX.md",
+        "domains/recon/case-lessons/README.md"
+      ],
+      "raw": "实战报告、同类案、Evidence、怎么写报告 → `domains/CASE-INDEX.md` + `domains/recon/case-lessons/README.md`"
+    },
+    {
+      "keywords": [
+        "侦察",
+        "子域",
+        "端口",
+        "指纹",
+        "FOFA",
+        "信息收集"
+      ],
+      "paths": [
+        "domains/recon/README.md"
+      ],
+      "raw": "侦察、子域、端口、指纹、FOFA、信息收集 → `domains/recon/README.md`"
+    },
+    {
+      "keywords": [
+        "真假后台",
+        "诱饵",
+        "矛盾点"
+      ],
+      "paths": [
+        "domains/recon/true-false-separation-recon.md"
+      ],
+      "raw": "真假后台、诱饵、矛盾点 → `domains/recon/true-false-separation-recon.md`"
+    },
+    {
+      "keywords": [
+        "SQLi",
+        "XSS",
+        "SSRF",
+        "SSTI",
+        "反序列化",
+        "Fastjson",
+        "Shiro",
+        "Log4j",
+        "Spring"
+      ],
+      "paths": [
+        "domains/web-injection/README.md"
+      ],
+      "raw": "SQLi、XSS、SSRF、SSTI、反序列化、Fastjson、Shiro、Log4j、Spring → `domains/web-injection/README.md`"
+    },
+    {
+      "keywords": [
+        "CSRF",
+        "WAF",
+        "走私",
+        "竞态",
+        "开放重定向",
+        "EdgeOne"
+      ],
+      "paths": [
+        "domains/web-attack/README.md",
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "CSRF、WAF、走私、竞态、开放重定向、EdgeOne → `domains/web-attack/README.md` + `CASE-INDEX` web-attack 节"
+    },
+    {
+      "keywords": [
+        "上传",
+        "LFI",
+        "路径穿越"
+      ],
+      "paths": [
+        "domains/file-vulns/README.md"
+      ],
+      "raw": "上传、LFI、路径穿越 → `domains/file-vulns/README.md`"
+    },
+    {
+      "keywords": [
+        "API",
+        "GraphQL",
+        "Swagger",
+        "导出 export",
+        "BOLA"
+      ],
+      "paths": [
+        "domains/api-security/README.md"
+      ],
+      "raw": "API、GraphQL、Swagger、导出 export、BOLA → `domains/api-security/README.md`"
+    },
+    {
+      "keywords": [
+        "登录",
+        "JWT",
+        "OAuth",
+        "越权",
+        "IDOR",
+        "session",
+        "Flask",
+        "HMAC",
+        "Telegram 登录"
+      ],
+      "paths": [
+        "domains/auth-security/README.md"
+      ],
+      "raw": "登录、JWT、OAuth、越权、IDOR、session、Flask、HMAC、Telegram 登录 → `domains/auth-security/README.md`"
+    },
+    {
+      "keywords": [
+        "身份层",
+        "业务系统不是 CMS",
+        "算力别砸错"
+      ],
+      "paths": [
+        "domains/auth-security/session-crypto-identity-layer.md"
+      ],
+      "raw": "身份层、业务系统不是 CMS、算力别砸错 → `domains/auth-security/session-crypto-identity-layer.md`"
+    },
+    {
+      "keywords": [
+        "支付",
+        "TRC20",
+        "收款",
+        "QR",
+        "回调伪造",
+        "卡密",
+        "Crown"
+      ],
+      "paths": [
+        "domains/business-logic/README.md",
+        "domains/payment-config-crown-surface.md",
+        "case-lessons/payment-callback-forge-card-leak.md"
+      ],
+      "raw": "支付、TRC20、收款、QR、回调伪造、卡密、Crown → `domains/business-logic/README.md` + `payment-config-crown-surface.md` + `case-lessons/payment-callback-forge-card-leak.md`"
+    },
+    {
+      "keywords": [
+        "发卡",
+        "独角",
+        "ACG",
+        "FBDWJ",
+        "卡商后台"
+      ],
+      "paths": [
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "发卡、独角、ACG、FBDWJ、卡商后台 → `domains/CASE-INDEX.md` → business-logic（dujiao/acg/fbdwj/kashang）"
+    },
+    {
+      "keywords": [
+        "钱包",
+        "VI钱包",
+        "福利来",
+        "海外付"
+      ],
+      "paths": [
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "钱包、VI钱包、福利来、海外付 → `domains/CASE-INDEX.md` → business-logic（vi-wallet/fllqb/haiwaipay）"
+    },
+    {
+      "keywords": [
+        "反逻辑",
+        "A1–A6",
+        "旁门",
+        "不爆 admin"
+      ],
+      "paths": [
+        "domains/redteam-framework/anti-logic-layout.md",
+        "domains/identity-antilogic-playbook.md"
+      ],
+      "raw": "反逻辑、A1–A6、旁门、不爆 admin → `domains/redteam-framework/anti-logic-layout.md` + `identity-antilogic-playbook.md`"
+    },
+    {
+      "keywords": [
+        "博彩",
+        "代收",
+        "代理",
+        "白标大厅",
+        "WSS"
+      ],
+      "paths": [
+        "domains/gambling-pentest/README.md",
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "博彩、代收、代理、白标大厅、WSS → `domains/gambling-pentest/README.md` + `CASE-INDEX` gambling 节"
+    },
+    {
+      "keywords": [
+        "TG云控",
+        "export 越权",
+        "筛号",
+        "群发"
+      ],
+      "paths": [
+        "domains/api-security/case-lessons/",
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "TG云控、export 越权、筛号/群发 → `domains/api-security/case-lessons/` + `CASE-INDEX` api 节"
+    },
+    {
+      "keywords": [
+        "APK",
+        "Frida",
+        "jadx",
+        "iOS",
+        "IPA"
+      ],
+      "paths": [
+        "domains/mobile-security/README.md"
+      ],
+      "raw": "APK、Frida、jadx、iOS、IPA → `domains/mobile-security/README.md`"
+    },
+    {
+      "keywords": [
+        "iOS 26.6",
+        "KASLR",
+        "内核 CVE"
+      ],
+      "paths": [
+        "domains/mobile-security/ios-kernel-cve/ANALYSIS.md"
+      ],
+      "raw": "iOS 26.6、KASLR、内核 CVE → `domains/mobile-security/ios-kernel-cve/ANALYSIS.md`"
+    },
+    {
+      "keywords": [
+        "逆向",
+        "IDA",
+        "Ghidra",
+        "pwn",
+        "固件"
+      ],
+      "paths": [
+        "domains/reverse-engineering/README.md",
+        "domains/binary-pwn/README.md"
+      ],
+      "raw": "逆向、IDA、Ghidra、pwn、固件 → `domains/reverse-engineering/README.md` + `domains/binary-pwn/README.md`"
+    },
+    {
+      "keywords": [
+        "域",
+        "AD",
+        "BloodHound",
+        "横向"
+      ],
+      "paths": [
+        "domains/ad-attack/README.md",
+        "domains/windows-post/README.md",
+        "domains/linux-post/README.md"
+      ],
+      "raw": "域、AD、BloodHound、横向 → `domains/ad-attack/README.md` + `windows-post` / `linux-post`"
+    },
+    {
+      "keywords": [
+        "云",
+        "K8s",
+        "容器",
+        "CI",
+        "CD"
+      ],
+      "paths": [
+        "domains/cloud-security/README.md"
+      ],
+      "raw": "云、K8s、容器、CI/CD → `domains/cloud-security/README.md`"
+    },
+    {
+      "keywords": [
+        "LLM",
+        "Prompt",
+        "Agent",
+        "LiteLLM"
+      ],
+      "paths": [
+        "domains/llm-ai-security/README.md",
+        "case-lessons/badhost-litellm.md"
+      ],
+      "raw": "LLM、Prompt、Agent、LiteLLM → `domains/llm-ai-security/README.md` + `case-lessons/badhost-litellm.md`"
+    },
+    {
+      "keywords": [
+        "无线",
+        "WiFi",
+        "BLE",
+        "Zigbee"
+      ],
+      "paths": [
+        "domains/wireless/README.md"
+      ],
+      "raw": "无线、WiFi、BLE、Zigbee → `domains/wireless/README.md`"
+    },
+    {
+      "keywords": [
+        "产品名+版本",
+        "0day",
+        "RCE 库"
+      ],
+      "paths": [
+        "domains/0day-exploits/README.md",
+        "domains/recon/component-vuln-intel/SKILL.md"
+      ],
+      "raw": "产品名+版本、0day、RCE 库 → `domains/0day-exploits/README.md` + `domains/recon/component-vuln-intel/SKILL.md`"
+    },
+    {
+      "keywords": [
+        "TG 云控 export 越权"
+      ],
+      "paths": [
+        "domains/api-security/case-lessons/tg-cloud-export-bola.md"
+      ],
+      "raw": "TG 云控 export 越权 → `domains/api-security/case-lessons/tg-cloud-export-bola.md`"
+    },
+    {
+      "keywords": [
+        "RuoYi 列表大数据"
+      ],
+      "paths": [
+        "domains/auth-security/case-lessons/ruoyi-datascope-list-bola.md"
+      ],
+      "raw": "RuoYi 列表大数据 → `domains/auth-security/case-lessons/ruoyi-datascope-list-bola.md`"
+    },
+    {
+      "keywords": [
+        "EdgeOne + 注册 + 上传"
+      ],
+      "paths": [
+        "domains/web-attack/case-lessons/edgeone-waf-open-register-upload.md"
+      ],
+      "raw": "EdgeOne + 注册 + 上传 → `domains/web-attack/case-lessons/edgeone-waf-open-register-upload.md`"
+    },
+    {
+      "keywords": [
+        "settings",
+        "Bot",
+        "付费下载未授权"
+      ],
+      "paths": [
+        "domains/recon/case-lessons/unauth-settings-bot-token-download.md"
+      ],
+      "raw": "settings/Bot/付费下载未授权 → `domains/recon/case-lessons/unauth-settings-bot-token-download.md`"
+    },
+    {
+      "keywords": [
+        "**Grok Build**"
+      ],
+      "paths": [
+        "domains/读 AGENTS.md 与 ROUTING.md"
+      ],
+      "raw": "**Grok Build** → 打开包根文件夹；系统/首条：`读 AGENTS.md 与 ROUTING.md`"
+    },
+    {
+      "keywords": [
+        "**Claude CLI",
+        "Code**"
+      ],
+      "paths": [
+        "domains/CLAUDE.md"
+      ],
+      "raw": "**Claude CLI/Code** → 包根启动；已有 `CLAUDE.md` 指向 AGENTS/MASTER/ROUTING"
+    },
+    {
+      "keywords": [
+        "**Cursor**"
+      ],
+      "paths": [
+        "domains/.cursorrules/README.md"
+      ],
+      "raw": "**Cursor** → 打开包根；`.cursorrules` 指向同上"
+    },
+    {
+      "keywords": [
+        "**Codex",
+        "Copilot**"
+      ],
+      "paths": [
+        ".github/copilot/instructions.md"
+      ],
+      "raw": "**Codex/Copilot** → `.github/copilot/instructions.md`"
+    },
+    {
+      "keywords": [
+        "**Aider**"
+      ],
+      "paths": [
+        "domains/.aider.conf.yml/README.md"
+      ],
+      "raw": "**Aider** → `.aider.conf.yml` read 列表含 AGENTS/ROUTING/MASTER"
+    },
+    {
+      "keywords": [
+        "**Hermes**"
+      ],
+      "paths": [
+        "domains/skill_view(tgsec-suite)/README.md"
+      ],
+      "raw": "**Hermes** → 同上读文件；**额外可选** `skill_view(tgsec-suite)` 等加速"
+    },
+    {
+      "keywords": [
+        "TORCH",
+        "campaign.py",
+        "hunt-sqli",
+        "wiki-recon"
+      ],
+      "paths": [
+        "domains/redteam-framework/torch-*",
+        "domains/*/torch-hunt",
+        "domains/*/torch-wiki"
+      ],
+      "raw": "TORCH / campaign.py / hunt-sqli / wiki-recon → `domains/redteam-framework/torch-*` · `domains/*/torch-hunt` · `domains/*/torch-wiki`"
+    },
+    {
+      "keywords": [
+        "rev-frida",
+        "DEX dump",
+        "IL2CPP",
+        "unicorn emulate",
+        "IDAPython"
+      ],
+      "paths": [
+        "domains/mobile-security/panda-rev/*",
+        "domains/reverse-engineering/panda-rev/*"
+      ],
+      "raw": "rev-frida / DEX dump / IL2CPP / unicorn emulate / IDAPython → `domains/mobile-security/panda-rev/*` · `domains/reverse-engineering/panda-rev/*`"
+    },
+    {
+      "keywords": [
+        "sql-wordlist",
+        "orwa sqli"
+      ],
+      "paths": [
+        "domains/web-injection/Payload/sqli/sql-wordlist-orwa.txt"
+      ],
+      "raw": "sql-wordlist / orwa sqli → `domains/web-injection/Payload/sqli/sql-wordlist-orwa.txt`"
+    },
+    {
+      "keywords": [
+        "exploitarium",
+        "7zip MotW",
+        "discord activity rce",
+        "ghidra 12.1.2"
+      ],
+      "paths": [
+        "domains/0day-exploits/EXPLOITARIUM-INDEX.md"
+      ],
+      "raw": "exploitarium / 7zip MotW / discord activity rce / ghidra 12.1.2 → `domains/0day-exploits/EXPLOITARIUM-INDEX.md`"
+    },
+    {
+      "keywords": [
+        "0day-exploit-library",
+        "0day",
+        "exploit",
+        "library",
+        "cve",
+        "组件洞",
+        "rce",
+        "版本对应"
+      ],
+      "paths": [
+        ".claude/skills/0day-exploit-library/SKILL.md"
+      ],
+      "raw": "内置技能 0day-exploit-library"
+    },
+    {
+      "keywords": [
+        "about-security",
+        "about",
+        "security",
+        "概览",
+        "入门"
+      ],
+      "paths": [
+        ".claude/skills/about-security/SKILL.md"
+      ],
+      "raw": "内置技能 about-security"
+    },
+    {
+      "keywords": [
+        "black-cat-redteam",
+        "black",
+        "cat",
+        "redteam",
+        "假设驱动",
+        "状态机",
+        "红队"
+      ],
+      "paths": [
+        ".claude/skills/black-cat-redteam/SKILL.md"
+      ],
+      "raw": "内置技能 black-cat-redteam"
+    },
+    {
+      "keywords": [
+        "cdn-origin-tracing",
+        "cdn",
+        "origin",
+        "tracing",
+        "真实ip",
+        "源站",
+        "绕cdn",
+        "回源",
+        "waf"
+      ],
+      "paths": [
+        ".claude/skills/cdn-origin-tracing/SKILL.md",
+        ".claude/skills/cdn-origin-tracing/references/"
+      ],
+      "raw": "内置技能 cdn-origin-tracing"
+    },
+    {
+      "keywords": [
+        "claude-bughunter",
+        "claude",
+        "bughunter",
+        "bugbounty",
+        "赏金"
+      ],
+      "paths": [
+        ".claude/skills/claude-bughunter/SKILL.md"
+      ],
+      "raw": "内置技能 claude-bughunter"
+    },
+    {
+      "keywords": [
+        "gambling-platform-pentest",
+        "gambling",
+        "platform",
+        "pentest",
+        "博彩",
+        "代收",
+        "白标",
+        "代理后台",
+        "游戏平台"
+      ],
+      "paths": [
+        ".claude/skills/gambling-platform-pentest/SKILL.md"
+      ],
+      "raw": "内置技能 gambling-platform-pentest"
+    },
+    {
+      "keywords": [
+        "hack-skills",
+        "hack",
+        "skills",
+        "挖洞",
+        "src",
+        "众测",
+        "漏洞挖掘"
+      ],
+      "paths": [
+        ".claude/skills/hack-skills/SKILL.md"
+      ],
+      "raw": "内置技能 hack-skills"
+    },
+    {
+      "keywords": [
+        "pentest-execution",
+        "pentest",
+        "execution",
+        "渗透纪律",
+        "战役",
+        "覆盖率",
+        "反逻辑",
+        "身份层",
+        "活靶纪律"
+      ],
+      "paths": [
+        ".claude/skills/pentest-execution/SKILL.md",
+        ".claude/skills/pentest-execution/references/"
+      ],
+      "raw": "内置技能 pentest-execution"
+    },
+    {
+      "keywords": [
+        "pentest-redteam",
+        "pentest",
+        "redteam",
+        "授权红队假设",
+        "驱动执行框架",
+        "按信号显式路",
+        "由到一个",
+        "文件",
+        "活跃目录默认",
+        "渗透",
+        "红队",
+        "打点",
+        "手法分册",
+        "payload",
+        "字典"
+      ],
+      "paths": [
+        ".claude/skills/pentest-redteam/SKILL.md",
+        ".claude/skills/pentest-redteam/scripts/tools/"
+      ],
+      "raw": "内置技能 pentest-redteam"
+    },
+    {
+      "keywords": [
+        "reverse-skill",
+        "reverse",
+        "skill",
+        "逆向",
+        "apk",
+        "frida",
+        "脱壳",
+        "ida",
+        "ghidra",
+        "pwn",
+        "固件"
+      ],
+      "paths": [
+        ".claude/skills/reverse-skill/SKILL.md",
+        ".claude/skills/reverse-skill/references/"
+      ],
+      "raw": "内置技能 reverse-skill"
+    },
+    {
+      "keywords": [
+        "secatlas",
+        "地图",
+        "资产测绘"
+      ],
+      "paths": [
+        ".claude/skills/secatlas/SKILL.md"
+      ],
+      "raw": "内置技能 secatlas"
+    },
+    {
+      "keywords": [
+        "security-kb-ingest",
+        "security",
+        "ingest",
+        "吸收",
+        "知识入库",
+        "沉淀"
+      ],
+      "paths": [
+        ".claude/skills/security-kb-ingest/SKILL.md",
+        ".claude/skills/security-kb-ingest/references/"
+      ],
+      "raw": "内置技能 security-kb-ingest"
+    },
+    {
+      "keywords": [
+        "stopen",
+        "停",
+        "收工",
+        "结论"
+      ],
+      "paths": [
+        ".claude/skills/stopen/SKILL.md"
+      ],
+      "raw": "内置技能 stopen"
+    },
+    {
+      "keywords": [
+        "tgsec-suite",
+        "tgsec",
+        "suite",
+        "知识库",
+        "总路由",
+        "攻击面"
+      ],
+      "paths": [
+        ".claude/skills/tgsec-suite/SKILL.md"
+      ],
+      "raw": "内置技能 tgsec-suite"
+    },
+    {
+      "keywords": [
+        "web-sec",
+        "web",
+        "sec",
+        "注入",
+        "xss",
+        "ssrf",
+        "上传",
+        "越权"
+      ],
+      "paths": [
+        ".claude/skills/web-sec/SKILL.md"
+      ],
+      "raw": "内置技能 web-sec"
+    },
+    {
+      "keywords": [
+        "业务系统",
+        "登录",
+        "身份层",
+        "反逻辑",
+        "支付",
+        "后台"
+      ],
+      "paths": [
+        "domains/recon/true-false-separation-recon.md",
+        "domains/auth-security/session-crypto-identity-layer.md",
+        "domains/redteam-framework/anti-logic-layout.md",
+        "domains/business-logic/payment-config-crown-surface.md",
+        "domains/CASE-INDEX.md"
+      ],
+      "raw": "业务系统默认作战序（ROUTING.md §2）"
+    },
+    {
+      "keywords": [
+        "实战报告",
+        "同类案",
+        "案例",
+        "case",
+        "报告怎么写",
+        "证据"
+      ],
+      "paths": [
+        "domains/CASE-INDEX.md",
+        "domains/recon/case-lessons/README.md"
+      ],
+      "raw": "案例入口（ROUTING.md §1）"
+    }
+  ],
+  "domains": [
+    {
+      "name": "0day-exploits",
+      "files": 12639,
+      "mb": 75.6,
+      "index": "domains/0day-exploits/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "ai-infra-security",
+      "files": 4970,
+      "mb": 11.2,
+      "index": "",
+      "case_lessons": false
+    },
+    {
+      "name": "ad-attack",
+      "files": 2405,
+      "mb": 19.1,
+      "index": "domains/ad-attack/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "ctf",
+      "files": 1699,
+      "mb": 10.9,
+      "index": "domains/ctf/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "web-injection",
+      "files": 1272,
+      "mb": 8.3,
+      "index": "domains/web-injection/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "recon",
+      "files": 834,
+      "mb": 20.5,
+      "index": "domains/recon/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "reverse-engineering",
+      "files": 652,
+      "mb": 3.9,
+      "index": "domains/reverse-engineering/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "redteam-framework",
+      "files": 540,
+      "mb": 3.8,
+      "index": "domains/redteam-framework/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "file-vulns",
+      "files": 432,
+      "mb": 5.9,
+      "index": "domains/file-vulns/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "cloud-security",
+      "files": 293,
+      "mb": 2.5,
+      "index": "domains/cloud-security/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "windows-post",
+      "files": 292,
+      "mb": 23.1,
+      "index": "domains/windows-post/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "web-attack",
+      "files": 193,
+      "mb": 2.8,
+      "index": "domains/web-attack/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "post-exp-tools",
+      "files": 158,
+      "mb": 1.6,
+      "index": "domains/post-exp-tools/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "linux-post",
+      "files": 142,
+      "mb": 1.9,
+      "index": "domains/linux-post/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "other",
+      "files": 138,
+      "mb": 2.9,
+      "index": "domains/other/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "mobile-security",
+      "files": 126,
+      "mb": 2.9,
+      "index": "domains/mobile-security/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "llm-ai-security",
+      "files": 124,
+      "mb": 0.7,
+      "index": "domains/llm-ai-security/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "auth-security",
+      "files": 114,
+      "mb": 1.3,
+      "index": "domains/auth-security/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "api-security",
+      "files": 84,
+      "mb": 0.7,
+      "index": "domains/api-security/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "malware-dfir",
+      "files": 82,
+      "mb": 1.0,
+      "index": "domains/malware-dfir/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "social-eng",
+      "files": 69,
+      "mb": 0.4,
+      "index": "domains/social-eng/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "binary-pwn",
+      "files": 63,
+      "mb": 1.1,
+      "index": "domains/binary-pwn/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "business-logic",
+      "files": 63,
+      "mb": 1.1,
+      "index": "domains/business-logic/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "wireless",
+      "files": 29,
+      "mb": 0.2,
+      "index": "domains/wireless/README.md",
+      "case_lessons": false
+    },
+    {
+      "name": "crypto-attacks",
+      "files": 24,
+      "mb": 0.3,
+      "index": "domains/crypto-attacks/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "gambling-pentest",
+      "files": 15,
+      "mb": 0.0,
+      "index": "domains/gambling-pentest/README.md",
+      "case_lessons": true
+    },
+    {
+      "name": "gpu-ai-security",
+      "files": 10,
+      "mb": 0.1,
+      "index": "",
+      "case_lessons": true
+    },
+    {
+      "name": "web-security",
+      "files": 10,
+      "mb": 0.0,
+      "index": "",
+      "case_lessons": true
+    },
+    {
+      "name": "vuln-intel",
+      "files": 7,
+      "mb": 0.2,
+      "index": "",
+      "case_lessons": false
+    },
+    {
+      "name": "skill-catalog",
+      "files": 3,
+      "mb": 0.3,
+      "index": "",
+      "case_lessons": false
+    }
+  ],
+  "techniques": [
+    ".claude/skills/pentest-redteam/techniques/ad.md",
+    ".claude/skills/pentest-redteam/techniques/ai-llm.md",
+    ".claude/skills/pentest-redteam/techniques/auth-modern.md",
+    ".claude/skills/pentest-redteam/techniques/blockchain.md",
+    ".claude/skills/pentest-redteam/techniques/cloud-cn.md",
+    ".claude/skills/pentest-redteam/techniques/cloud.md",
+    ".claude/skills/pentest-redteam/techniques/cn-frameworks.md",
+    ".claude/skills/pentest-redteam/techniques/code-audit.md",
+    ".claude/skills/pentest-redteam/techniques/cracking.md",
+    ".claude/skills/pentest-redteam/techniques/crypto-attacks.md",
+    ".claude/skills/pentest-redteam/techniques/database.md",
+    ".claude/skills/pentest-redteam/techniques/evasion.md",
+    ".claude/skills/pentest-redteam/techniques/forensic.md",
+    ".claude/skills/pentest-redteam/techniques/network-services.md",
+    ".claude/skills/pentest-redteam/techniques/product.md",
+    ".claude/skills/pentest-redteam/techniques/pwn.md",
+    ".claude/skills/pentest-redteam/techniques/realworld-patterns.md",
+    ".claude/skills/pentest-redteam/techniques/recon.md",
+    ".claude/skills/pentest-redteam/techniques/reversing.md",
+    ".claude/skills/pentest-redteam/techniques/social-engineering.md",
+    ".claude/skills/pentest-redteam/techniques/telegram.md",
+    ".claude/skills/pentest-redteam/techniques/web.md"
+  ],
+  "toolkits": [
+    ".claude/skills/pentest-redteam/scripts/tools/binary_scan.py",
+    ".claude/skills/pentest-redteam/scripts/tools/cache_poison_detector.py",
+    ".claude/skills/pentest-redteam/scripts/tools/chain_scan.py",
+    ".claude/skills/pentest-redteam/scripts/tools/chain_verify.py",
+    ".claude/skills/pentest-redteam/scripts/tools/cms_fingerprint.py",
+    ".claude/skills/pentest-redteam/scripts/tools/crt_find.py",
+    ".claude/skills/pentest-redteam/scripts/tools/ctf_decode.py",
+    ".claude/skills/pentest-redteam/scripts/tools/dir_brute.py",
+    ".claude/skills/pentest-redteam/scripts/tools/email_hunter.py",
+    ".claude/skills/pentest-redteam/scripts/tools/fofa_search.py",
+    ".claude/skills/pentest-redteam/scripts/tools/hash_id.py",
+    ".claude/skills/pentest-redteam/scripts/tools/idor_scanner.py",
+    ".claude/skills/pentest-redteam/scripts/tools/js_endpoints.py",
+    ".claude/skills/pentest-redteam/scripts/tools/jwt_attack.py",
+    ".claude/skills/pentest-redteam/scripts/tools/kerberoast_prep.py",
+    ".claude/skills/pentest-redteam/scripts/tools/linpeas_light.py",
+    ".claude/skills/pentest-redteam/scripts/tools/password_spray.py",
+    ".claude/skills/pentest-redteam/scripts/tools/port_scanner.py",
+    ".claude/skills/pentest-redteam/scripts/tools/redis_exploit.py",
+    ".claude/skills/pentest-redteam/scripts/tools/run_component_vulnerability_scan.py",
+    ".claude/skills/pentest-redteam/scripts/tools/s3_bucket_enum.py",
+    ".claude/skills/pentest-redteam/scripts/tools/sqli_detector.py",
+    ".claude/skills/pentest-redteam/scripts/tools/ssrf_probe.py",
+    ".claude/skills/pentest-redteam/scripts/tools/subdomain_enum.py",
+    ".claude/skills/pentest-redteam/scripts/tools/url_phish_check.py",
+    ".claude/skills/pentest-redteam/scripts/tools/waf_detect.py",
+    ".claude/skills/pentest-redteam/scripts/tools/whois_lookup.py",
+    ".claude/skills/pentest-redteam/scripts/tools/wordlist_gen.py",
+    ".claude/skills/pentest-redteam/scripts/tools/xss_detector.py"
+  ],
+  "payloads": [
+    ".claude/skills/pentest-redteam/scripts/payloads/sql-inj.md",
+    ".claude/skills/pentest-redteam/scripts/payloads/xxe.md",
+    ".claude/skills/pentest-redteam/scripts/payloads/xss/",
+    ".claude/skills/pentest-redteam/scripts/payloads/lfi/",
+    ".claude/skills/pentest-redteam/scripts/payloads/rce/",
+    ".claude/skills/pentest-redteam/scripts/payloads/ssrf/",
+    ".claude/skills/pentest-redteam/scripts/payloads/reverse-shell/"
+  ],
+  "dictionaries": [
+    ".claude/skills/pentest-redteam/scripts/dic/password-top1000.txt",
+    ".claude/skills/pentest-redteam/scripts/dic/username-top10000.txt",
+    ".claude/skills/pentest-redteam/scripts/dic/port/",
+    ".claude/skills/pentest-redteam/scripts/dic/username/pinyin/"
+  ],
+  "other_skills": [
+    "0day-exploit-library",
+    "about-security",
+    "black-cat-redteam",
+    "cdn-origin-tracing",
+    "claude-bughunter",
+    "gambling-platform-pentest",
+    "hack-skills",
+    "pentest-execution",
+    "pentest-redteam",
+    "reverse-skill",
+    "secatlas",
+    "security-kb-ingest",
+    "stopen",
+    "tgsec-suite",
+    "web-sec"
+  ]
+}
