@@ -114,8 +114,11 @@ func RuntimePolicy() Runtime {
 		rt.BruteForceBlock = v
 	}
 
-	// 负数没有意义，按「不限/自动」处理，避免有人写 -1 得到诡异行为。
-	if rt.CmdConcurrency < 0 {
+	// 归一放在**环境变量覆盖之后**：env 是部署脚本写的，默认值常写成 0 表示「自动」。
+	// 只在 cfg 分支里归一的话，ARTEX_CMD_CONCURRENCY=0 会一路带着字面 0 出函数，
+	// 闸门 NewPolicy(0, ...) 就是「不限制」—— 一个只有告警、没有闸门的假开关。
+	// 真实踩过：compose 里写了 ARTEX_CMD_CONCURRENCY=0，日志打成「并发=0」。
+	if rt.CmdConcurrency <= 0 {
 		rt.CmdConcurrency = autoConcurrency()
 	}
 	if rt.CmdQueueLimit < 0 {

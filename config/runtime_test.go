@@ -92,3 +92,21 @@ func TestRuntimeNegativeSanitized(t *testing.T) {
 		t.Errorf("负数排队应回落为 0，实际 %d", rt.CmdQueueLimit)
 	}
 }
+
+// TestRuntimeZeroConcurrencyMeansAuto 回归：环境变量写 0（部署脚本的默认值）
+// 必须被当成「自动 CPU×2」，而不是字面 0。
+//
+// 字面 0 会一路传到 guard.NewPolicy(0, ...)，那里的语义是「不限制」—— 于是
+// 界面上显示 `cmd_concurrency = 0`、日志打「并发=0」，闸门根本没装，只有一行
+// 告警看起来像装上了。这个 bug 是部署到 VM 后才由验收脚本抓到的。
+func TestRuntimeZeroConcurrencyMeansAuto(t *testing.T) {
+	writeCfg(t, `{}`)
+	t.Setenv("ARTEX_CMD_CONCURRENCY", "0")
+	rt := RuntimePolicy()
+	if rt.CmdConcurrency != autoConcurrency() {
+		t.Fatalf("env=0 应归一为自动 %d，实际 %d", autoConcurrency(), rt.CmdConcurrency)
+	}
+	if rt.CmdConcurrency <= 0 {
+		t.Fatal("并发上限绝不能是 0（那就是不限制）")
+	}
+}
