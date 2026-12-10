@@ -2,7 +2,6 @@
 
 import * as React from "react";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import {
@@ -323,12 +322,7 @@ export function QuickStartCard() {
             className="min-h-20 resize-y text-xs"
           />
         )}
-        <p className="text-[11px] text-muted-foreground">
-          {mode.hint}
-          <Link href="/help" className="ml-2 underline-offset-2 hover:text-foreground hover:underline">
-            不知道怎么选？
-          </Link>
-        </p>
+        <p className="text-[11px] text-muted-foreground">{mode.hint}</p>
       </CardContent>
 
       {/* ── 批量添加网址 ── */}
