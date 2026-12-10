@@ -353,6 +353,68 @@ func TestRunningCheckGetsSealedByResume(t *testing.T) {
 	}
 }
 
+// 续跑没拉起来时必须退回计数：否则「会话忙」这种一次都没跑的情况也会记进 3 次
+// 预算，几次启动空转后这条验证被封成 failed，挡死同一 finding 的后续验证。
+func TestResumeAttemptRollback(t *testing.T) {
+	m := newTriggerManager(t)
+
+	var findingID int64
+	if err := m.pg.QueryRow(`INSERT INTO findings (name, severity, status)
+		VALUES ('trigtest-rollback', 'low', 'open') RETURNING id`).Scan(&findingID); err != nil {
+		t.Skipf("造 finding 失败: %v", err)
+	}
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_checks WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM finding_retests WHERE finding_id=$1`, findingID) })
+	t.Cleanup(func() { _, _ = m.pg.Exec(`DELETE FROM findings WHERE id=$1`, findingID) })
+
+	var checkID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_checks (finding_id, status, snapshot)
+		VALUES ($1, 'pending', '{}'::jsonb) RETURNING id`, findingID).Scan(&checkID); err != nil {
+		t.Fatalf("造 check: %v", err)
+	}
+	if n, err := m.pg.BumpCheckResumeAttempt(checkID); err != nil || n != 1 {
+		t.Fatalf("计次应为 1，实际 n=%d err=%v", n, err)
+	}
+	if err := m.pg.RollbackCheckResumeAttempt(checkID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := m.pg.QueryRow(`SELECT resume_attempts FROM finding_checks WHERE id=$1`, checkID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("退回后应为 0，实际 %d", n)
+	}
+	// 多退一次不能变成负数（并发/重复调用时会出现）。
+	if err := m.pg.RollbackCheckResumeAttempt(checkID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.QueryRow(`SELECT resume_attempts FROM finding_checks WHERE id=$1`, checkID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("计数不能退成负数，实际 %d", n)
+	}
+
+	var retestID int64
+	if err := m.pg.QueryRow(`INSERT INTO finding_retests (finding_id, status, snapshot)
+		VALUES ($1, 'pending', '{}'::jsonb) RETURNING id`, findingID).Scan(&retestID); err != nil {
+		t.Fatalf("造 retest: %v", err)
+	}
+	if n, err := m.pg.BumpRetestResumeAttempt(retestID); err != nil || n != 1 {
+		t.Fatalf("复测计次应为 1，实际 n=%d err=%v", n, err)
+	}
+	if err := m.pg.RollbackRetestResumeAttempt(retestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.QueryRow(`SELECT resume_attempts FROM finding_retests WHERE id=$1`, retestID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("复测退回后应为 0，实际 %d", n)
+	}
+}
+
 // 同理：复测的 running 行续跑后也必须封账。
 func TestRunningRetestGetsSealedByResume(t *testing.T) {
 	m := newTriggerManager(t)
