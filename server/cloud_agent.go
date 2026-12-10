@@ -30,7 +30,7 @@ var cloudAgentTools = []string{
 	"register_session", "session_exec", "session_read", "session_write", "session_recon",
 	"generate_webshell", "reverse_listen",
 	"tunnel_deploy", "tunnel_list", "tunnel_probe", "tunnel_teardown",
-	"vps_exec", "stage_share",
+	"stage_share",
 	// 武器库（云主机提权 / 横向 / 内网趟面）
 	"naabu", "fscan", "chisel", "impacket", "nxc", "lazagne", "peass", "ligolo_agent",
 }

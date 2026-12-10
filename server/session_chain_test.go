@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/tunnel"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -496,6 +498,139 @@ func TestTunnelAndStageToolsInjectedIntoHostTools(t *testing.T) {
 		}
 	} else {
 		t.Log("隧道 manager 未就绪（chisel/suo5 二进制缺失或 DB 未就绪），跳过隧道工具断言")
+	}
+	// C2 工具同样「seed 进表 ≠ 运行时能调」：c2Tools() 在 store 就绪时返回三个，
+	// hostTools() 漏 append 会让 worker/mainagent 调 c2_exec 时 unknown tool。
+	if s.c2Store != nil {
+		for _, name := range []string{"c2_list_sessions", "c2_exec", "c2_task_result"} {
+			if !have[name] {
+				t.Errorf("C2 store 已就绪，但 hostTools 里没有 %s", name)
+			}
+		}
+	}
+}
+
+// TestSpecialistAgentToolBindingsExist 钉住 exploit / cloud / avevasion 三个专项
+// agent 绑定的每个名字都是真实存在的工具，并且绑定真的落到了 tools 表里。
+//
+// AddAgentToToolBinding 对不存在的 key 是静默 no-op（UPDATE 一行都不匹配也不报错），
+// 加上这几个 agent 的 seed 一跑即止，拼错、名字与登记清单不一致、或 seed 顺序靠前
+// （工具行还没建）都不会有任何报错 —— 线上只会表现为模型调用时 unknown tool，
+// 或 agent 手里根本没有这个工具。这条测试是唯一兜底。
+//
+// 两类名字分开核对：
+//   - 可调用工具（hostTools/内置领域/流量）：必须出现在运行时注入集里；
+//   - 壳行（kind='shell'，武器库/工具链）：不是可调用工具，只把描述追加到 Bash，
+//     所以核对它是否在 autoBindLocalTools 的登记清单里（名字对不上 = 绑定丢失）。
+func TestSpecialistAgentToolBindingsExist(t *testing.T) {
+	s, _ := newSessionChainServer(t)
+	pg := s.m.pg
+
+	// 0) 快照 tools.agents，结束后原样还原 —— dev 库上跑也不留痕。
+	type snapRow struct{ key, agents string }
+	var snapshot []snapRow
+	if rows, err := pg.Query(`SELECT key, agents::text FROM tools`); err == nil {
+		for rows.Next() {
+			var r snapRow
+			if rows.Scan(&r.key, &r.agents) == nil {
+				snapshot = append(snapshot, r)
+			}
+		}
+		rows.Close()
+	}
+	t.Cleanup(func() {
+		for _, r := range snapshot {
+			_, _ = pg.Exec(`UPDATE tools SET agents=$2::jsonb WHERE key=$1`, r.key, r.agents)
+		}
+	})
+
+	// 1) 按真实启动顺序把各子系统的工具登记进 tools 表。绑定的前提是行已存在，
+	//    所以这里不能只看代码常量 —— 必须让登记真的发生。
+	oldResolve := agent.ToolResolve
+	wireTools(pg, nil) // 内置领域工具 + 流量工具
+	t.Cleanup(func() { agent.ToolResolve = oldResolve })
+	s.seedOrchestrationTools()
+	s.seedSessionTools()
+	s.initCredentials()
+	s.seedCredentialTools()
+	s.seedStageShareTool()
+	s.initReverse(t.TempDir())
+	s.seedReverseTools()
+	// 隧道工具需要 manager：假 chisel 只需要通过可读性校验 + sha256，不会被执行。
+	fake := filepath.Join(t.TempDir(), "chisel")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := tunnel.NewManager(tunnel.Options{
+		Store:      db.NewTunnelStore(pg),
+		Sessions:   s.sessReg,
+		ChiselPath: fake,
+		DataDir:    t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("构造隧道 manager 失败: %v", err)
+	}
+	s.tunnels = mgr
+	t.Cleanup(func() { s.tunnels = nil })
+	s.seedTunnelTools()
+	s.initC2()
+	t.Cleanup(func() {
+		if s.c2mgr != nil {
+			s.c2mgr.StopAll()
+		}
+	})
+	s.seedC2Tools()
+
+	// 2) 运行时真正注入的工具名。
+	callable := map[string]bool{}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		callable[sd.Key] = true
+	}
+	host, _ := s.hostTools()
+	for _, tl := range host {
+		callable[tl.Name()] = true
+	}
+	for _, tl := range traffic.SeedToolMetas() {
+		callable[tl.Name()] = true
+	}
+	// 3) 壳行登记清单（含按环境条件才登记的工具名）。
+	shellKeys := map[string]bool{}
+	for _, e := range autoToolCatalog {
+		shellKeys[e.key] = true
+	}
+	for _, e := range autoPyToolCatalog {
+		shellKeys[e.key] = true
+	}
+
+	groups := map[string][]string{
+		"exploit":   exploitAgentTools,
+		"cloud":     cloudAgentTools,
+		"avevasion": avevasionAgentTools,
+	}
+	for key, keys := range groups {
+		// 走真实的绑定入口：这一步就是 seedXxxAgent 里做的事。
+		if err := pg.AddAgentToToolBinding(key, keys); err != nil {
+			t.Fatalf("%s 绑定工具失败: %v", key, err)
+		}
+		for _, k := range keys {
+			// 3a) 名字本身必须真实存在。
+			if !callable[k] && !shellKeys[k] {
+				t.Errorf("%s 绑定了运行时并不存在的工具 %q（绑定被静默丢弃，调用时 unknown tool）", key, k)
+				continue
+			}
+			// 3b) 壳行只在二进制实装时才有行，缺二进制时绑定无对象是设计内行为。
+			var exists, bound bool
+			if err := pg.QueryRow(`SELECT true, agents ? $2 FROM tools WHERE key=$1`, k, key).Scan(&exists, &bound); err != nil {
+				if shellKeys[k] {
+					continue
+				}
+				t.Errorf("%s 绑定的工具 %q 在 tools 表里没有行 —— 绑定被静默丢弃", key, k)
+				continue
+			}
+			if !bound {
+				t.Errorf("%s 绑定工具 %q 后 agents 列里仍没有它 —— 绑定没落表", key, k)
+			}
+		}
 	}
 }
 

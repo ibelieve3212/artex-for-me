@@ -24,7 +24,7 @@ var avevasionAgentTools = []string{
 	"generate_webshell", "register_session", "session_exec", "session_read", "session_write", "session_recon",
 	"reverse_listen", "stage_share",
 	// 隧道（改造后的工具/样本要在目标侧跑，常与隧道配套）
-	"tunnel_deploy", "tunnel_list", "tunnel_probe", "tunnel_teardown", "vps_exec",
+	"tunnel_deploy", "tunnel_list", "tunnel_probe", "tunnel_teardown",
 	// 流量取证（看马的流量特征）与知识库
 	"traffic_search", "traffic_get", "traffic_blob", "kb_search", "kb_get", "kb_add",
 	// 武器库：工具免杀二开要有真工具做样本与对照
