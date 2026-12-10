@@ -1,0 +1,30 @@
+#!/bin/sh
+# chrome-guard —— 浏览器入口包装。playwright/MCP/python-playwright 的
+# executablePath 指到这里，就自动过闸门。
+#
+# 为什么要有这一层：闸门需要知道「真正要 exec 的二进制是哪个」，而
+# executablePath 只能填一个路径。把真二进制的解析放在这里，playwright 那边
+# 只认这一个稳定路径，CloakBrowser 版本目录变了也不用改配置。
+set -e
+
+# 1) CloakBrowser 补丁版 Chromium：取最新版本目录
+REAL=""
+for d in /root/.cloakbrowser/chromium-*/chrome /root/.cloakbrowser/*/chrome; do
+  [ -x "$d" ] && REAL="$d"
+done
+
+# 2) 退回落 Playwright 自带的 chromium
+if [ -z "$REAL" ]; then
+  for d in /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome \
+           /ms-playwright/chromium-*/chrome-linux*/chrome; do
+    [ -x "$d" ] && REAL="$d"
+  done
+fi
+
+if [ -z "$REAL" ]; then
+  echo "[chrome-guard] 找不到可用的浏览器二进制" >&2
+  echo "[chrome-guard] 找过: /root/.cloakbrowser/*/chrome, /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome" >&2
+  exit 127
+fi
+
+exec /app/tools/browser-guard/browser-guard run "$REAL" "$@"

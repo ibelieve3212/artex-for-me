@@ -38,6 +38,18 @@ COPY dist/${TARGETARCH}/artex /app/artex
 COPY start.sh /app/start.sh
 RUN chmod +x /app/artex /app/start.sh
 COPY skills/ /app/skills/
+# 共享浏览器闸门（browser-guard + broker.sh）。
+#
+# 为什么需要：Artex 里没有任何一处代码启动浏览器 —— 浏览器是 agent 用
+# playwright-cli / @playwright/mcp / python-playwright 自己拉起来的。并发下
+# 每个 agent 各拉一个 Chromium（主进程 + GPU + renderer，200~700MB），4 核
+# 3.9GB 的机器直接被 cgroup 打穿，现象是 exit_code=9 或
+# "GPU process isn't usable."，看起来像 Artex 崩了。
+#
+# 落 /app/tools（非 VOLUME），由 start.sh 在看护下起唯一一个 broker，
+# 所有 agent 只连不起（connect_over_cdp），各自 new_context 拿隔离。
+COPY tools/browser-guard/ /app/tools/browser-guard/
+RUN chmod +x /app/tools/browser-guard/browser-guard /app/tools/browser-guard/broker.sh /app/tools/browser-guard/chrome-guard
 # 隧道族二进制（chisel / suo5 + suo5 目标侧 payload）：由 CI 的 binaries job 交叉
 # 编译后随 dist/<arch>/tools 一起进镜像。
 #

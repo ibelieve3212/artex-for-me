@@ -6,6 +6,66 @@ allowed-tools: Bash(playwright-cli:*) Bash(npx:*) Bash(npm:*)
 
 # Browser Automation with playwright-cli
 
+## 硬约定：整个容器只有一个浏览器，**只连不起**
+
+容器里有一个常驻的共享浏览器（broker），planner、所有 worker、所有会话共用
+同一个 Chrome 进程，各自 `new_context()` 拿隔离的 cookie/storage。**不要自己
+launch 一个浏览器** —— 并发下 N 个 agent 各拉一个 Chromium 会把机器内存打穿，
+表现是 `exit_code=9` / `GPU process isn't usable.`，看着像 Artex 崩了。
+
+端点（先确认它在）：
+
+```bash
+EP=$(/app/tools/browser-guard/browser-guard cdp)   # 输出 http://127.0.0.1:9222
+```
+
+连上去用，任务结束**必须** `close()` 自己的 context（不关会被 gc 按 TTL 收走，
+但那是兜底，不是许可）：
+
+```python
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    browser = p.chromium.connect_over_cdp("http://127.0.0.1:9222")
+    ctx = browser.new_context()          # 隔离的 cookie/storage
+    page = ctx.new_page()
+    page.goto("https://target/")
+    ...
+    ctx.close()                          # 必须关：泄漏的页会一直吃内存
+    browser.close()                      # 只断开连接，不杀浏览器
+```
+
+Node 等价：
+
+```js
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9222');
+const ctx = await browser.newContext();
+// ... 用完
+await ctx.close();
+await browser.close();
+```
+
+`playwright-cli` 没有 `--cdp-endpoint` 这个参数（实测报 `Unknown option`），
+它只认配置文件里的 `browser.cdpEndpoint`。写一份配置，`open` 时用 `--config` 带上：
+
+```bash
+# 配置文件内容：{"browser":{"cdpEndpoint":"http://127.0.0.1:9222"}}
+CFG=/app/tools/browser-guard/cli.config.json
+playwright-cli --config "$CFG" open https://example.com
+playwright-cli snapshot          # 后续命令不带 --config
+playwright-cli close
+```
+
+已实测：这样打开后浏览器主进程数仍是 1（连的是共享 broker），不是自己新起一个。
+
+`@playwright/mcp` 用参数 `--cdp-endpoint http://127.0.0.1:9222`。
+
+只有在 broker 真的不在（`browser-guard cdp` 退出码 1）时，才允许自己起一个，
+并且必须走闸门（它会保证全局只有一个，抢不到会等）：
+
+```bash
+/app/tools/browser-guard/browser-guard run <chrome 路径> --headless=new ...
+```
+
 ## 浏览器优先级（本机硬约定：优先 CloakBrowser）
 
 本机装了 CloakBrowser 的补丁版 Chromium，**浏览器自动化一律优先用它**，不要用 Playwright 自带下载的 chromium：

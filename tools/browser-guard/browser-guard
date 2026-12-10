@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""browser-guard —— 浏览器并发闸门 + 泄漏回收。
+
+为什么需要它：Artex 里没有一处代码启动浏览器。浏览器是 agent 通过
+`playwright-cli` / `@playwright/mcp` / python playwright 直接用 Bash 拉起来的，
+所以「机器上同时只跑一个浏览器」这件事没有任何一层在管。一个 Chromium 不是
+一个进程：主进程 + zygote + GPU + N 个 renderer，常驻 200–700MB。N 个 worker
+各起一个，4 核 3.9GB 的机器就被 cgroup SIGKILL 打穿（上层看到的是
+`exit_code=9` 或 `GPU process isn't usable.`，很像 Artex 崩了）。
+
+闸门怎么做到「浏览器活着锁就活着」：
+  1. 打开槽位文件，flock(LOCK_EX|LOCK_NB) 拿到锁；
+  2. os.set_inheritable(fd, True) —— 这一步是关键。Python 的 open() 默认带
+     O_CLOEXEC，不显式改成可继承的话，exec 之后 fd 被关掉、锁立刻释放，
+     闸门等于没装（而且不会报错，只会静默失效）；
+  3. os.execv 换成真正的浏览器二进制。锁随 fd 一起被浏览器继承，
+     浏览器进程退出 → fd 关闭 → 锁释放。中间没有任何轮询窗口。
+
+用法：
+  browser-guard serve /path/to/chrome           # 起唯一的共享浏览器（CDP broker）
+  browser-guard cdp                             # 打印 CDP 端点，worker 用它 connect_over_cdp
+  browser-guard stop                            # 停掉 broker
+  browser-guard gc [--ttl 900] [--max-pages 8]  # 回收泄漏的 page（看护循环定时跑）
+  browser-guard run /path/to/chrome --headless ...   # 抢槽后 exec，抢不到就等/拒
+  browser-guard status                               # 看每个槽是忙还是空
+  browser-guard reap [--dry-run]                     # 杀掉孤儿 renderer 与超预算的浏览器组
+
+环境变量：
+  BROWSER_GUARD_MAX       槽位数，默认 1（4核3.9G 机器的现实上限）
+  BROWSER_GUARD_DIR       槽位目录，默认 /run/browser-guard
+  BROWSER_GUARD_WAIT      等空槽的秒数，默认 180；设 0 表示抢不到立刻失败
+  BROWSER_GUARD_AS_MB     给浏览器设 RLIMIT_AS（MB），默认 0 不限
+  BROWSER_GUARD_RSS_MB    reap 的内存预算，默认 1200
+  BROWSER_GUARD_PAGE_TTL  gc 关掉空闲页的秒数，默认 900
+  BROWSER_GUARD_MAX_PAGES gc 保留的页数上限，默认 8
+  BROWSER_GUARD_MIN_AGE   reap 只处理存活超过这么多秒的进程组，默认 20
+"""
+
+import errno
+import base64
+import fcntl
+import json
+import os
+import resource
+import signal
+import socket
+import struct
+import sys
+import time
+import urllib.request
+
+SLOT_DIR = os.environ.get("BROWSER_GUARD_DIR", "/run/browser-guard")
+MAX_SLOTS = int(os.environ.get("BROWSER_GUARD_MAX", "1"))
+WAIT_SEC = float(os.environ.get("BROWSER_GUARD_WAIT", "180"))
+AS_MB = int(os.environ.get("BROWSER_GUARD_AS_MB", "0"))
+RSS_MB = int(os.environ.get("BROWSER_GUARD_RSS_MB", "1200"))
+MIN_AGE = float(os.environ.get("BROWSER_GUARD_MIN_AGE", "20"))
+
+# 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
+# 「现在没空槽」，而不是「浏览器坏了」。
+EX_TEMPFAIL = 75
+
+BROWSER_NAMES = ("chrome", "chromium", "chromium-browser", "headless_shell", "firefox")
+
+
+def log(msg):
+    sys.stderr.write("[browser-guard] %s\n" % msg)
+    sys.stderr.flush()
+
+
+def slot_path(i):
+    return os.path.join(SLOT_DIR, "slot-%d.lock" % i)
+
+
+def ensure_dir():
+    os.makedirs(SLOT_DIR, exist_ok=True)
+
+
+def try_acquire(i):
+    """拿到锁就返回 fd（可继承），否则返回 None。"""
+    fd = os.open(slot_path(i), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise
+    # 必须在 exec 前显式打开继承，否则 CLOEXEC 会让锁在 exec 瞬间消失。
+    os.set_inheritable(fd, True)
+    return fd
+
+
+def cmd_run(argv):
+    if not argv:
+        log("run 需要真正的浏览器路径")
+        return 2
+    real, args = argv[0], argv[1:]
+    ensure_dir()
+    deadline = time.time() + WAIT_SEC
+    waited = False
+    while True:
+        for i in range(MAX_SLOTS):
+            fd = try_acquire(i)
+            if fd is not None:
+                try:
+                    os.ftruncate(fd, 0)
+                    os.write(fd, ("%d\n" % os.getpid()).encode())
+                except OSError:
+                    pass
+                log("slot %d/%d acquired (pid=%d)%s" % (i, MAX_SLOTS, os.getpid(),
+                                                        "，等了 %.1fs" % (time.time() - (deadline - WAIT_SEC)) if waited else ""))
+                if AS_MB > 0:
+                    lim = AS_MB * 1024 * 1024
+                    try:
+                        resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+                        log("RLIMIT_AS = %d MB" % AS_MB)
+                    except (ValueError, OSError) as e:
+                        log("设置 RLIMIT_AS 失败（继续）: %s" % e)
+                try:
+                    os.execv(real, [real] + args)
+                except OSError as e:
+                    log("exec %s 失败: %s" % (real, e))
+                    return 127
+        if time.time() >= deadline:
+            log("没有空槽（MAX=%d，等了 %.0fs）—— 现在有别的浏览器在跑，稍后重试或复用它"
+                % (MAX_SLOTS, WAIT_SEC))
+            return EX_TEMPFAIL
+        waited = True
+        time.sleep(0.5)
+
+
+def cmd_status(_argv):
+    ensure_dir()
+    busy = 0
+    print("BROWSER_GUARD_MAX=%d dir=%s" % (MAX_SLOTS, SLOT_DIR))
+    for i in range(MAX_SLOTS):
+        fd = os.open(slot_path(i), os.O_CREAT | os.O_RDWR, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            print("  slot-%d: free" % i)
+        except OSError:
+            busy += 1
+            try:
+                os.lseek(fd, 0, 0)
+                pid = os.read(fd, 32).decode().strip()
+            except OSError:
+                pid = "?"
+            print("  slot-%d: BUSY (pid=%s)" % (i, pid or "?"))
+        finally:
+            os.close(fd)
+    print("占用 %d/%d" % (busy, MAX_SLOTS))
+    return 0
+
+
+def scan_browsers():
+    """返回 {pgid: {pids:[], rss_kb:int, start:float}}，只认浏览器名字。"""
+    groups = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmdline = f.read().split(b"\0")
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                stat = f.read().decode("utf-8", "replace")
+            with open("/proc/%d/status" % pid, "rb") as f:
+                status = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        # stat: pid (comm) state ppid pgrp ...
+        rp = stat.rfind(")")
+        fields = stat[rp + 2:].split()
+        if len(fields) < 3:
+            continue
+        pgid = int(fields[2])
+        argv0 = os.path.basename(cmdline[0].decode("utf-8", "replace")) if cmdline and cmdline[0] else ""
+        exe = ""
+        try:
+            exe = os.path.basename(os.readlink("/proc/%d/exe" % pid))
+        except OSError:
+            pass
+        if argv0 not in BROWSER_NAMES and exe not in BROWSER_NAMES:
+            continue
+        rss = 0
+        for line in status.splitlines():
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1])
+                break
+        # 进程组起始时间用 /proc/pid 的创建时间近似：ctime 不可得，用 jiffies 里的 starttime
+        start_jiffies = int(fields[19]) if len(fields) > 19 else 0
+        g = groups.setdefault(pgid, {"pids": [], "rss_kb": 0, "start": start_jiffies})
+        g["pids"].append(pid)
+        g["rss_kb"] += rss
+        g["start"] = min(g["start"], start_jiffies)
+    return groups
+
+
+def cdp_alive(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/json/version" % port, timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def cmd_serve(argv):
+    """起唯一的浏览器 broker（共享进程模式）。
+
+    为什么是 broker 而不是「每个 worker 起一个」：一个 Chrome 进程 + N 个
+    BrowserContext 才是隔离的正确层级 —— cookie/storage 按 context 隔离，
+    内存却只有一份。worker 侧用 connect_over_cdp() 连上来、自己 new_context()。
+    """
+    port = int(os.environ.get("BROWSER_GUARD_PORT", "9222"))
+    if cdp_alive(port):
+        log("端口 %d 上已有 broker 在跑，不重复启动" % port)
+        return 0
+    real = argv[0] if argv else os.environ.get("BROWSER_GUARD_BIN", "")
+    if not real or not os.path.exists(real):
+        log("serve 需要一个存在的浏览器路径（或设 BROWSER_GUARD_BIN）")
+        return 2
+    ensure_dir()
+    profile = os.environ.get("BROWSER_GUARD_PROFILE", os.path.join(SLOT_DIR, "profile"))
+    os.makedirs(profile, exist_ok=True)
+    fd = None
+    deadline = time.time() + WAIT_SEC
+    while fd is None:
+        fd = try_acquire(0)
+        if fd is None:
+            if cdp_alive(port):
+                log("另一个 broker 已在 %d 就绪" % port)
+                return 0
+            if time.time() >= deadline:
+                log("槽位被占但 %d 无响应 —— 可能正在启动，稍后重试" % port)
+                return EX_TEMPFAIL
+            time.sleep(0.5)
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode())
+    except OSError:
+        pass
+    args = [
+        real,
+        "--headless=new",
+        "--remote-debugging-port=%d" % port,
+        "--remote-debugging-address=127.0.0.1",
+        "--user-data-dir=%s" % profile,
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-dev-shm-usage",
+        # 渲染进程限 1：一个页面炸掉不至于把整机内存拖垮
+        "--renderer-process-limit=1",
+        "--js-flags=--max-old-space-size=512",
+        "--no-sandbox",
+        "about:blank",
+    ] + argv[1:]
+    # 独立会话/进程组：broker 由 start.sh 或测试脚本在后台拉起，默认与父 shell
+    # 同组。那样 stop/reap 的 killpg 会把父 shell（甚至 artex 本体）一起杀掉 ——
+    # 曾经把测试脚本自己打死，日志断在最后一步。setsid 之后 pgid == 浏览器 pid，
+    # killpg 只会命中浏览器那棵树。已经自己是组长时 setsid 会报 EPERM，忽略即可。
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    log("broker 启动: %s (port=%d, profile=%s, pgid=%d)" % (real, port, profile, os.getpid()))
+    try:
+        os.execv(real, args)
+    except OSError as e:
+        log("exec 失败: %s" % e)
+        return 127
+
+
+def cmd_cdp(_argv):
+    port = int(os.environ.get("BROWSER_GUARD_PORT", "9222"))
+    if not cdp_alive(port):
+        sys.stderr.write("[browser-guard] broker 未就绪（port=%d）\n" % port)
+        return 1
+    print("http://127.0.0.1:%d" % port)
+    return 0
+
+
+def _http_json(url, method="GET"):
+    req = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        body = r.read().decode("utf-8", "replace")
+    return json.loads(body) if body.strip().startswith(("{", "[")) else body
+
+
+class _WS(object):
+    """最小 CDP WebSocket 客户端（只用标准库）。
+
+    为什么必须有它：`/json/list` 只列**默认浏览器上下文**的 target。
+    agent 用 connect_over_cdp() 之后自己 newContext()，那些页全在
+    incognito 上下文里，`/json/list` 一条都看不见 —— 于是 gc 看着
+    「page 1 个，无需回收」，实际已经漏了 6 个。这个盲区会让回收机制
+    静默失效，比不写回收更坏。走 browser 级 WebSocket 的
+    Target.getTargets 才能看到全部上下文。
+    """
+
+    def __init__(self, url, timeout=5):
+        if not url.startswith("ws://"):
+            raise RuntimeError("只支持 ws:// 端点: %s" % url)
+        rest = url[len("ws://"):]
+        hostport, path = rest.split("/", 1)
+        host, _, port = hostport.partition(":")
+        self.sock = socket.create_connection((host, int(port or 80)), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n") % (path, hostport, key)
+        self.sock.sendall(req.encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("ws 握手失败：连接被关")
+            self.buf += chunk
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError("ws 握手失败: %s" % head.split(b"\r\n")[0].decode("utf-8", "replace"))
+        self.next_id = 0
+
+    def _rd(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("ws 连接已关闭")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, obj):
+        data = json.dumps(obj).encode()
+        mask = os.urandom(4)
+        n = len(data)
+        hdr = b"\x81"
+        if n < 126:
+            hdr += bytes([0x80 | n])
+        elif n < 65536:
+            hdr += bytes([0x80 | 126]) + struct.pack(">H", n)
+        else:
+            hdr += bytes([0x80 | 127]) + struct.pack(">Q", n)
+        self.sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self):
+        h = self._rd(2)
+        op = h[0] & 0x0F
+        n = h[1] & 0x7F
+        if n == 126:
+            n = struct.unpack(">H", self._rd(2))[0]
+        elif n == 127:
+            n = struct.unpack(">Q", self._rd(8))[0]
+        payload = self._rd(n)
+        if op == 0x8:
+            raise RuntimeError("ws 被服务端关闭")
+        return json.loads(payload.decode("utf-8", "replace"))
+
+    def call(self, method, params=None):
+        self.next_id += 1
+        mid = self.next_id
+        self.send({"id": mid, "method": method, "params": params or {}})
+        while True:
+            msg = self.recv()
+            if msg.get("id") == mid:
+                if "error" in msg:
+                    raise RuntimeError(msg["error"].get("message", "CDP error"))
+                return msg.get("result", {})
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _all_page_targets(port):
+    """拿到**所有上下文**里的 page target（含 incognito）。"""
+    ver = _http_json("http://127.0.0.1:%d/json/version" % port)
+    ws = _WS(ver["webSocketDebuggerUrl"])
+    try:
+        res = ws.call("Target.getTargets")
+        out = []
+        for ti in res.get("targetInfos", []):
+            if ti.get("type") != "page":
+                continue
+            out.append({"id": ti["targetId"], "url": ti.get("url", ""),
+                        "title": ti.get("title", ""), "browserContextId": ti.get("browserContextId", "")})
+        return ws, out
+    except Exception:
+        ws.close()
+        raise
+
+
+def broker_pgid(port):
+    """找到监听本端口的浏览器主进程的进程组。
+
+    为什么需要：容器里可能有历史上残留的浏览器树（agent 硬杀、上一轮测试没清）。
+    如果 gc 把所有 chrome 的 RSS 加在一起算预算，一启动就判定「超预算」而乱关页；
+    实际上那些残留跟本 broker 无关。只算自己这棵树才是对的。
+    """
+    marker = "--remote-debugging-port=%d" % port
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % name, "rb") as f:
+                cl = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if marker in cl and "--type=" not in cl:
+            try:
+                return os.getpgid(int(name))
+            except OSError:
+                return None
+    return None
+
+
+def cmd_gc(argv):
+    """回收泄漏的 page / target。
+
+    为什么单进程还要回收：共享浏览器后进程数恒定，泄漏改从 page 侧发生 ——
+    agent 忘了 close()、任务超时被杀、context 没释放，每个泄漏页都是一个
+    renderer（几十到几百 MB）。进程数不变、RSS 一路涨，比多进程更难发现。
+
+    计时用「首次发现时间」而不是 CDP 给的创建时间（/json/list 不提供）：
+    每次 gc 把看到的 target 记进状态文件，没见过的从这次开始计时。
+    broker 重启后状态清零，代价只是重新计时，不影响正确性。
+
+    策略（按顺序）：
+      1. 超过 --ttl 秒的 page 关掉（默认 900；0 = 立刻关所有陈旧页，负数 = 关闭该规则）
+      2. 页面数超过 --max-pages 时，从最老的开始关（默认 8）
+      3. 浏览器进程树 RSS 超预算时继续关最老的，直到回到预算内
+    """
+    port = int(os.environ.get("BROWSER_GUARD_PORT", "9222"))
+    ttl = int(os.environ.get("BROWSER_GUARD_PAGE_TTL", "900"))
+    max_pages = int(os.environ.get("BROWSER_GUARD_MAX_PAGES", "8"))
+    dry = "--dry-run" in argv
+    for i, a in enumerate(argv):
+        if a == "--ttl" and i + 1 < len(argv):
+            ttl = int(argv[i + 1])
+        if a == "--max-pages" and i + 1 < len(argv):
+            max_pages = int(argv[i + 1])
+
+    try:
+        ws, pages = _all_page_targets(port)
+    except Exception as e:
+        log("拿不到 target 列表（broker 没跑？）: %s" % e)
+        return 1
+    # 每个页属于哪个上下文：用来在报告里区分「默认」与「agent 自己开的」
+    for t in pages:
+        t["incognito"] = bool(t.get("browserContextId"))
+    ensure_dir()
+    state_path = os.path.join(SLOT_DIR, "gc-state.json")
+    try:
+        with open(state_path) as f:
+            seen = json.load(f)
+    except Exception:
+        seen = {}
+
+    now = time.time()
+    live_ids = set(t["id"] for t in pages)
+    seen = {k: v for k, v in seen.items() if k in live_ids}
+    for t in pages:
+        seen.setdefault(t["id"], now)
+
+    pages.sort(key=lambda t: seen[t["id"]])  # 老的在前
+    victims = []
+    for t in pages:
+        age = now - seen[t["id"]]
+        if ttl >= 0 and age > ttl:
+            victims.append((t, "超过 TTL %ds（已活 %.0fs）" % (ttl, age)))
+    dead = set(v[0]["id"] for v in victims)
+    kept = [t for t in pages if t["id"] not in dead]
+    while max_pages > 0 and len(kept) > max_pages:
+        t = kept.pop(0)
+        victims.append((t, "页面数超上限 %d" % max_pages))
+
+    groups = scan_browsers()
+    # 只算本 broker 的进程组；没有（已崩）才退回全部
+    pg = broker_pgid(port)
+    if pg is not None and pg in groups:
+        total_mb = groups[pg]["rss_kb"] / 1024.0
+    else:
+        total_mb = sum(g["rss_kb"] for g in groups.values()) / 1024.0
+    while kept and total_mb > RSS_MB:
+        t = kept.pop(0)
+        victims.append((t, "浏览器 RSS %.0fMB 超预算 %dMB" % (total_mb, RSS_MB)))
+        total_mb -= 60  # 估算：关一页大约回收几十 MB，靠下一轮 gc 收敛
+
+    print("page %d 个，浏览器 RSS %.0fMB，TTL=%ds max-pages=%d" % (len(pages), total_mb, ttl, max_pages))
+    if not victims:
+        print("无需回收")
+    for t, why in victims:
+        print("  %s page %s ctx=%s %r —— %s" % ("将关" if dry else "关", t["id"][:8],
+                                                (t.get("browserContextId") or "default")[:8],
+                                                (t.get("url") or "")[:60], why))
+        if dry:
+            continue
+        try:
+            ws.call("Target.closeTarget", {"targetId": t["id"]})
+            seen.pop(t["id"], None)
+        except Exception as e:
+            print("    关闭失败: %s" % e)
+    try:
+        ws.close()
+    except Exception:
+        pass
+
+    try:
+        with open(state_path, "w") as f:
+            json.dump(seen, f)
+    except OSError as e:
+        log("状态文件写入失败: %s" % e)
+    return 0
+
+
+def cmd_stop(_argv):
+    """停掉 broker：杀掉占着 slot-0 的进程组。"""
+    ensure_dir()
+    fd = os.open(slot_path(0), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        print("没有在跑的 broker")
+        return 0
+    except OSError:
+        os.lseek(fd, 0, 0)
+        pid = int((os.read(fd, 32) or b"0").decode().strip() or 0)
+        os.close(fd)
+        if not pid:
+            print("slot-0 被占但读不到 pid")
+            return 1
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+            print("已向 pid=%d 的进程组发 SIGTERM" % pid)
+        except OSError as e:
+            print("停止失败: %s" % e)
+            return 1
+        return 0
+
+
+def cmd_reap(argv):
+    dry = "--dry-run" in argv
+    groups = scan_browsers()
+    if not groups:
+        print("没有浏览器进程")
+        return 0
+    # 用 /proc/uptime 把 starttime(jiffies) 换算成「存活了多少秒」
+    try:
+        with open("/proc/uptime") as f:
+            uptime = float(f.read().split()[0])
+    except OSError:
+        uptime = 0.0
+    hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    rows = []
+    for pgid, g in groups.items():
+        age = uptime - (g["start"] / hz) if uptime else 0.0
+        rows.append((age, pgid, g["rss_kb"], g["pids"]))
+    rows.sort(reverse=True)  # 老的在前、新起的在后：超出的要从最新开始杀
+
+    total_mb = sum(r[2] for r in rows) / 1024.0
+    print("浏览器进程组 %d 个，合计 RSS %.0f MB（预算 %d MB，MAX_SLOTS=%d）"
+          % (len(rows), total_mb, RSS_MB, MAX_SLOTS))
+    for age, pgid, rss, pids in rows:
+        print("  pgid=%d  存活 %.0fs  RSS %.0fMB  进程数 %d" % (pgid, age, rss / 1024.0, len(pids)))
+
+    victims = []
+    # 规则 1：超过槽位数的，从最新的开始杀。
+    if len(rows) > MAX_SLOTS:
+        victims.extend(rows[MAX_SLOTS:])
+    # 规则 2：总 RSS 超预算，从最新的开始杀到不超。
+    kept = [r for r in rows if r not in victims]
+    while sum(r[2] for r in kept) / 1024.0 > RSS_MB and kept:
+        victims.append(kept.pop())
+    if not victims:
+        print("无需回收")
+        return 0
+    for age, pgid, rss, pids in victims:
+        if age < MIN_AGE:
+            print("  跳过 pgid=%d（只活了 %.0fs < %.0fs，可能正在启动）" % (pgid, age, MIN_AGE))
+            continue
+        print("  %s pgid=%d（RSS %.0fMB，%d 个进程）"
+              % ("将杀" if dry else "杀", pgid, rss / 1024.0, len(pids)))
+        if dry:
+            continue
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError as e:
+            print("    killpg 失败: %s" % e)
+    return 0
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(__doc__)
+        return 2
+    sub, rest = sys.argv[1], sys.argv[2:]
+    if sub == "run":
+        return cmd_run(rest)
+    if sub == "status":
+        return cmd_status(rest)
+    if sub == "reap":
+        return cmd_reap(rest)
+    if sub == "serve":
+        return cmd_serve(rest)
+    if sub == "cdp":
+        return cmd_cdp(rest)
+    if sub == "stop":
+        return cmd_stop(rest)
+    if sub == "gc":
+        return cmd_gc(rest)
+    print("未知子命令: %s" % sub)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

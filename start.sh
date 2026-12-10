@@ -27,7 +27,20 @@ RESTART_CODE=75
 MAX_DELAY=60
 
 child=0
+broker=0
 stopping=0
+
+# 共享浏览器看护进程（容器级单实例）。
+#
+# 必须在 artex 之前起：agent 是并发的，第一个发现「没有浏览器」的会自己拉一个，
+# 第二个也会 —— 结果又是 N 个 Chrome 抢内存。由这里起一次、agent 只连不起，
+# 竞态就没了。整个容器（planner / 所有 worker / 所有技能）共用同一个 CDP 端点。
+# 没有这个脚本（比如非容器部署）就跳过，行为与以前一致。
+BROKER=./tools/browser-guard/broker.sh
+if [ -x "$BROKER" ]; then
+	"$BROKER" &
+	broker=$!
+fi
 
 # 转发停止信号给 artex 本体。
 #
@@ -38,6 +51,10 @@ forward() {
 	stopping=1
 	if [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
+	fi
+	# 浏览器也要跟着走：它是本脚本的孙子进程，收不到 docker stop 的信号。
+	if [ "$broker" -ne 0 ]; then
+		kill -TERM "$broker" 2>/dev/null || true
 	fi
 }
 trap forward INT TERM
@@ -59,6 +76,7 @@ while :; do
 
 	if [ "$stopping" -eq 1 ]; then
 		echo "[artex] 已停止"
+		[ "$broker" -ne 0 ] && wait "$broker" 2>/dev/null
 		exit 0
 	fi
 
