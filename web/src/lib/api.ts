@@ -1381,7 +1381,7 @@ export const api = {
   autoAllowStatus: () =>
     get<{ enabled: boolean; expires_at: number; remaining_seconds: number }>("/guard/auto-allow"),
   setAutoAllow: (enabled: boolean, hours: number) =>
-    post<{ enabled: boolean; expires_at: number; remaining_seconds: number }>("/guard/auto-allow", {
+    put<{ enabled: boolean; expires_at: number; remaining_seconds: number }>("/guard/auto-allow", {
       enabled,
       hours,
     }),
