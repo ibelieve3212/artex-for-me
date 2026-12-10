@@ -94,22 +94,40 @@ func (s *Server) autoBindLocalTools() {
 	pg := s.m.pg
 
 	root := deployRoot()
+	exeDir := exeDirAuto()
 
-	// 程序数据目录下的 tools（tunnel 等按此约定查找）
-	toolsDir := filepath.Join(s.m.dir, "tools")
-	if !dirExists(toolsDir) {
-		// 兼容整机搬迁布局：<root>/data/tools
-		toolsDir = filepath.Join(root, "data", "tools")
+	// 工具可能出现的目录（按优先级）：
+	//   1. <dataDir>/tools          —— 程序数据目录（安装脚本/tunnel 的约定）
+	//   2. <root>/data/tools        —— 整机搬迁布局
+	//   3. <exeDir>/tools           —— 容器布局：Dockerfile 把 chisel/suo5 放进 /app/tools，
+	//      而 /app 恰好叫 "app"，deployRoot() 会把它当成 <root>/app 退回 "/"，
+	//      于是前两条都指向 /data/tools，容器里一个工具都登记不上（实测 shell 行 = 0）。
+	toolDirs := []string{
+		filepath.Join(s.m.dir, "tools"),
+		filepath.Join(root, "data", "tools"),
+		filepath.Join(exeDir, "tools"),
 	}
-	kitDir := filepath.Join(root, "redteam", "toolkit")
-	hasTools := dirExists(toolsDir)
-	hasKit := dirExists(kitDir)
-	if !hasTools && !hasKit {
+	toolDirs = uniqueExistingDirs(toolDirs)
+	// 工具箱可能出现的根（redteam/toolkit 挂在部署根下）。
+	rootDirs := uniqueExistingDirs([]string{root, exeDir})
+	kitDirs := make([]string, 0, len(rootDirs))
+	for _, r := range rootDirs {
+		kitDirs = append(kitDirs, filepath.Join(r, "redteam", "toolkit"))
+	}
+	kitDirs = uniqueExistingDirs(kitDirs)
+	if len(toolDirs) == 0 && len(kitDirs) == 0 {
 		return
 	}
 
-	pyAbs := filepath.Join(toolsDir, "python313", "python.exe")
-	hasPy := fileExistsAuto(pyAbs)
+	pyAbs := ""
+	hasPy := false
+	for _, d := range toolDirs {
+		p := filepath.Join(d, "python313", "python.exe")
+		if fileExistsAuto(p) {
+			pyAbs, hasPy = p, true
+			break
+		}
+	}
 	// 包内没带 python313 时回退系统 Python（Linux/mac 分发包就是这个情况）。
 	// 以前这块整段跳过，导致买家 apt/pip 装好的 sqlmap、impacket、nxc
 	// 一个都登记不上 —— agent 永远不知道有这些工具，只能用降级方案。
@@ -176,11 +194,19 @@ func (s *Server) autoBindLocalTools() {
 		}
 	}
 
+	// 显式配置优先：容器里 chisel/suo5 走 ARTEX_*_PATH（与 tunnel 子系统同一口径），
+	// 目录扫描找不到时以它为准。
+	envPath := map[string]string{
+		"chisel": strings.TrimSpace(os.Getenv("ARTEX_CHISEL_PATH")),
+		"suo5":   strings.TrimSpace(os.Getenv("ARTEX_SUO5_PATH")),
+	}
+
 	bound := 0
 	for _, t := range catalog {
-		base := root
+		// 按优先级在候选目录里找（tools 类相对 toolsDir 们，其余相对部署根们）。
+		bases := rootDirs
 		if t.inTools {
-			base = toolsDir
+			bases = toolDirs
 		}
 		// rel 现在不带可执行扩展名（catalog 里写 nuclei，而不是 nuclei.exe），
 		// 因为 macOS/Linux 的二进制没有后缀。这里按平台补候选：
@@ -189,29 +215,28 @@ func (s *Server) autoBindLocalTools() {
 		// PATH 探测到的工具（exec.LookPath）给的是绝对路径，不能再拼 base，
 		// 否则会变成 <root>/usr/bin/sqlmap 这种不存在的组合。
 		var abs string
-		if strings.HasPrefix(relSlash, "/") || (len(relSlash) > 1 && relSlash[1] == ':') {
+		if p := envPath[t.key]; p != "" && fileExistsAuto(p) {
+			abs = p
+		} else if strings.HasPrefix(relSlash, "/") || (len(relSlash) > 1 && relSlash[1] == ':') {
 			abs = filepath.FromSlash(relSlash)
 		} else {
-			abs = filepath.Join(base, filepath.FromSlash(relSlash))
-		}
-		if !t.isDir {
-			var cands []string
-			if runtime.GOOS == "windows" {
-				cands = []string{abs + ".exe", abs}
-			} else {
-				cands = []string{abs, abs + ".exe"}
-			}
-			found := ""
-			for _, c := range cands {
-				if fileExistsAuto(c) {
-					found = c
+			for _, base := range bases {
+				cand := filepath.Join(base, filepath.FromSlash(relSlash))
+				if hit := resolveAutoPath(cand, t.isDir); hit != "" {
+					abs = hit
 					break
 				}
 			}
-			if found == "" {
+			if abs == "" {
 				continue
 			}
-			abs = found
+		}
+		if !t.isDir {
+			if hit := resolveAutoPath(abs, false); hit != "" {
+				abs = hit
+			} else {
+				continue
+			}
 		} else if !dirExists(abs) {
 			continue
 		}
@@ -255,6 +280,53 @@ func (s *Server) autoBindLocalTools() {
 	if bound > 0 {
 		log.Printf("[autobind] 已登记 %d 个随包工具（部署根 %s）", bound, root)
 	}
+}
+
+// resolveAutoPath 按平台补齐可执行扩展名后返回命中的路径；目录则直接判断存在性。
+// 返回空串表示没找到。
+func resolveAutoPath(base string, isDir bool) string {
+	if isDir {
+		if dirExists(base) {
+			return base
+		}
+		return ""
+	}
+	var cands []string
+	if runtime.GOOS == "windows" {
+		cands = []string{base + ".exe", base}
+	} else {
+		cands = []string{base, base + ".exe"}
+	}
+	for _, c := range cands {
+		if fileExistsAuto(c) {
+			return c
+		}
+	}
+	return ""
+}
+
+// uniqueExistingDirs 去掉空串和不存在的目录，并保序去重。
+func uniqueExistingDirs(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, d := range in {
+		d = strings.TrimSpace(d)
+		if d == "" || seen[d] || !dirExists(d) {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out
+}
+
+// exeDirAuto 返回可执行文件所在目录（容器里就是 /app）。
+func exeDirAuto() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(exe)
 }
 
 // deployRoot 返回部署根目录。
