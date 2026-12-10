@@ -82,6 +82,14 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 		}
 		buf[i] = keyChars[n.Int64()]
 	}
+	// keyDir 可能是一个还不存在的挂载点子目录（例如 ARTEX_KEY_DIR=/app/data/keys
+	// 而卷里没有预建 keys/）。不建目录的话首启动直接死在
+	// "write jwt key: open .../jwt.key: no such file or directory"，
+	// 表现为 start.sh 无限重启、/api/health 永远不健康 —— 2026-12 的部署就是
+	// 这么卡住的。目录权限 0700：签名密钥不能被同容器里的低权限进程读到。
+	if err := os.MkdirAll(keyDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create key dir %s: %w", keyDir, err)
+	}
 	if err := os.WriteFile(path, buf, 0600); err != nil {
 		return nil, fmt.Errorf("write jwt key: %w", err)
 	}
