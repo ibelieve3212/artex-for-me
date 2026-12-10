@@ -1377,6 +1377,15 @@ export const api = {
   toggleInterceptRule: (id: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, { enabled }),
 
+  // ---- 一键放行（限时自动批准 ask 审批；deny 不豁免）----
+  autoAllowStatus: () =>
+    get<{ enabled: boolean; expires_at: number; remaining_seconds: number }>("/guard/auto-allow"),
+  setAutoAllow: (enabled: boolean, hours: number) =>
+    post<{ enabled: boolean; expires_at: number; remaining_seconds: number }>("/guard/auto-allow", {
+      enabled,
+      hours,
+    }),
+
   // ---- asset intercept rules（资产拦截：全局黑名单） ----
   assetInterceptRules: () => get<{ rules: AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
   createAssetInterceptRule: (rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>

@@ -457,6 +457,13 @@ export default function InterceptPage() {
   const [scopeSaving, setScopeSaving]   = React.useState(false);
   const [scopeTools, setScopeTools]     = React.useState<string[]>([]); // 页头信息条:当前进入拦截的工具
 
+  // ---- 一键放行（限时自动批准 ask；deny 不豁免）----
+  const [autoAllow, setAutoAllow] = React.useState<{ enabled: boolean; remaining_seconds: number }>({
+    enabled: false,
+    remaining_seconds: 0,
+  });
+  const [autoAllowSaving, setAutoAllowSaving] = React.useState(false);
+
   // ---- data ----
 
   const loadScope = React.useCallback(async () => {
@@ -479,7 +486,33 @@ export default function InterceptPage() {
     }
   }, []);
 
-  React.useEffect(() => { load(); loadScope(); }, [load, loadScope]);
+  // 一键放行状态：只读一次，之后本地倒计时；到期由服务端惰性关闭，这里同步一次。
+  const loadAutoAllow = React.useCallback(async () => {
+    try {
+      const s = await api.autoAllowStatus();
+      setAutoAllow({ enabled: s.enabled, remaining_seconds: s.remaining_seconds });
+    } catch {
+      // 非关键：读不到就不显示倒计时
+    }
+  }, []);
+
+  const toggleAutoAllow = React.useCallback(
+    async (enabled: boolean) => {
+      setAutoAllowSaving(true);
+      try {
+        const s = await api.setAutoAllow(enabled, enabled ? 4 : 0);
+        setAutoAllow({ enabled: s.enabled, remaining_seconds: s.remaining_seconds });
+        toast.success(enabled ? "已开启一键放行（4 小时）" : "已恢复人工审批");
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "设置一键放行失败");
+      } finally {
+        setAutoAllowSaving(false);
+      }
+    },
+    [],
+  );
+
+  React.useEffect(() => { load(); loadScope(); loadAutoAllow(); }, [load, loadScope, loadAutoAllow]);
 
   React.useEffect(() => {
     if (form.match_type !== "regex" || !form.pattern) { setRegexErr(""); setRegexWarn(false); return; }
@@ -648,6 +681,37 @@ export default function InterceptPage() {
         >
           <ListFilterIcon className="h-4 w-4" />
           调整范围
+        </Button>
+      </div>
+
+      {/* ---- 一键放行：限时自动批准 ask 审批（deny 规则不豁免）---- */}
+      <div
+        className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
+          autoAllow.enabled
+            ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20"
+            : "bg-muted/40"
+        }`}
+      >
+        <div className="flex min-w-0 items-center gap-2 text-sm">
+          <ShieldAlertIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
+          <span className="shrink-0 font-medium">一键放行</span>
+          {autoAllow.enabled ? (
+            <span className="text-amber-700 dark:text-amber-500">
+              已开启 — ask 审批自动放行，约 {Math.ceil(autoAllow.remaining_seconds / 3600)} 小时后自动恢复
+              （deny 规则仍然拦截）
+            </span>
+          ) : (
+            <span className="text-muted-foreground">关闭 — 需要人工审批</span>
+          )}
+        </div>
+        <Button
+          variant={autoAllow.enabled ? "destructive" : "outline"}
+          size="sm"
+          className="shrink-0"
+          disabled={autoAllowSaving}
+          onClick={() => toggleAutoAllow(!autoAllow.enabled)}
+        >
+          {autoAllowSaving ? "处理中…" : autoAllow.enabled ? "恢复人工审批" : "开启 4 小时"}
         </Button>
       </div>
 
