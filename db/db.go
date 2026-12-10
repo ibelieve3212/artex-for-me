@@ -406,24 +406,24 @@ var builtinSkillVisibility = map[string][]string{
 	"shodan-recon":      {"worker", "pentest"},
 
 	// ── 红队技能包：exploit ──
-	"credential-attack": {"worker", "pentest"},
-	"unauth-exploit":    {"worker", "pentest"},
-	"shell-handler":     {"worker", "pentest"},
+	"credential-attack": {"worker", "pentest", "exploit", "cloud"},
+	"unauth-exploit":    {"worker", "pentest", "exploit"},
+	"shell-handler":     {"worker", "pentest", "exploit", "avevasion"},
 	"vps-reverse-shell": {"worker", "pentest"},
-	"webshell-toolkit":  {"worker", "pentest"},
-	"memshell-fallback": {"worker", "pentest"},
-	"c2-supershell":     {"worker", "pentest"},
-	"db-utilization":    {"worker", "pentest"},
+	"webshell-toolkit":  {"worker", "pentest", "exploit", "avevasion"},
+	"memshell-fallback": {"exploit", "avevasion"},
+	"c2-supershell":     {"exploit", "avevasion"},
+	"db-utilization":    {"worker", "pentest", "exploit"},
 
 	// ── 红队技能包：internal（内网渗透/隧道）──
-	"lateral-movement": {"worker", "pentest"},
+	"lateral-movement": {"worker", "pentest", "exploit", "cloud"},
 	"chisel-tunnel":    {"worker", "pentest"},
 	"frp-tunnel":       {"worker", "pentest"},
 	"fscan-intranet":   {"worker", "pentest"},
 	"gogo-scan":        {"worker", "pentest"},
 	"suo5-tunnel":      {"worker", "pentest"},
-	"tunnel-selection": {"worker", "pentest"},
-	"infra-pivot":      {"worker", "pentest"},
+	"tunnel-selection": {"worker", "pentest", "exploit", "cloud"},
+	"infra-pivot":      {"worker", "pentest", "exploit", "cloud"},
 
 	// ── 攻击链决策索引（chains-*，全部 8 个）──
 	"chains-recon": {"worker", "pentest", "planner"},
@@ -431,15 +431,15 @@ var builtinSkillVisibility = map[string][]string{
 	"chains-priv":  {"worker", "pentest", "verifier"},
 	"chains-app":   {"worker", "pentest"},
 	"chains-rev":   {"worker", "pentest"},
-	"chains-ad":    {"worker", "pentest"},
+	"chains-ad":    {"worker", "pentest", "exploit"},
 	"chains-meta":  {"worker", "pentest", "planner"},
-	"chains-pivot": {"worker", "pentest"},
+	"chains-pivot": {"worker", "pentest", "exploit"},
 
 	// ── 红队技能包：plan / 专项 / 浏览器 / 收尾 ──
 	"redteam-setup":        {"planner", "worker", "pentest"},
-	"cloud-security":       {"worker", "pentest"},
-	"code-audit":           {"worker", "pentest"},
-	"payout-flow-analysis": {"worker", "pentest"},
+	"cloud-security":       {"cloud"},
+	"code-audit":           {"worker", "pentest"}, // 代码审计员已下线，方法论归执行面
+	"payout-flow-analysis": {"worker", "pentest"}, // payout_analyst 已下线
 	"playwright-cli":       {"worker", "pentest", "verifier", "retester"},
 	"kb-finding-merge":     {"mainagent", "pentest", "reporter"},
 

@@ -512,6 +512,12 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
 	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
 	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
+	// 「漏洞利用」agent：提示词 + 利用链工具绑定 + finding 触发器(一次性)
+	// 「云安全接管」agent：提示词 + 云路径工具绑定 + 凭据落库触发器(一次性)
+	// 「免杀」agent：提示词 + 载荷改造工具绑定 + 生成 webshell 触发器(一次性)
+	s.seedExploitAgent()
+	s.seedCloudAgent()
+	s.seedAVEvasionAgent()
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置

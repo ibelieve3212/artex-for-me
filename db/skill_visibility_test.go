@@ -30,16 +30,19 @@ func TestBuiltinSkillVisibilityMatchesDisk(t *testing.T) {
 
 	// 本仓真实存在的 agent key 集合（worker.intranet 是提示词变体，不允许绑技能）
 	validAgents := map[string]bool{
-		"goals":      true,
-		"planner":    true,
-		"mainagent":  true,
-		"worker":     true,
-		"auto":       true,
-		"pentest":    true,
-		"reporter":   true,
-		"kb_curator": true,
-		"retester":   true,
-		"verifier":   true,
+		"goals":       true,
+		"planner":     true,
+		"mainagent":   true,
+		"worker":      true,
+		"auto":        true,
+		"pentest":     true,
+		"reporter":    true,
+		"kb_curator":  true,
+		"retester":    true,
+		"verifier":    true,
+		"exploit":     true,
+		"cloud":       true,
+		"avevasion":   true,
 	}
 
 	if len(builtinSkillVisibility) < 40 {
