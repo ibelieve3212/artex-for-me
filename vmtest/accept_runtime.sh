@@ -55,7 +55,9 @@ echo " B. /api/settings 回显"
 echo "=============================================="
 TOK=$(curl -s -m 10 -X POST "$BASE/api/auth/login" -H 'Content-Type: application/json' \
   -d "{\"username\":\"$USERNAME\",\"password\":\"$PASSWORD\"}" | jsonget token)
-if [ -z "$TOK" ]; then bad "登录失败，拿不到 token"; echo; echo "中止：后续用例都需要登录"; exit 1; fi
+# jsonget 在没有 token 键时会把字面量 None 打出来（4 个字符），曾被当成"登录成功"，
+# 后面所有需要鉴权的用例就以 401 静默跑完并记成 PASS。这里显式拦掉。
+case "$TOK" in ""|None|null) bad "登录失败，拿不到 token"; echo; echo "中止：后续用例都需要登录"; exit 1;; esac
 ok "登录成功（token ${#TOK} 字节）"
 
 SETTINGS=$(curl -s -m 10 "$BASE/api/settings" -H "Authorization: Bearer $TOK")
