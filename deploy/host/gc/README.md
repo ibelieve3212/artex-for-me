@@ -1,7 +1,35 @@
-# 宿主机磁盘回收（GC）脚本
+# 宿主机磁盘回收（GC）脚本 —— **仅用于旧版部署**
+
+> **当前版本的 artex 已经内置了等价能力**，不需要这套宿主脚本。
+> 见 `server/workspace_retention.go`：开机启动、每 10 分钟一次，清的东西与这里
+> 完全一致（git pack / `*.git` / node_modules / 镜像层 / playwright-browsers /
+> 压缩包 / pip、npm 缓存），并且多两个这里做不到的性质：
+>
+> - **只动终态意图**（`done/blocked/exhausted/stopped`）的工作区。本脚本只看
+>   「目录空闲 N 分钟」，一个正在跑的长任务工作区 3 分钟没写入就会被它当垃圾删掉。
+> - 不依赖 systemd、不需要 flock、不起 `df` 子进程（用 `Statfs` 系统调用）。
+>
+> 所以：**部署升级到含 `workspace_retention.go` 的版本后，请删掉这两个 timer
+> 和 `/usr/local/bin` 下的脚本**：
+>
+> ```bash
+> systemctl disable --now artex-gc.timer artex-gc-emergency.timer
+> rm -f /etc/systemd/system/artex-gc.{service,timer} \
+>       /etc/systemd/system/artex-gc-emergency.{service,timer}
+> rm -f /usr/local/bin/gc-redownloadable.sh /usr/local/bin/emergency-gc.sh
+> rm -rf /usr/local/share/artex-gc
+> systemctl daemon-reload
+> ```
+>
+> 只有当**仍有一套跑旧版本二进制的部署**（例如 `/root/artex-warp`）需要清盘时，
+> 才继续用这套脚本。两套同时清同一个目录会互相干扰——它们各自看到的"空闲"
+> 判断不一致。
+
+---
 
 这两个脚本不在应用镜像里，跑在宿主上，由 `artex-gc.timer` / `artex-gc-emergency.timer`
 拉起，清理 `/root/artex-warp/state/data/tasks` 下"一条命令就能重新拿回来"的内容。
+**路径是写死的**，换成别的部署必须改 `T=`。
 
 本目录是**加固后的规范化版本**。装机前先和宿主机上的现有副本 diff 一遍：
 
