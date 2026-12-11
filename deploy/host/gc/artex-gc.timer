@@ -1,0 +1,12 @@
+[Unit]
+Description=每 5 分钟运行一次 ARTEX 磁盘回收
+Documentation=file:///usr/local/share/artex-gc/README.md
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Unit=artex-gc.service
+
+[Install]
+WantedBy=timers.target

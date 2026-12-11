@@ -49,8 +49,20 @@ TimeoutStopSec=30s
 ## 安装
 
 ```bash
+sudo ./install.sh
+```
+
+`install.sh` 幂等，会做这些事：语法检查 → 按脚本里的 `T=` 校验目标目录是否存在 →
+装脚本到 `/usr/local/bin` → 装四个 unit 到 `/etc/systemd/system` → `daemon-reload` →
+`enable --now` 两个 timer → 打印 `systemctl list-timers`。升级就再跑一次。
+
+想手工装也行：
+
+```bash
 install -m 0755 gc-redownloadable.sh /usr/local/bin/gc-redownloadable.sh
 install -m 0755 emergency-gc.sh     /usr/local/bin/emergency-gc.sh
+install -m 0644 artex-gc.service artex-gc.timer \
+                artex-gc-emergency.service artex-gc-emergency.timer /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now artex-gc.timer artex-gc-emergency.timer
 ```

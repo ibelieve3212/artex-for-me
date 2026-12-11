@@ -1,0 +1,12 @@
+[Unit]
+Description=每分钟检查一次可用空间，低于阈值时触发紧急回收
+Documentation=file:///usr/local/share/artex-gc/README.md
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=artex-gc-emergency.service
+
+[Install]
+WantedBy=timers.target

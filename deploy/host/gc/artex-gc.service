@@ -1,0 +1,15 @@
+[Unit]
+Description=ARTEX 磁盘回收（删除可重新获取的内容，保留任务产出）
+Documentation=file:///usr/local/share/artex-gc/README.md
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gc-redownloadable.sh 3 5
+# GC 是后台回收，永远不该和业务抢 CPU / IO。
+Nice=19
+IOSchedulingClass=idle
+# 最后一道防线：即使某个 find 又卡在 D 状态，systemd 也会把这一轮收掉，
+# 而不是让它一直挂到下次重启。
+TimeoutStartSec=15min
+TimeoutStopSec=30s
