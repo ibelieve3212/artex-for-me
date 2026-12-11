@@ -37,6 +37,15 @@ stopping=0
 # 竞态就没了。整个容器（planner / 所有 worker / 所有技能）共用同一个 CDP 端点。
 # 没有这个脚本（比如非容器部署）就跳过，行为与以前一致。
 BROKER=./tools/browser-guard/broker.sh
+# 固定 Playwright 的浏览器目录。容器里设了 XDG_CACHE_HOME=/state/cache，
+# Playwright 据此把浏览器装到 /state/cache/ms-playwright；而镜像、broker.sh 和
+# chrome-guard 找的都是 /root/.cache/ms-playwright —— 结果是同一台机器装两份
+# chromium（每份 300MB+），agent 自己 launch 时还可能用到跟 broker 不同的构建。
+# 这里统一到镜像自带那份，新装的也落在同一处。
+if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d /root/.cache/ms-playwright ]; then
+	PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+	export PLAYWRIGHT_BROWSERS_PATH
+fi
 if [ -x "$BROKER" ]; then
 	"$BROKER" &
 	broker=$!

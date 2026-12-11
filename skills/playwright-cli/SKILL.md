@@ -88,12 +88,20 @@ playwright-cli close
 
 已实测：带该配置启动后，进程表里跑的就是 `/root/.cloakbrowser/.../chrome`，不是 Playwright 自带 chromium。
 
-其它运行时用同一个路径，等价写法：
+**不要自己 launch。** Python / MCP 一律连 broker 的 CDP 端点。自己起第二、第三个浏览器时，
+每个都是 150-200MB，还各带一整组 renderer / GPU / network 子进程——4 核机器上 CPU 会先被打满，
+而内存看起来还剩很多。而且 `browser-guard reap` 会在 60 秒后把它们当成泄漏收掉，你的脚本会
+在中途莫名其妙断开。
 
-- **Playwright MCP**：`--executable-path <path>`，或环境变量 `PLAYWRIGHT_MCP_EXECUTABLE_PATH=<path>`
-- **Python playwright**：`p.chromium.launch(executable_path="<path>")`
+- **Playwright MCP**：配 `browser.cdpEndpoint`（或 `--cdp-endpoint`），**不要**用 `--executable-path`
+- **Python playwright**：`p.chromium.connect_over_cdp("http://127.0.0.1:9222")`
 
-回退规则：上面那个二进制不存在、或带 `--config` 启动失败时，去掉 `--config` 走 Playwright 默认 chromium，并**在回复里说明这次实际用的是哪个浏览器**。
+需要 CloakBrowser 的反检测特性时同样不用自己起：broker 启动时会优先挑
+`/root/.cloakbrowser/` 下的二进制，连上 CDP 就自动用上了。想确认当前用的是哪个构建，
+跑 `/app/tools/browser-guard/browser-guard status`。
+
+回退规则：连不上 CDP 时**重试连接**，不要改用 `launch()` 自己起——那只会让机器更慢，
+而且 60 秒后会被收掉。连续失败超过 2 分钟，在回复里说明「共享浏览器不可用」，并停手等修复。
 
 ## Quick start
 

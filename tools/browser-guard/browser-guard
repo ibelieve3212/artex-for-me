@@ -23,7 +23,7 @@
   browser-guard gc [--ttl 900] [--max-pages 8]  # 回收泄漏的 page（看护循环定时跑）
   browser-guard run /path/to/chrome --headless ...   # 抢槽后 exec，抢不到就等/拒
   browser-guard status                               # 看每个槽是忙还是空
-  browser-guard reap [--dry-run]                     # 杀掉孤儿 renderer 与超预算的浏览器组
+  browser-guard reap [--dry-run]                     # 收掉非共享浏览器、孤儿 renderer 与超预算的浏览器组
 
 环境变量：
   BROWSER_GUARD_MAX       槽位数，默认 1（4核3.9G 机器的现实上限）
@@ -34,6 +34,9 @@
   BROWSER_GUARD_PAGE_TTL  gc 关掉空闲页的秒数，默认 900
   BROWSER_GUARD_MAX_PAGES gc 保留的页数上限，默认 8
   BROWSER_GUARD_MIN_AGE   reap 只处理存活超过这么多秒的进程组，默认 20
+  BROWSER_GUARD_PROFILE   共享 broker 的 profile 目录，默认 <BROWSER_GUARD_DIR>/profile
+  BROWSER_GUARD_FOREIGN_AGE  reap 收掉「非共享浏览器」（profile 不是上面那个）
+                          的年龄阈值，默认 60；设 0 表示本轮就收
 """
 
 import errno
@@ -55,6 +58,12 @@ WAIT_SEC = float(os.environ.get("BROWSER_GUARD_WAIT", "180"))
 AS_MB = int(os.environ.get("BROWSER_GUARD_AS_MB", "0"))
 RSS_MB = int(os.environ.get("BROWSER_GUARD_RSS_MB", "1200"))
 MIN_AGE = float(os.environ.get("BROWSER_GUARD_MIN_AGE", "20"))
+
+# 共享 broker 用的 profile。任何 --user-data-dir 跟它不一样的浏览器，都是
+# 「自己 launch 的」——绕过了 CDP 共享，每个 150-200MB，还会带一整组
+# renderer/GPU 子进程抢 CPU。reap 到 FOREIGN_AGE 秒就把它们当泄漏收掉。
+BROKER_PROFILE = os.environ.get("BROWSER_GUARD_PROFILE", os.path.join(SLOT_DIR, "profile"))
+FOREIGN_AGE = float(os.environ.get("BROWSER_GUARD_FOREIGN_AGE", "60"))
 
 # 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
 # 「现在没空槽」，而不是「浏览器坏了」。
@@ -191,7 +200,16 @@ def scan_browsers():
                 break
         # 进程组起始时间用 /proc/pid 的创建时间近似：ctime 不可得，用 jiffies 里的 starttime
         start_jiffies = int(fields[19]) if len(fields) > 19 else 0
-        g = groups.setdefault(pgid, {"pids": [], "rss_kb": 0, "start": start_jiffies})
+        # 记下 --user-data-dir，reap 靠它区分「共享 broker」和「自己 launch 的」。
+        prof = ""
+        for a in cmdline[1:]:
+            s = a.decode("utf-8", "replace")
+            if s.startswith("--user-data-dir="):
+                prof = s.split("=", 1)[1]
+                break
+        g = groups.setdefault(pgid, {"pids": [], "rss_kb": 0, "start": start_jiffies, "profile": ""})
+        if prof and not g["profile"]:
+            g["profile"] = prof
         g["pids"].append(pid)
         g["rss_kb"] += rss
         g["start"] = min(g["start"], start_jiffies)
@@ -560,32 +578,55 @@ def cmd_reap(argv):
     rows = []
     for pgid, g in groups.items():
         age = uptime - (g["start"] / hz) if uptime else 0.0
-        rows.append((age, pgid, g["rss_kb"], g["pids"]))
+        rows.append((age, pgid, g["rss_kb"], g["pids"], g.get("profile", "")))
     rows.sort(reverse=True)  # 老的在前、新起的在后：超出的要从最新开始杀
 
     total_mb = sum(r[2] for r in rows) / 1024.0
     print("浏览器进程组 %d 个，合计 RSS %.0f MB（预算 %d MB，MAX_SLOTS=%d）"
           % (len(rows), total_mb, RSS_MB, MAX_SLOTS))
-    for age, pgid, rss, pids in rows:
-        print("  pgid=%d  存活 %.0fs  RSS %.0fMB  进程数 %d" % (pgid, age, rss / 1024.0, len(pids)))
+    for age, pgid, rss, pids, prof in rows:
+        tag = ""
+        if prof and prof != BROKER_PROFILE:
+            tag = "  ← 非共享浏览器"
+        print("  pgid=%d  存活 %.0fs  RSS %.0fMB  进程数 %d%s"
+              % (pgid, age, rss / 1024.0, len(pids), tag))
 
     victims = []
+    # 规则 0：不是共享 broker 的浏览器。这是「只连不起」的强制面：技能文档是约定，
+    # 这里是兜底。agent 用 p.chromium.launch() / executablePath 自己起的浏览器
+    # profile 在 /tmp/playwright_chromiumdev_profile-*，不会连 CDP，还各带一组
+    # renderer/GPU 子进程抢 CPU，活过 FOREIGN_AGE 就收掉。
+    # 没有 profile 的进程组不判定（可能是 run 模式下别人传了自定义参数），避免误杀。
+    foreign = [r for r in rows if r[4] and r[4] != BROKER_PROFILE]
+    for r in foreign:
+        if r[0] >= FOREIGN_AGE:
+            victims.append(r)
+
+    # 规则 1/2 只看共享浏览器那部分：把外来浏览器的 RSS 算进预算会把 broker 误杀。
+    shared = [r for r in rows if r not in foreign]
     # 规则 1：超过槽位数的，从最新的开始杀。
-    if len(rows) > MAX_SLOTS:
-        victims.extend(rows[MAX_SLOTS:])
+    if len(shared) > MAX_SLOTS:
+        victims.extend(shared[MAX_SLOTS:])
     # 规则 2：总 RSS 超预算，从最新的开始杀到不超。
-    kept = [r for r in rows if r not in victims]
+    kept = [r for r in shared if r not in victims]
     while sum(r[2] for r in kept) / 1024.0 > RSS_MB and kept:
         victims.append(kept.pop())
     if not victims:
         print("无需回收")
         return 0
-    for age, pgid, rss, pids in victims:
-        if age < MIN_AGE:
-            print("  跳过 pgid=%d（只活了 %.0fs < %.0fs，可能正在启动）" % (pgid, age, MIN_AGE))
+    seen = set()
+    for age, pgid, rss, pids, prof in victims:
+        if pgid in seen:
             continue
-        print("  %s pgid=%d（RSS %.0fMB，%d 个进程）"
-              % ("将杀" if dry else "杀", pgid, rss / 1024.0, len(pids)))
+        seen.add(pgid)
+        # 外来浏览器按 FOREIGN_AGE 判；共享浏览器沿用 MIN_AGE（可能正在启动）。
+        is_foreign = bool(prof) and prof != BROKER_PROFILE
+        limit = FOREIGN_AGE if is_foreign else MIN_AGE
+        if age < limit:
+            print("  跳过 pgid=%d（只活了 %.0fs < %.0fs，可能正在启动）" % (pgid, age, limit))
+            continue
+        print("  %s pgid=%d（RSS %.0fMB，%d 个进程，profile=%s）"
+              % ("将杀" if dry else "杀", pgid, rss / 1024.0, len(pids), prof or "-"))
         if dry:
             continue
         try:

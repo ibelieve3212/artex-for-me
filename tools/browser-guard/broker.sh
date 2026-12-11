@@ -49,12 +49,19 @@ delay=2
 # 回收循环：page/context 泄漏不会体现在进程数上，只体现在 RSS 上。
 # 每 60s 跑一次 gc（关超时页 + 限页数 + 内存兜底），与浏览器生命周期解耦：
 # 浏览器重启不影响这个循环，循环也不阻塞它。
+#
+# gc 之后必须跟一次 reap：gc 只管 broker 自己这个浏览器的页面，管不了
+# 「agent 用 p.chromium.launch() 自己起的那一个」——那些进程 profile 在
+# /tmp/playwright_chromiumdev_profile-*，绕过了 CDP 共享，各带一组
+# renderer/GPU 抢 CPU。reap 会按 profile 认出它们并收掉（见 browser-guard
+# 的规则 0）。以前 reap 只在测试脚本里跑过，线上等于没装。
 GC_INTERVAL=${BROWSER_GUARD_GC_INTERVAL:-60}
 (
 	while :; do
 		sleep "$GC_INTERVAL"
 		[ "$stopping" -eq 1 ] && break
 		"$GUARD" gc >/dev/null 2>&1 || true
+		"$GUARD" reap >/dev/null 2>&1 || true
 	done
 ) &
 gcpid=$!
