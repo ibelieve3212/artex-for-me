@@ -484,9 +484,9 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 		return fmt.Errorf("name 不能为空")
 	}
 	switch req.MatchTarget {
-	case "tool_name", "tool_input":
+	case "tool_name", "tool_input", "bash_command":
 	default:
-		return fmt.Errorf("match_target 必须是 tool_name 或 tool_input")
+		return fmt.Errorf("match_target 必须是 tool_name、tool_input 或 bash_command")
 	}
 	switch req.MatchType {
 	case "string", "regex":

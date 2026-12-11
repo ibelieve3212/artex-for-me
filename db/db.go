@@ -327,6 +327,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -760,6 +763,63 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// ── v4：全盘遍历扫描 ────────────────────────────────────────────────────────
+//
+// 事故背景：worker 为了找数据库/明文密钥，动辄 `find / -name "*.db"`、
+// `grep -rn FOFA_KEY /app /root /etc`。这两条在容器里代价极高——它遍历的是
+// overlay2 上百万个文件，还会走进 rclone FUSE 挂载（/root 下的 gdrive），
+// 于是一批 worker 同时把宿主 IO 打满，systemd、docker、WebUI 全部僵死。
+// 单条命令的 timeout 挡不住：Bash 超时只是把命令转后台，进程继续扫。
+//
+// 这里只拦「从宽根开始」的遍历，定向搜索（/var/www/html、/app/data/tasks/<id>）
+// 必须放行——那是渗透工作的日常。判定靠「路径 token 后面必须紧跟空白/分隔符/结尾」，
+// 所以 /var/www 不会命中 /var。/etc 故意不在列表里：它很小，且找凭据是合法动作。
+//
+// 匹配目标是 bash_command：只看 Bash 的命令原文。绝不能挂在 tool_input 上 ——
+// 内置技能里的 `find / -perm -4000`（SUID 枚举）是通过 shell_send 发到**目标
+// 主机**执行的，按输入串拦会把整条提权链路废掉。
+//
+// 两个模式都 export 成包级常量，仅为免 DB 做单测（同 deleteEndpointPathPattern）。
+const wholeRootScanPattern = `(?i)\b(?:find|du|tree|rg)\b[^\n]{0,200}\s['"]?(?:/|/root|/proc|/sys|/dev|/var|/app|/state)(?:\s|$|[;&|)]|['"])`
+
+// recursiveRootSearchPattern 覆盖递归形式的 grep/ls：必须带 -r/-R 才算，
+// 否则 `grep root /etc/passwd`、`ls -la /` 这类单层读取会被误拦。
+const recursiveRootSearchPattern = `(?i)\b(?:grep|egrep|fgrep|ls)\b[^\n]{0,120}\s-[a-zA-Z]*[rR][a-zA-Z]*\b[^\n]{0,200}\s['"]?(?:/|/root|/proc|/sys|/dev|/var|/app|/state)(?:\s|$|[;&|)]|['"])`
+
+// seedDefaultInterceptRulesV4 禁止全盘遍历扫描。独立版本号，老库升级也能补上。
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	rules := []struct {
+		name    string
+		pattern string
+		message string
+	}{
+		{
+			name:    "[内置] 全盘遍历扫描（find / du / tree / rg）",
+			pattern: wholeRootScanPattern,
+			message: "禁止从根目录或系统级路径（/、/root、/app、/state、/proc、/sys、/dev、/var）开始遍历。全盘扫描会打满宿主机 IO，把整个平台拖到不可用。请把范围收敛到具体目录（如 /var/www/html、/app/data/tasks/<任务ID>、/root/.ssh），或改用平台的文件/资产检索工具。注意：本条只约束 Bash（平台容器内）；在目标主机上通过 shell_send 做 SUID/凭据枚举不受影响。",
+		},
+		{
+			name:    "[内置] 全盘递归检索（grep -r / ls -R）",
+			pattern: recursiveRootSearchPattern,
+			message: "禁止对根目录或系统级路径做递归检索。请把 grep -r / ls -R 的目标收敛到具体目录，或先 ls 缩小范围再检索。",
+		},
+	}
+	for _, r := range rules {
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 95, 'bash_command', 'regex', $2, 'deny', $3, false, 60, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+			r.name, r.pattern, r.message,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }
 
 // openPool 建一个封顶的连接池。

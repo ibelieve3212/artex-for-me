@@ -53,6 +53,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import type {
   InterceptAction,
+  InterceptMatchTarget,
   InterceptRule,
   JudgeConfig,
   JudgeDayUsage,
@@ -148,7 +149,7 @@ type RuleForm = {
   name: string;
   enabled: boolean;
   priority: number;
-  match_target: "tool_name" | "tool_input";
+  match_target: InterceptMatchTarget;
   match_type: "string" | "regex";
   pattern: string;
   action: InterceptAction;
@@ -769,7 +770,8 @@ export default function InterceptPage() {
                     <TableCell className="font-medium text-sm">{rule.name}</TableCell>
                     <TableCell>
                       <span className="text-xs text-muted-foreground">
-                        {rule.match_target === "tool_name" ? "工具名" : "输入内容"}
+                        {rule.match_target === "tool_name" ? "工具名"
+                          : rule.match_target === "bash_command" ? "Bash 命令" : "输入内容"}
                       </span>
                     </TableCell>
                     <TableCell>
@@ -861,6 +863,7 @@ export default function InterceptPage() {
                 <SelectContent>
                   <SelectItem value="tool_name">工具名（tool_name）</SelectItem>
                   <SelectItem value="tool_input">输入内容（tool_input JSON）</SelectItem>
+                  <SelectItem value="bash_command">Bash 命令原文（不含目标上的 shell_send）</SelectItem>
                 </SelectContent>
               </Select>
             </Field>

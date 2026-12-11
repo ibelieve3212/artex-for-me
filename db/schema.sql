@@ -1109,7 +1109,7 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     name            TEXT NOT NULL,
     enabled         BOOLEAN NOT NULL DEFAULT true,
     priority        INTEGER NOT NULL DEFAULT 0,
-    match_target    TEXT NOT NULL CHECK (match_target IN ('tool_name', 'tool_input')),
+    match_target    TEXT NOT NULL CHECK (match_target IN ('tool_name', 'tool_input', 'bash_command')),
     match_type      TEXT NOT NULL CHECK (match_type IN ('string', 'regex')),
     pattern         TEXT NOT NULL,
     action          TEXT NOT NULL CHECK (action IN ('allow', 'deny', 'ask')),
@@ -1123,6 +1123,34 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- bash_command：只匹配 Bash 工具命令原文（不含 shell_send/shell_open）。
+-- 老库的 CHECK 里没有这个取值，加规则时会直接报错，所以这里重建约束。
+-- 用 DO 块而不是写死约束名：CREATE TABLE IF NOT EXISTS 对已存在的表不生效，
+-- 而内联 CHECK 的自动命名（intercept_rules_match_target_check）在不同库里
+-- 未必一致 —— 按「定义里含 match_target」去找，才不会漏。
+DO $$
+DECLARE c RECORD;
+BEGIN
+    FOR c IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'intercept_rules'::regclass
+          AND contype  = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%match_target%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%bash_command%'
+    LOOP
+        EXECUTE 'ALTER TABLE intercept_rules DROP CONSTRAINT ' || quote_ident(c.conname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'intercept_rules'::regclass
+          AND contype  = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%bash_command%'
+    ) THEN
+        ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_match_target_check
+            CHECK (match_target IN ('tool_name', 'tool_input', 'bash_command'));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id              BIGSERIAL PRIMARY KEY,

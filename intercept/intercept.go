@@ -538,6 +538,19 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		subject = toolName
 	case "tool_input":
 		subject = string(input)
+	case "bash_command":
+		// 只对 Bash 生效：Bash 跑在平台自己的容器里，遍历的是宿主文件系统；
+		// shell_open/shell_send 跑在目标主机上（SUID 枚举、找凭据都靠它），
+		// 拿同一条规则去拦会把提权链路整条废掉。所以这里按工具名分流，
+		// 并且匹配的是命令原文而不是 JSON 串 —— 不受引号转义干扰。
+		if toolName != "Bash" {
+			return false
+		}
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(input, &in)
+		subject = in.Command
 	default:
 		return false
 	}
