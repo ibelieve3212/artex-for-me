@@ -62,6 +62,12 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	for i, t := range out {
+		// Bash 需要多套一层后台监管：超时转后台的进程在命令闸门归还槽之后
+		// 仍然继续跑，是打满宿主 IO 的主因（见 supervise.go 顶部说明）。
+		// guardPanic 放在最外层，监管代码自己的 panic 也要被兜住。
+		if t != nil && t.Name() == "Bash" {
+			t = superviseBash(t)
+		}
 		out[i] = guardPanic(t)
 	}
 	return out, def, cleanup

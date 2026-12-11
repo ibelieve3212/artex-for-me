@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -787,6 +788,19 @@ const wholeRootScanPattern = `(?i)\b(?:find|du|tree|rg)\b[^\n]{0,200}\s['"]?(?:/
 // recursiveRootSearchPattern 覆盖递归形式的 grep/ls：必须带 -r/-R 才算，
 // 否则 `grep root /etc/passwd`、`ls -la /` 这类单层读取会被误拦。
 const recursiveRootSearchPattern = `(?i)\b(?:grep|egrep|fgrep|ls)\b[^\n]{0,120}\s-[a-zA-Z]*[rR][a-zA-Z]*\b[^\n]{0,200}\s['"]?(?:/|/root|/proc|/sys|/dev|/var|/app|/state)(?:\s|$|[;&|)]|['"])`
+
+// 与内置拦截规则共用同一组模式。规则负责「不让它启动」；后台监管
+// （agent.superviseBash）用它给这类命令最短的生命期 —— 写在脚本里再执行能绕过
+// 文本规则，但绕不过生命期上限。
+var (
+	wholeRootScanRe = regexp.MustCompile(wholeRootScanPattern)
+	recursiveRootRe = regexp.MustCompile(recursiveRootSearchPattern)
+)
+
+// LooksLikeWholeRootScan 判断一条命令是否从宽根开始做遍历/递归检索。
+func LooksLikeWholeRootScan(cmd string) bool {
+	return wholeRootScanRe.MatchString(cmd) || recursiveRootRe.MatchString(cmd)
+}
 
 // seedDefaultInterceptRulesV4 禁止全盘遍历扫描。独立版本号，老库升级也能补上。
 func (d *DB) seedDefaultInterceptRulesV4() error {
