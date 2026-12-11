@@ -114,6 +114,49 @@ func TestPruneWorkspaceDirRespectsIdleWindow(t *testing.T) {
 	}
 }
 
+// TestPruneWorkspaceDirRemovesArchives 覆盖宿主脚本里一直有、Go 侧原先漏掉的一类：
+// 下载下来的压缩包。artifacts/ releases/ 下的可能是目标证据，必须保留；
+// 窗口内刚下载的也要留着（agent 可能还没解开）。
+func TestPruneWorkspaceDirRemovesArchives(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, 48*time.Hour,
+		"downloads/scan.tar.gz",
+		"downloads/bundle.zip",
+		"downloads/dump.TGZ",      // 大小写不敏感
+		"artifacts/sample.zip",    // 例外：样本
+		"releases/app-1.0.tar.gz", // 例外：发布包
+		"cmd-output/raw.txt",      // 产出
+	)
+	mkFiles(t, root, 0, "downloads/fresh.zip") // 窗口内刚下载
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+
+	gone := []string{
+		"downloads/scan.tar.gz",
+		"downloads/bundle.zip",
+		"downloads/dump.TGZ",
+	}
+	for _, rel := range gone {
+		if exists(filepath.Join(root, rel)) {
+			t.Errorf("过期压缩包应被删除，却还在: %s", rel)
+		}
+	}
+	kept := []string{
+		"artifacts/sample.zip",
+		"releases/app-1.0.tar.gz",
+		"cmd-output/raw.txt",
+		"downloads/fresh.zip",
+	}
+	for _, rel := range kept {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("不该删的文件被删了: %s", rel)
+		}
+	}
+}
+
 // TestPruneWorkspaceDirIsAllOrNothing 固定删除粒度：命中白名单的目录是**整体**
 // 判定、整体删除的。一个 node_modules 里只要还有窗口内的写入，整棵目录都保留 ——
 // 删掉一半模块树等于把工作区弄成坏的，而坏的工作区比占空间的工作区更贵。

@@ -75,6 +75,40 @@ var workspaceRepoNames = map[string]bool{
 	"repo-cache": true,
 }
 
+// workspaceArchiveSuffixes 是「下载下来的、一条命令就能重新拿回来」的压缩包。
+// 宿主机的 gc-redownloadable.sh 一直清这一类（artifacts/ releases/ 下的除外），
+// Go 侧原先漏了 —— 补上之后两套实现的行为才一致，不用再靠宿主脚本兜底。
+var workspaceArchiveSuffixes = []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tbz2", ".zip"}
+
+// workspaceKeepDirs 下的压缩包可能是目标证据（下载到的样本、发布包），
+// 与宿主脚本的 artifacts/releases 例外保持一致，一律保留。
+var workspaceKeepDirs = map[string]bool{"artifacts": true, "releases": true}
+
+// isWorkspaceArchive 判断文件名是否是压缩包（大小写不敏感）。
+func isWorkspaceArchive(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suf := range workspaceArchiveSuffixes {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// pathHasDir 判断 p 相对 root 的路径里是否有名为 names 里的目录段。
+func pathHasDir(root, p string, names map[string]bool) bool {
+	rel, err := filepath.Rel(root, p)
+	if err != nil {
+		return false
+	}
+	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
+		if names[seg] {
+			return true
+		}
+	}
+	return false
+}
+
 // workspaceCacheHours 读保留窗口。读不到 / 非法 / 负数一律回落默认值。
 func (m *Manager) workspaceCacheHours() int {
 	if m == nil || m.pg == nil {
@@ -220,8 +254,9 @@ func (m *Manager) purgeIdleWorkspaceCaches(hours int) (int, int64, error) {
 // 不会被碰到。
 func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, error) {
 	var (
-		freed   int64
-		delDirs []string
+		freed    int64
+		delDirs  []string
+		delFiles []string
 	)
 
 	// 先收集要删的目标。用 WalkDir 而不是递归 RemoveAll，
@@ -231,6 +266,10 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 			return nil // 单个条目读不到就跳过，不中断整轮
 		}
 		if !d.IsDir() {
+			// 压缩包：artifacts/ releases/ 下的是证据，保留。
+			if isWorkspaceArchive(d.Name()) && !pathHasDir(root, p, workspaceKeepDirs) {
+				delFiles = append(delFiles, p)
+			}
 			return nil
 		}
 		if p == root {
@@ -278,6 +317,23 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 		}
 		sz := pathSize(p)
 		if err := os.RemoveAll(p); err != nil {
+			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
+			continue
+		}
+		freed += sz
+	}
+
+	for _, p := range delFiles {
+		info, err := os.Lstat(p)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		// 文件没有「子项」可判活跃，直接看自己的 mtime。
+		if info.ModTime().After(cacheCutoff) {
+			continue
+		}
+		sz := info.Size()
+		if err := os.Remove(p); err != nil {
 			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
 			continue
 		}
