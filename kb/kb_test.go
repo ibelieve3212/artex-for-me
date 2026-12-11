@@ -429,3 +429,38 @@ func TestContextEntryNeedsNoVerified(t *testing.T) {
 		t.Fatalf("verified without note must fail, got %v", err)
 	}
 }
+
+// TestStatsCacheAndInvalidate 盯的是 /api/kb/status 在高负载下超时的根因：
+// Stats() 每次调用都要全表扫一遍、逐行跑 GuessPolarity（九千多行、约 100ms
+// 纯 CPU），而页面每次打开都会调它。缓存生效后 TTL 内不再重算；写入口调用
+// InvalidateStats 后必须立刻重算。
+func TestStatsCacheAndInvalidate(t *testing.T) {
+	c, _ := newTestKB(t)
+
+	first, err := c.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+
+	// 绕过 Client 直接改库（DSH 桌面端也开着同一个文件），TTL 内应读缓存。
+	if _, err := c.db.Exec(`INSERT INTO poc (code, title, description) VALUES ('cache-probe','缓存探针','普通条目')`); err != nil {
+		t.Fatalf("insert probe: %v", err)
+	}
+	cached, err := c.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if cached.Total != first.Total {
+		t.Fatalf("TTL 内不应重算：%d → %d", first.Total, cached.Total)
+	}
+
+	// 显式失效后必须重新扫库，新条目要算进去。
+	c.InvalidateStats()
+	refreshed, err := c.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if refreshed.Total != first.Total+1 {
+		t.Fatalf("失效后应重算：期望 %d，实际 %d", first.Total+1, refreshed.Total)
+	}
+}

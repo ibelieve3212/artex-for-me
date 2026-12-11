@@ -207,6 +207,9 @@ ON CONFLICT(code) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	// 新增/更新条目会改变 Total/Verified/Negative，让 Stats 缓存立即失效，
+	// 页面刷新就能看到新计数（否则最多晚 60 秒）。
+	c.InvalidateStats()
 
 	// Sidecar polarity (ARTEX-side only; never written to the DSH schema).
 	if p := strings.TrimSpace(in.Polarity); p != "" && c.meta != nil {

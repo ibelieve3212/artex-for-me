@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -156,7 +157,20 @@ type Client struct {
 	hasReuseLog bool
 
 	meta MetaStore
+
+	// Stats 缓存。/api/kb/status 每次打开页面都会调用，而 Stats() 要把
+	// 四列全量拉出来、逐行跑 GuessPolarity（九千多行、约 4MB 文本、100ms
+	// 纯 CPU）。机器被任务占满时这 100ms 会被拉长到十几秒，前端直接超时。
+	// 缓存 60 秒；Add 等写操作走 InvalidateStats 立即失效。
+	statsMu    sync.Mutex
+	statsCache Stats
+	statsAt    time.Time
+	statsValid bool
 }
+
+// statsTTL 是 Stats 缓存的存活时间。写操作会显式失效，这个 TTL 只是兜底
+// ——防止有人绕过 Client 直接改库（DSH 桌面端也开着同一个文件）。
+const statsTTL = 60 * time.Second
 
 // Open opens the knowledge base rooted at dir (the DSH redteam home, i.e. the
 // directory containing knowledge.db and pocs/). An empty dir returns (nil, nil)
@@ -246,12 +260,26 @@ type Stats struct {
 	Negative int
 }
 
-// Stats computes the library-wide counters (one full scan; cheap at this scale).
+// Stats computes the library-wide counters.
+//
+// 成本说明：Negative 需要对每一行拼出 code+title+description 再跑一遍
+// GuessPolarity，全库 9000+ 行、约 4MB 文本，实测约 100ms 纯 CPU。这个结果
+// 只在写库时变化，所以缓存 60 秒；高负载下它能把接口从十几秒降到毫秒级。
+//
+// 并发安全：计算期间持有 statsMu，同一时刻只有一个请求真正扫库，其余请求
+// 要么读缓存，要么等这一次算完——不会出现 N 个请求同时全表扫描。
 func (c *Client) Stats() (Stats, error) {
 	var st Stats
 	if c == nil {
 		return st, fmt.Errorf("知识库未启用")
 	}
+
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if c.statsValid && time.Since(c.statsAt) < statsTTL {
+		return c.statsCache, nil
+	}
+
 	if err := c.db.QueryRow(`SELECT count(*), COALESCE(SUM(CASE WHEN verified=1 THEN 1 ELSE 0 END),0), COALESCE(SUM(hit_count),0) FROM poc`).
 		Scan(&st.Total, &st.Verified, &st.Reused); err != nil {
 		return st, err
@@ -268,7 +296,22 @@ func (c *Client) Stats() (Stats, error) {
 		}
 		_ = rows.Close()
 	}
+
+	c.statsCache = st
+	c.statsAt = time.Now()
+	c.statsValid = true
 	return st, nil
+}
+
+// InvalidateStats 丢弃缓存，下一次 Stats 会重新扫库。写入口在改动 poc 表后
+// 调用它，避免页面上的计数最多晚 60 秒才更新。
+func (c *Client) InvalidateStats() {
+	if c == nil {
+		return
+	}
+	c.statsMu.Lock()
+	c.statsValid = false
+	c.statsMu.Unlock()
 }
 
 // Entry is one knowledge base row (plus computed fields).
