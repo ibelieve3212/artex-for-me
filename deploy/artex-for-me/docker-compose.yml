@@ -1,0 +1,171 @@
+name: artex-for-me
+
+# artex-for-me 的 WARP 部署拓扑
+#
+# 网络拓扑：app 与 warp 共享 netns（network_mode: service:warp），
+# app 的出站流量全部经 Cloudflare WARP，隧道断了就完全断网，不回落到直连。
+#
+# 三条硬约束（都是实测踩出来的，别改）：
+#   1. WARP 会覆盖 netns 的 resolv.conf，容器 DNS 服务名（如 "postgres"）解析不了
+#      → postgres 固定 IPv4，DSN 直接写 IP。
+#   2. docker 不允许在共享 netns 上加 --dns / extra_hosts（conflicting options）
+#      → 只能走固定 IP 这一条路。
+#   3. 端口必须发布在 warp 上：app 没有自己的网络命名空间，端口属于 warp 的 netns。
+#
+# WARP 自身策略会放行 RFC1918（私网）目的地址，所以 app 仍能访问局域网；
+# 公网流量（含 DNS、IPv4/IPv6）确实全部走隧道。
+
+services:
+  postgres:
+    image: ${PG_IMAGE:-postgres:16-alpine}
+    container_name: artex-fm-pg
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-artex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-artex}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      warpnet:
+        # app 在 warp 的 netns 里只能靠 IP 找到它，这个地址是 DSN 的一部分。
+        ipv4_address: ${PG_IP:-172.31.88.5}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    mem_limit: 1g
+    memswap_limit: 1g
+    # VACUUM / 并行查询要按 shared_buffers 比例扩 /dev/shm，默认 64MB 会报
+    # could not resize shared memory segment ... No space left on device
+    shm_size: 512m
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "3"}
+
+  warp:
+    image: ${WARP_IMAGE:-caomingjun/warp:latest}
+    container_name: artex-fm-wg
+    restart: unless-stopped
+    device_cgroup_rules:
+      - 'c 10:200 rwm'
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    environment:
+      - WARP_SLEEP=2
+      - BETA_FIX_HOST_CONNECTIVITY=1
+    ports:
+      # 端口必须发布在这里：app 没有自己的 netns。
+      # 左边是宿主端口，右边是 app 在共享 netns 里真正监听的端口。
+      - "${WEB_PORT:-9787}:8787"
+      - "127.0.0.1:${PROXY_PORT:-9788}:8788"
+    volumes:
+      - ./data/warp:/var/lib/cloudflare-warp
+    networks:
+      warpnet:
+        ipv4_address: ${WARP_IP:-172.31.88.2}
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "3"}
+
+  app:
+    image: ${ARTEX_IMAGE:-ghcr.io/ibelieve3212/artex-for-me}:${IMAGE_TAG:?请在 .env 设置 IMAGE_TAG}
+    container_name: artex-for-me
+    # 关键一行：与 warp 共享同一个网络命名空间，出站全部经 WARP。
+    network_mode: "service:warp"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      warp:
+        condition: service_started
+    environment:
+      ARTEX_PG_DSN: postgres://${POSTGRES_USER:-artex}:${POSTGRES_PASSWORD}@${PG_IP:-172.31.88.5}:5432/${POSTGRES_DB:-artex}?sslmode=disable
+      ARTEX_HOME: /app
+      # 语料不进镜像，运行时挂进来。不设这条，启动日志就是
+      # 「[kb] 未配置知识库」→ kb_* 与 cve_search 工具都不注册。
+      ARTEX_KB_DIR: /state/redteam
+      # jwt.key 落点。默认是可执行文件旁边（/app），那是镜像层，重建就换密钥，
+      # 已存的会话/凭据 secret 全部解不开。必须指向卷内。
+      ARTEX_KEY_DIR: /app/data/keys
+      # 武器库二进制：镜像自带，放 /app/tools（非 VOLUME，不会被 /app/data 遮蔽）。
+      # 不设这些，平台回落到 dataDir/tools —— 那里是空卷，隧道族会静默降级。
+      ARTEX_CHISEL_PATH: /app/tools/chisel
+      ARTEX_SUO5_PATH: /app/tools/suo5
+      ARTEX_SUO5_PAYLOADS_DIR: /app/tools/suo5-payloads
+      ARTEX_PENELOPE_PATH: /app/tools/penelope.py
+      # 目标回连地址（隧道 / 反弹 shell payload 里要填）。必须显式设置：
+      # 写 localhost 会让目标连自己，payload 永远打不回来。
+      ARTEX_CALLBACK_ADDR: ${CALLBACK_ADDR:?请在 .env 设置 CALLBACK_ADDR，形如 203.0.113.10:9787}
+      HOME: /state/home
+      XDG_CACHE_HOME: /state/cache
+      # ── 运行期策略：默认全部不设，让界面（系统 → 设置）可调 ────────────
+      # 只要这几个键出现在容器环境里，config.RuntimeEnvLocks() 就判定「部署方钉死」，
+      # 界面上对应开关永久禁用（哪怕值是 0）。确实要在部署期锁死时再取消注释。
+      # ARTEX_CMD_CONCURRENCY: ${ARTEX_CMD_CONCURRENCY:-0}
+      # ARTEX_CMD_QUEUE_LIMIT: ${ARTEX_CMD_QUEUE_LIMIT:-0}
+      # ARTEX_BRUTE_FORCE_BLOCK: ${ARTEX_BRUTE_FORCE_BLOCK:-1}
+      # ARTEX_ENDLESS_RUN: ${ARTEX_ENDLESS_RUN:-0}
+      # ARTEX_ENDLESS_ALLOW: ${ARTEX_ENDLESS_ALLOW:-1}
+      #
+      # ── 数据库连接预算 ──────────────────────────────────────────────
+      # 合计必须 <= PG 的 max_connections - 10（留运维 psql / 健康检查 / 并存实例），
+      # 超了启动会直接拒绝（db.checkConnBudget）。改完必须重建容器，池是启动时建的。
+      # worker 设 0 = 退回单池。
+      ARTEX_PG_MAX_CONNS_API: ${ARTEX_PG_MAX_CONNS_API:-12}
+      ARTEX_PG_MAX_CONNS_WORKER: ${ARTEX_PG_MAX_CONNS_WORKER:-36}
+      ARTEX_GATE: ${ARTEX_GATE:-off}
+      TZ: ${TZ:-Asia/Shanghai}
+      SHODAN_KEY: ${SHODAN_KEY:-}
+    volumes:
+      # propagation 必须是 rslave，不能是 rshared。
+      # rshared 是双向传播：容器启停时挂载事件会漏回宿主，宿主上同一路径就多一层挂载，
+      # 再漏回容器，逐次累积。实测跑一天后宿主 /proc/mounts 里同一个
+      # state/redteam 攒了 1446 条，随后 mount(8)/df(1) 单次执行要几十秒，
+      # 内核 sys% 打到 84%、logrotate 进 D 状态出不来、WebUI 整个卡死。
+      # rslave 只做宿主→容器的单向传播，不会回流。
+      - type: bind
+        source: ./state/data
+        target: /app/data
+        bind: {propagation: rslave}
+      - ./state/jwt.key:/app/jwt.key
+      # 武器库（knowledge.db + pocs/）与 CVE 语料（cve.db）
+      - ./state/redteam:/state/redteam
+      - type: bind
+        source: ./state
+        target: /state
+        bind: {propagation: rslave}
+      # 技能覆盖：改技能不用重建镜像
+      - ./state/skills/passive-recon:/app/skills/passive-recon:ro
+      - ./state/skills/shodan-recon:/app/skills/shodan-recon:ro
+    # 与 warp 同 netns，健康检查走该 netns 的 loopback。
+    # 注意：应用从 start 到真正 listen 约 40s（建池→索引清理→起共享 Chrome→起录制代理），
+    # start_period 必须留够，否则会因为「还没起来」被判 unhealthy 并触发重启风暴。
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8787/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 5
+    restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 2g
+    memswap_limit: 2g
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "3"}
+
+volumes:
+  pgdata:
+
+networks:
+  warpnet:
+    # 固定网段：postgres 的 .5 与 warp 的 .2 都依赖它。
+    ipam:
+      config:
+        - subnet: ${WARP_SUBNET:-172.31.88.0/24}
