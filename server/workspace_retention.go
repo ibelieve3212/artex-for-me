@@ -39,6 +39,22 @@ const (
 	// 默认 6 小时：跑完的意图过了 6 小时基本不会再被翻，缓存可以清。
 	defaultWorkspaceCacheHours = 6
 
+	// settingWorkspaceMinFreeMB 是「低于这么多 MB 就进紧急模式」的阈值。
+	// 0 = 关闭紧急模式（只按正常保留窗口清理）。
+	settingWorkspaceMinFreeMB = "tasks.min_free_mb"
+
+	// 默认 3GB，与宿主机 gc-redownloadable.sh 的触发线一致。
+	defaultWorkspaceMinFreeMB = 3000
+
+	// settingWorkspaceExtraCaches 是 dataDir 之外的缓存目录（逗号分隔）。
+	// XDG_CACHE_HOME 下的 pip/npm 会自动带上，这里用于部署专属路径。
+	settingWorkspaceExtraCaches = "tasks.extra_cache_dirs"
+
+	// emergencyWindow 是紧急模式下的保留窗口：磁盘快满时，把「6 小时没动过」
+	// 放宽成「10 分钟没动过」，先把盘救回来。只作用于缓存类目标，源码副本
+	// 仍然等满 workspaceRepoMinHours。
+	emergencyWindow = 10 * time.Minute
+
 	// 每 10 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
 	// 每轮实际只 walk 少数过期目录，频率高才能在磁盘被吃满之前跟上增长。
 	workspaceRetentionInterval = 10 * time.Minute
@@ -133,6 +149,135 @@ func (m *Manager) SetWorkspaceCacheHours(hours int) error {
 	return m.pg.SetSetting(settingWorkspaceCacheHours, strconv.Itoa(hours))
 }
 
+// workspaceMinFreeMB 读紧急模式的磁盘阈值（MB）。0 = 关闭紧急模式。
+func (m *Manager) workspaceMinFreeMB() int {
+	if m == nil || m.pg == nil {
+		return defaultWorkspaceMinFreeMB
+	}
+	v, ok, err := m.pg.GetSetting(settingWorkspaceMinFreeMB)
+	if err != nil || !ok {
+		return defaultWorkspaceMinFreeMB
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return defaultWorkspaceMinFreeMB
+	}
+	return n
+}
+
+// retentionWindow 返回这一轮实际使用的保留窗口。
+//
+// 磁盘充裕 → 正常窗口（hours）。
+// 可用空间低于 minFreeMB → 紧急窗口：把「6 小时没动过」放宽成「10 分钟没动过」。
+// 读不到剩余空间（freeBytes<=0）时保守地按正常窗口走，不因为一次读取失败就
+// 突然改成激进清理。
+func retentionWindow(hours int, freeBytes int64, minFreeMB int) time.Duration {
+	if hours <= 0 {
+		return 0
+	}
+	normal := time.Duration(hours) * time.Hour
+	if minFreeMB <= 0 || freeBytes <= 0 {
+		return normal
+	}
+	if freeBytes < int64(minFreeMB)*1024*1024 {
+		if emergencyWindow < normal {
+			return emergencyWindow
+		}
+	}
+	return normal
+}
+
+// workspaceExtraCacheDirs 返回 dataDir 之外、但同样「一条命令就能重建」的缓存目录。
+//
+// 默认取 XDG_CACHE_HOME（或 ~/.cache）下的 pip / npm；设置项
+// tasks.extra_cache_dirs 可追加部署专属路径（逗号分隔）。
+//
+// 刻意不包含 ms-playwright：那是浏览器二进制，broker 可能正在用，
+// 删了要等重装。浏览器副本由 browser-guard 管，不归这里。
+func (m *Manager) workspaceExtraCacheDirs() []string {
+	var out []string
+	base := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
+	if base == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			base = filepath.Join(home, ".cache")
+		}
+	}
+	if base != "" {
+		out = append(out, filepath.Join(base, "pip"), filepath.Join(base, "npm"))
+	}
+	if m != nil && m.pg != nil {
+		if v, ok, err := m.pg.GetSetting(settingWorkspaceExtraCaches); err == nil && ok {
+			for _, p := range strings.Split(v, ",") {
+				if p = strings.TrimSpace(p); p != "" {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// safeExtraCacheDir 拒绝明显危险的路径：根目录、单层目录（/root、/tmp），
+// 以及浏览器目录。这个函数存在的唯一目的，是让「设置写错」不至于变成
+// 「删掉整个 /」。
+func safeExtraCacheDir(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	clean := filepath.Clean(abs)
+	if clean == string(os.PathSeparator) {
+		return false
+	}
+	// 必须先剥掉卷名再数层级：Windows 上 "/root" 会被 Abs 解析成 "E:\root"，
+	// 盘符后的反斜杠会让「两级目录」的检查失效（E:\root 看着像两级）。
+	rest := strings.TrimPrefix(clean, filepath.VolumeName(clean))
+	rest = strings.Trim(rest, string(os.PathSeparator))
+	if rest == "" || !strings.Contains(rest, string(os.PathSeparator)) {
+		return false // 至少两级，避免 /root、/home 这种整片目录
+	}
+	if filepath.Base(clean) == "ms-playwright" {
+		return false
+	}
+	return true
+}
+
+// purgeExtraCacheDirs 清掉 dataDir 之外的包管理器缓存（整目录删掉，让它重建）。
+// 用的是和工作区缓存同一个保留窗口。
+func (m *Manager) purgeExtraCacheDirs(window time.Duration) (int, int64) {
+	if window <= 0 {
+		return 0, 0
+	}
+	cutoff := time.Now().Add(-window)
+	var (
+		n     int
+		freed int64
+	)
+	for _, dir := range m.workspaceExtraCacheDirs() {
+		if !safeExtraCacheDir(dir) {
+			continue
+		}
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if !dirIdleSince(dir, cutoff) {
+			continue
+		}
+		sz := pathSize(dir)
+		if err := os.RemoveAll(dir); err != nil {
+			log.Printf("[workspace-retention] 删缓存目录 %s 失败: %v", dir, err)
+			continue
+		}
+		n++
+		freed += sz
+	}
+	return n, freed
+}
+
 // startWorkspaceRetention 启动即清一次，之后每 30 分钟一次。
 func (m *Manager) startWorkspaceRetention() {
 	if m == nil || m.dir == "" {
@@ -143,14 +288,31 @@ func (m *Manager) startWorkspaceRetention() {
 		if hours <= 0 {
 			return
 		}
-		n, freed, err := m.purgeIdleWorkspaceCaches(hours)
+		// 磁盘紧张时把窗口缩短到 emergencyWindow。读不到剩余空间时
+		// retentionWindow 会保守地返回正常窗口，不会因为一次 statfs 失败
+		// 就突然改成激进清理。
+		free, _ := diskFreeBytes(m.dir)
+		window := retentionWindow(hours, free, m.workspaceMinFreeMB())
+		if window <= 0 {
+			return
+		}
+		if window < time.Duration(hours)*time.Hour {
+			log.Printf("[workspace-retention] 可用空间仅 %.0f MB，进入紧急模式（窗口 %v）",
+				float64(free)/1048576, window)
+		}
+		n, freed, err := m.purgeIdleWorkspaceCaches(window)
 		if err != nil {
 			log.Printf("[workspace-retention] 清理失败: %v", err)
 			return
 		}
 		if n > 0 {
-			log.Printf("[workspace-retention] 已清理 %d 个已结束意图的缓存，释放 %.1f MB（保留窗口 %dh）",
-				n, float64(freed)/1048576, hours)
+			log.Printf("[workspace-retention] 已清理 %d 个已结束意图的缓存，释放 %.1f MB（窗口 %v）",
+				n, float64(freed)/1048576, window)
+		}
+		// dataDir 之外的包管理器缓存（pip/npm/部署自带），同一个窗口。
+		if cn, cfreed := m.purgeExtraCacheDirs(window); cn > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 个外部缓存目录，释放 %.1f MB",
+				cn, float64(cfreed)/1048576)
 		}
 	}
 	clean()
@@ -171,18 +333,23 @@ type workspaceIntent struct {
 
 // purgeIdleWorkspaceCaches 清理已结束意图目录里可再获取的缓存。
 //
+// window 是本轮使用的保留窗口：正常模式下由 tasks.cache_retention_hours
+// 决定，磁盘告急时由 retentionWindow 缩短到 emergencyWindow。
+//
 // 返回 (清理了几个意图目录, 释放字节数, error)。
 // 数据库查询失败时返回 error 且一个都不删 —— 不能把"查不到"当成"都过期了"。
-func (m *Manager) purgeIdleWorkspaceCaches(hours int) (int, int64, error) {
-	if hours <= 0 {
+func (m *Manager) purgeIdleWorkspaceCaches(window time.Duration) (int, int64, error) {
+	if window <= 0 {
 		return 0, 0, nil
 	}
-	cacheCutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
-	repoHours := hours
-	if repoHours < workspaceRepoMinHours {
-		repoHours = workspaceRepoMinHours
+	cacheCutoff := time.Now().Add(-window)
+	// 源码副本即便在紧急模式下也等满 24 小时：它们重新克隆可能要几十分钟，
+	// 而且有些目标可能已经 clone 不到了。
+	repoWindow := window
+	if repoWindow < workspaceRepoMinHours*time.Hour {
+		repoWindow = workspaceRepoMinHours * time.Hour
 	}
-	repoCutoff := time.Now().Add(-time.Duration(repoHours) * time.Hour)
+	repoCutoff := time.Now().Add(-repoWindow)
 
 	// 终态意图：这些意图的 worker 已经退场，工作区不会再有新增产出。
 	// 注意 kind 用的是数据库里的实际取值，见 db/exploration.go。

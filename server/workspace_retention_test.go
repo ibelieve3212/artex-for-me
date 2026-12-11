@@ -157,6 +157,86 @@ func TestPruneWorkspaceDirRemovesArchives(t *testing.T) {
 	}
 }
 
+// TestRetentionWindow 固定紧急模式的取舍：磁盘充裕走正常窗口，
+// 低于阈值缩短到 emergencyWindow，阈值设 0 或读不到剩余空间时不动。
+func TestRetentionWindow(t *testing.T) {
+	cases := []struct {
+		name    string
+		hours   int
+		free    int64
+		minFree int
+		want    time.Duration
+	}{
+		{"关闭", 0, 10 << 30, 3000, 0},
+		{"磁盘充裕", 6, 10 << 30, 3000, 6 * time.Hour},
+		{"低于阈值进紧急模式", 6, 1 << 30, 3000, emergencyWindow},
+		{"阈值设 0 = 关闭紧急模式", 6, 1 << 20, 0, 6 * time.Hour},
+		{"读不到剩余空间按正常窗口", 6, 0, 3000, 6 * time.Hour},
+		{"自定义窗口", 2, 10 << 30, 3000, 2 * time.Hour},
+	}
+	for _, c := range cases {
+		if got := retentionWindow(c.hours, c.free, c.minFree); got != c.want {
+			t.Errorf("%s: retentionWindow(%d, %d, %d)=%v，期望 %v",
+				c.name, c.hours, c.free, c.minFree, got, c.want)
+		}
+	}
+}
+
+// TestSafeExtraCacheDir 盯的是「设置写错就删到整片目录」这个风险。
+func TestSafeExtraCacheDir(t *testing.T) {
+	okPaths := []string{
+		"/root/.cache/pip",
+		"/state/cache/npm",
+		"/var/cache/apt",
+	}
+	for _, p := range okPaths {
+		if !safeExtraCacheDir(p) {
+			t.Errorf("应放行: %s", p)
+		}
+	}
+	// 这些必须拒绝：根、空、单层目录、trailing slash 的根、浏览器目录。
+	badPaths := []string{
+		"", "   ", "/", "//", "/root", "/tmp", "/state",
+		"/root/.cache/ms-playwright",
+	}
+	for _, p := range badPaths {
+		if safeExtraCacheDir(p) {
+			t.Errorf("应拒绝: %q", p)
+		}
+	}
+}
+
+// TestPurgeExtraCacheDirs 验证 dataDir 之外的缓存：过期清、刚写的留、
+// 浏览器目录绝不动。
+func TestPurgeExtraCacheDirs(t *testing.T) {
+	root := t.TempDir()
+	cacheHome := filepath.Join(root, "cache")
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	mkFiles(t, cacheHome, 48*time.Hour,
+		"pip/http/body.bin",
+		"ms-playwright/chromium-1255/chrome", // 浏览器：必须留
+	)
+	mkFiles(t, cacheHome, 0, "npm/_cacache/index") // 窗口内刚写过
+
+	m := &Manager{dir: root}
+	n, freed := m.purgeExtraCacheDirs(6 * time.Hour)
+	if n != 1 {
+		t.Fatalf("应清 1 个缓存目录（pip），实际 %d", n)
+	}
+	if freed <= 0 {
+		t.Fatal("报告释放 0 字节")
+	}
+	if exists(filepath.Join(cacheHome, "pip")) {
+		t.Error("过期的 pip 缓存没被清")
+	}
+	if !exists(filepath.Join(cacheHome, "npm/_cacache/index")) {
+		t.Error("窗口内的 npm 缓存被误删")
+	}
+	if !exists(filepath.Join(cacheHome, "ms-playwright/chromium-1255/chrome")) {
+		t.Error("浏览器目录被误删 —— broker 可能正在用")
+	}
+}
+
 // TestPruneWorkspaceDirIsAllOrNothing 固定删除粒度：命中白名单的目录是**整体**
 // 判定、整体删除的。一个 node_modules 里只要还有窗口内的写入，整棵目录都保留 ——
 // 删掉一半模块树等于把工作区弄成坏的，而坏的工作区比占空间的工作区更贵。
@@ -302,7 +382,7 @@ func TestPurgeIdleWorkspaceCachesUsesTaskID(t *testing.T) {
 	decoy := filepath.Join(m.dir, "tasks", "970002", "i970003")
 	mkFiles(t, decoy, 48*time.Hour, "node_modules/x.js", "cmd-output/scan.txt")
 
-	n, _, err := m.purgeIdleWorkspaceCaches(1)
+	n, _, err := m.purgeIdleWorkspaceCaches(time.Hour)
 	if err != nil {
 		t.Fatalf("purge: %v", err)
 	}
