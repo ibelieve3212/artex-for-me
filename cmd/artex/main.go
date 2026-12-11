@@ -82,6 +82,10 @@ func run() int {
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
 
+	// 可选调试端口（默认关闭）：ARTEX_PPROF=1 时在 127.0.0.1:6060 暴露 pprof，
+	// 用来回答「CPU 花在哪」。见 pprof.go。
+	startPprof()
+
 	// Self-update bootstrap: swap in a staged binary, or count a post-swap boot
 	// attempt and roll back if the new build keeps dying. Must run before we open
 	// the stores or bind a port — this may end with "exit and let the start script
