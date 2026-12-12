@@ -1,0 +1,10 @@
+[Unit]
+Description=每 3 分钟检查一次 WARP 隧道
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=3min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
