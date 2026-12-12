@@ -34,6 +34,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import {
@@ -89,6 +90,10 @@ export default function StoragePage() {
   const [categories, setCategories] = React.useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const [ignoreIdle, setIgnoreIdle] = React.useState(false);
+  // 自动清理的两个参数。初值从 overview 带回来，保存后以后端返回值为准。
+  const [cacheHours, setCacheHours] = React.useState<string>("6");
+  const [minFreeMB, setMinFreeMB] = React.useState<string>("3000");
+  const [savingSettings, setSavingSettings] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [report, setReport] = React.useState<StorageReclaimReport | null>(null);
 
@@ -116,6 +121,36 @@ export default function StoragePage() {
     const t = window.setTimeout(() => void load(false), 2000);
     return () => window.clearTimeout(t);
   }, [ov?.scanning, load]);
+
+  // 只播种一次：轮询刷新不能把用户正在编辑的输入框覆盖掉。
+  const seeded = React.useRef(false);
+  React.useEffect(() => {
+    if (!ov || seeded.current) return;
+    seeded.current = true;
+    setCacheHours(String(ov.cache_hours ?? 6));
+    setMinFreeMB(String(ov.min_free_mb ?? 3000));
+  }, [ov]);
+
+  const saveSettings = async () => {
+    const h = Number(cacheHours);
+    const mb = Number(minFreeMB);
+    if (!Number.isFinite(h) || !Number.isFinite(mb) || h < 0 || mb < 0) {
+      toast.error("两个值都必须是非负数字");
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      const res = await api.storageSaveSettings({ cache_hours: Math.round(h), min_free_mb: Math.round(mb) });
+      setCacheHours(String(res.cache_hours));
+      setMinFreeMB(String(res.min_free_mb));
+      toast.success("已保存，自动清理下一轮生效");
+      void load(true);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "保存失败");
+    } finally {
+      setSavingSettings(false);
+    }
+  };
 
   const rows = React.useMemo<StorageTaskRow[]>(() => ov?.tasks ?? [], [ov]);
   const labels = ov?.labels ?? {};
@@ -232,10 +267,52 @@ export default function StoragePage() {
             />
           </div>
           <div className="text-xs text-muted-foreground">
-            回收窗口：缓存类 {ov?.window_hours ?? 0} 小时静默，源码副本与 work/ 目录{" "}
-            {ov?.repo_window_hours ?? 0} 小时静默。
+            自动清理每 10 分钟跑一次，按下面的参数在后台回收已结束意图的缓存。
             {ov?.scanned_at ? ` 上次扫描 ${fmtTime(ov.scanned_at)}。` : ""}
             {ov?.error ? ` 扫描告警：${ov.error}` : ""}
+          </div>
+          <Separator />
+          <div className="flex flex-wrap items-end gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-muted-foreground">
+                自动清理窗口（小时）
+              </label>
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-8 w-24"
+                  inputMode="numeric"
+                  value={cacheHours}
+                  onChange={(e) => setCacheHours(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  静默满这么多小时才清；0 = 关闭自动清理
+                </span>
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-muted-foreground">
+                紧急模式阈值（MB）
+              </label>
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-8 w-24"
+                  inputMode="numeric"
+                  value={minFreeMB}
+                  onChange={(e) => setMinFreeMB(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  可用空间低于此值时窗口缩到 10 分钟；0 = 关闭
+                </span>
+              </div>
+            </div>
+            <Button size="sm" variant="outline" disabled={savingSettings} onClick={() => void saveSettings()}>
+              {savingSettings ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
+              保存
+            </Button>
+            <span className="pb-2 text-xs text-muted-foreground">
+              当前生效：{ov?.window_hours ?? 0} 小时窗口 / 源码副本与 work/{" "}
+              {ov?.repo_window_hours ?? 0} 小时
+            </span>
           </div>
         </CardContent>
       </Card>

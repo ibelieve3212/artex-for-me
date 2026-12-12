@@ -226,6 +226,17 @@ func (m *Manager) workspaceMinFreeMB() int {
 	return n
 }
 
+// SetWorkspaceMinFreeMB 写紧急模式的磁盘阈值（MB，0 = 关闭紧急模式）。
+//
+// 自动清理每轮重新读一次设置，所以改完即时生效、不用重启：下一轮
+// startWorkspaceRetention 就会按新阈值决定要不要把窗口缩到 10 分钟。
+func (m *Manager) SetWorkspaceMinFreeMB(mb int) error {
+	if mb < 0 {
+		mb = 0
+	}
+	return m.pg.SetSetting(settingWorkspaceMinFreeMB, strconv.Itoa(mb))
+}
+
 // retentionWindow 返回这一轮实际使用的保留窗口。
 //
 // 磁盘充裕 → 正常窗口（hours）。

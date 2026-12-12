@@ -338,6 +338,10 @@ export interface StorageOverview {
   tasks_bytes: number;
   window_hours: number;
   repo_window_hours: number;
+  // 自动清理的两个可调参数（原值）：cache_hours=0 关闭自动清理，
+  // min_free_mb=0 关闭紧急模式。window_hours 是它们的实际生效结果。
+  cache_hours: number;
+  min_free_mb: number;
   categories: string[];
   labels: Record<string, string>;
   tasks: StorageTaskRow[];
@@ -378,6 +382,10 @@ export const api = {
     get<StorageOverview>(`/storage/overview${refresh ? "?refresh=1" : ""}`),
   storageReclaim: (body: StorageReclaimRequest) =>
     post<StorageReclaimReport>("/storage/reclaim", body),
+  // 自动清理的两个参数。两个字段都可空：只改一个不必把另一个也传上来。
+  // 0 有特殊语义：cache_hours=0 关闭自动清理，min_free_mb=0 关闭紧急模式。
+  storageSaveSettings: (body: { cache_hours?: number; min_free_mb?: number }) =>
+    post<{ cache_hours: number; min_free_mb: number }>("/storage/settings", body),
 
   // ---- 破甲（模型拒答处理） ----
   // 三层防线：词表改写 → 拒答嗅探+梯度重试 → 兜底模型。

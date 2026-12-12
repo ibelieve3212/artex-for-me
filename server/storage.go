@@ -58,17 +58,21 @@ type storageTaskRow struct {
 
 // storageOverview 是 GET /api/storage/overview 的响应。
 type storageOverview struct {
-	ScannedAt       time.Time         `json:"scanned_at"`
-	Scanning        bool              `json:"scanning"`
-	FreeBytes       int64             `json:"free_bytes"`
-	DiskBytes       int64             `json:"disk_bytes"`
-	TasksBytes      int64             `json:"tasks_bytes"`
-	WindowHours     int               `json:"window_hours"`
-	RepoWindowHours int               `json:"repo_window_hours"`
-	Categories      []string          `json:"categories"`
-	Labels          map[string]string `json:"labels"`
-	Tasks           []storageTaskRow  `json:"tasks"`
-	Error           string            `json:"error,omitempty"`
+	ScannedAt       time.Time `json:"scanned_at"`
+	Scanning        bool      `json:"scanning"`
+	FreeBytes       int64     `json:"free_bytes"`
+	DiskBytes       int64     `json:"disk_bytes"`
+	TasksBytes      int64     `json:"tasks_bytes"`
+	WindowHours     int       `json:"window_hours"`
+	RepoWindowHours int       `json:"repo_window_hours"`
+	// CacheHours / MinFreeMB 是自动清理的两个可调参数（原值，0 有特殊含义：
+	// CacheHours=0 关闭自动清理，MinFreeMB=0 关闭紧急模式）。
+	CacheHours int               `json:"cache_hours"`
+	MinFreeMB  int               `json:"min_free_mb"`
+	Categories []string          `json:"categories"`
+	Labels     map[string]string `json:"labels"`
+	Tasks      []storageTaskRow  `json:"tasks"`
+	Error      string            `json:"error,omitempty"`
 }
 
 // storageScanState 是进程内的扫描缓存。同一时刻只允许一个扫描在跑 ——
@@ -261,6 +265,8 @@ func (s *Server) scanStorage() (storageOverview, error) {
 	if s.m.pg == nil {
 		return ov, errStorageNoDB
 	}
+	ov.CacheHours = s.m.workspaceCacheHours()
+	ov.MinFreeMB = s.m.workspaceMinFreeMB()
 
 	hours, repoHours, cacheCutoff, repoCutoff := s.storageWindow(false)
 	ov.WindowHours, ov.RepoWindowHours = hours, repoHours
@@ -326,6 +332,62 @@ func (s *Server) scanStorage() (storageOverview, error) {
 		return ov.Tasks[i].TaskID < ov.Tasks[j].TaskID
 	})
 	return ov, nil
+}
+
+// storageSettingsRequest 是 POST /api/storage/settings 的请求体。
+// 两个字段都可空：只改一个不必把另一个也传上来。
+type storageSettingsRequest struct {
+	CacheHours *int `json:"cache_hours"`
+	MinFreeMB  *int `json:"min_free_mb"`
+}
+
+// storageSaveSettings 调自动清理的两个参数。
+//
+// 改完即时生效：startWorkspaceRetention 每轮都会重新读一次设置，不需要重启。
+// 上限取得很宽（30 天 / 1 TB 的阈值），只是为了挡住明显的手滑，不是在替用户
+// 做决定；真正的语义开关是 0 —— CacheHours=0 关掉自动清理，MinFreeMB=0 关掉
+// 紧急模式。
+func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
+	var body storageSettingsRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err := dec.Decode(&body); err != nil {
+		writeErr(w, 400, "请求体解析失败: "+err.Error())
+		return
+	}
+	if body.CacheHours == nil && body.MinFreeMB == nil {
+		writeErr(w, 400, "cache_hours 与 min_free_mb 至少要给一个")
+		return
+	}
+	if body.CacheHours != nil {
+		if *body.CacheHours < 0 || *body.CacheHours > 24*30 {
+			writeErr(w, 400, "cache_hours 必须在 0..720 之间（0 = 关闭自动清理）")
+			return
+		}
+		if err := s.m.SetWorkspaceCacheHours(*body.CacheHours); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.MinFreeMB != nil {
+		if *body.MinFreeMB < 0 || *body.MinFreeMB > 1<<20 {
+			writeErr(w, 400, "min_free_mb 必须在 0..1048576 之间（0 = 关闭紧急模式）")
+			return
+		}
+		if err := s.m.SetWorkspaceMinFreeMB(*body.MinFreeMB); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	// 窗口变了，缓存里的「可回收」数字是按旧窗口算的，作废重扫。
+	s.storage.mu.Lock()
+	s.storage.at = time.Time{}
+	s.storage.mu.Unlock()
+	log.Printf("[storage] 自动清理参数已更新：窗口 %dh，紧急阈值 %d MB",
+		s.m.workspaceCacheHours(), s.m.workspaceMinFreeMB())
+	writeJSON(w, 200, map[string]any{
+		"cache_hours": s.m.workspaceCacheHours(),
+		"min_free_mb": s.m.workspaceMinFreeMB(),
+	})
 }
 
 // storageReclaimRequest 是 POST /api/storage/reclaim 的请求体。
