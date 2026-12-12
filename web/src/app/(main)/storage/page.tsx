@@ -47,6 +47,7 @@ import {
 } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import type {
+  IntentRecord,
   StorageOverview,
   StorageQuickCleanReport,
   StorageReclaimReport,
@@ -103,6 +104,11 @@ export default function StoragePage() {
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [quickBusy, setQuickBusy] = React.useState(false);
   const [quickReport, setQuickReport] = React.useState<StorageQuickCleanReport | null>(null);
+  // 意图收敛：记录完整片删的模式开关 + 记录列表 + 记录查看。
+  const [cleanupDelete, setCleanupDelete] = React.useState(false);
+  const [records, setRecords] = React.useState<IntentRecord[]>([]);
+  const [recordsLoading, setRecordsLoading] = React.useState(false);
+  const [recordView, setRecordView] = React.useState<Record<string, unknown> | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [report, setReport] = React.useState<StorageReclaimReport | null>(null);
 
@@ -138,7 +144,40 @@ export default function StoragePage() {
     seeded.current = true;
     setCacheHours(String(ov.cache_hours ?? 6));
     setMinFreeMB(String(ov.min_free_mb ?? 3000));
+    setCleanupDelete(ov.cleanup_mode === "delete");
   }, [ov]);
+
+  const loadRecords = React.useCallback(async () => {
+    setRecordsLoading(true);
+    try {
+      setRecords(await api.storageRecords(undefined, 100));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "读取记录失败");
+    } finally {
+      setRecordsLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadRecords();
+  }, [loadRecords]);
+
+  const runConverge = async () => {
+    try {
+      await api.storageConverge();
+      toast.success("已触发一轮收敛，稍后刷新记录");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "触发失败");
+    }
+  };
+
+  const viewRecord = async (id: number) => {
+    try {
+      setRecordView(await api.storageRecordContent(id));
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "读取记录失败");
+    }
+  };
 
   const saveSettings = async () => {
     const h = Number(cacheHours);
@@ -149,9 +188,14 @@ export default function StoragePage() {
     }
     setSavingSettings(true);
     try {
-      const res = await api.storageSaveSettings({ cache_hours: Math.round(h), min_free_mb: Math.round(mb) });
+      const res = await api.storageSaveSettings({
+        cache_hours: Math.round(h),
+        min_free_mb: Math.round(mb),
+        cleanup_mode: cleanupDelete ? "delete" : "record",
+      });
       setCacheHours(String(res.cache_hours));
       setMinFreeMB(String(res.min_free_mb));
+      setCleanupDelete(res.cleanup_mode === "delete");
       toast.success("已保存，自动清理下一轮生效");
       void load(true);
     } catch (e) {
@@ -344,6 +388,10 @@ export default function StoragePage() {
                 </span>
               </div>
             </div>
+            <label className="flex cursor-pointer items-center gap-2 pb-2 text-xs text-muted-foreground">
+              <Switch checked={cleanupDelete} onCheckedChange={setCleanupDelete} />
+              意图结束后整片删工作区（当前{cleanupDelete ? "：删" : "：只记录"}）
+            </label>
             <Button size="sm" variant="outline" disabled={savingSettings} onClick={() => void saveSettings()}>
               {savingSettings ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
               保存
@@ -516,6 +564,82 @@ export default function StoragePage() {
         </CardContent>
       </Card>
 
+      {/* 意图记录 */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardTitle className="text-sm">
+            意图记录（{records.length} 条）· 结束后先记录，再决定删不删
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={() => void runConverge()}>
+              立即收敛一轮
+            </Button>
+            <Button size="sm" variant="ghost" disabled={recordsLoading} onClick={() => void loadRecords()}>
+              {recordsLoading ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
+              刷新
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-16">任务</TableHead>
+                <TableHead className="w-20">意图</TableHead>
+                <TableHead className="w-24">状态</TableHead>
+                <TableHead>摘要</TableHead>
+                <TableHead className="w-20 text-right">文件</TableHead>
+                <TableHead className="w-28 text-right">释放</TableHead>
+                <TableHead className="w-20">已删</TableHead>
+                <TableHead className="w-40">时间</TableHead>
+                <TableHead className="w-16" />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {records.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={9} className="py-8 text-center text-sm text-muted-foreground">
+                    还没有记录 —— 意图结束后会在下一轮收敛时生成
+                  </TableCell>
+                </TableRow>
+              ) : (
+                records.map((r) => (
+                  <TableRow key={r.ID}>
+                    <TableCell className="font-mono text-xs">#{r.TaskID}</TableCell>
+                    <TableCell className="font-mono text-xs">i{r.IntentID}</TableCell>
+                    <TableCell>
+                      <Badge variant="secondary">{STATUS_LABELS[r.State] ?? r.State}</Badge>
+                    </TableCell>
+                    <TableCell className="max-w-[26rem] truncate" title={r.Summary}>
+                      {r.Summary || "—"}
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs">{r.FileCount}</TableCell>
+                    <TableCell className="text-right font-mono text-xs">
+                      {r.FreedBytes > 0 ? fmtBytes(r.FreedBytes) : "—"}
+                    </TableCell>
+                    <TableCell>
+                      {r.Deleted ? (
+                        <Badge>已删</Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">保留</span>
+                      )}
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">
+                      {fmtTime(r.CreatedAt)}
+                    </TableCell>
+                    <TableCell>
+                      <Button size="sm" variant="ghost" onClick={() => void viewRecord(r.ID)}>
+                        查看
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
       {/* 报告 */}
       {report ? (
         <Card>
@@ -649,6 +773,28 @@ export default function StoragePage() {
               {quickBusy ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
               确认清理
             </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={!!recordView}
+        onOpenChange={(open) => {
+          if (!open) setRecordView(null);
+        }}
+      >
+        <AlertDialogContent className="max-w-3xl">
+          <AlertDialogHeader>
+            <AlertDialogTitle>意图记录内容</AlertDialogTitle>
+            <AlertDialogDescription>
+              收敛时落盘的 JSON：结论 + 该意图的 fact 引用 + 文件清单 + 可复用脚本。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <pre className="max-h-[60vh] overflow-auto rounded-md border bg-muted p-3 text-[11px] leading-relaxed">
+            {recordView ? JSON.stringify(recordView, null, 2) : ""}
+          </pre>
+          <AlertDialogFooter>
+            <AlertDialogAction onClick={() => setRecordView(null)}>关闭</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

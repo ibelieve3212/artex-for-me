@@ -67,12 +67,17 @@ type storageOverview struct {
 	RepoWindowHours int       `json:"repo_window_hours"`
 	// CacheHours / MinFreeMB 是自动清理的两个可调参数（原值，0 有特殊含义：
 	// CacheHours=0 关闭自动清理，MinFreeMB=0 关闭紧急模式）。
-	CacheHours int               `json:"cache_hours"`
-	MinFreeMB  int               `json:"min_free_mb"`
-	Categories []string          `json:"categories"`
-	Labels     map[string]string `json:"labels"`
-	Tasks      []storageTaskRow  `json:"tasks"`
-	Error      string            `json:"error,omitempty"`
+	CacheHours int `json:"cache_hours"`
+	MinFreeMB  int `json:"min_free_mb"`
+	// 意图收敛的三个参数：模式（record / delete）、结束后延迟多少秒开始收敛、
+	// 记录保留多少天。
+	CleanupMode         string            `json:"cleanup_mode"`
+	CleanupDelaySeconds int               `json:"cleanup_delay_seconds"`
+	RecordRetentionDays int               `json:"record_retention_days"`
+	Categories          []string          `json:"categories"`
+	Labels              map[string]string `json:"labels"`
+	Tasks               []storageTaskRow  `json:"tasks"`
+	Error               string            `json:"error,omitempty"`
 }
 
 // storageScanState 是进程内的扫描缓存。同一时刻只允许一个扫描在跑 ——
@@ -267,6 +272,9 @@ func (s *Server) scanStorage() (storageOverview, error) {
 	}
 	ov.CacheHours = s.m.workspaceCacheHours()
 	ov.MinFreeMB = s.m.workspaceMinFreeMB()
+	ov.CleanupMode = s.m.cleanupMode()
+	ov.CleanupDelaySeconds = int(s.m.cleanupDelay() / time.Second)
+	ov.RecordRetentionDays = s.m.recordRetentionDays()
 
 	hours, repoHours, cacheCutoff, repoCutoff := s.storageWindow(false)
 	ov.WindowHours, ov.RepoWindowHours = hours, repoHours
@@ -339,6 +347,10 @@ func (s *Server) scanStorage() (storageOverview, error) {
 type storageSettingsRequest struct {
 	CacheHours *int `json:"cache_hours"`
 	MinFreeMB  *int `json:"min_free_mb"`
+	// 意图收敛：record = 只记录不删（默认），delete = 记录完就整片删。
+	CleanupMode         *string `json:"cleanup_mode"`
+	CleanupDelaySeconds *int    `json:"cleanup_delay_seconds"`
+	RecordRetentionDays *int    `json:"record_retention_days"`
 }
 
 // storageSaveSettings 调自动清理的两个参数。
@@ -354,8 +366,9 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "请求体解析失败: "+err.Error())
 		return
 	}
-	if body.CacheHours == nil && body.MinFreeMB == nil {
-		writeErr(w, 400, "cache_hours 与 min_free_mb 至少要给一个")
+	if body.CacheHours == nil && body.MinFreeMB == nil &&
+		body.CleanupMode == nil && body.CleanupDelaySeconds == nil && body.RecordRetentionDays == nil {
+		writeErr(w, 400, "至少要给一个要修改的参数")
 		return
 	}
 	if body.CacheHours != nil {
@@ -378,6 +391,37 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.CleanupMode != nil {
+		mode := strings.TrimSpace(*body.CleanupMode)
+		if mode != cleanupModeRecord && mode != cleanupModeDelete {
+			writeErr(w, 400, "cleanup_mode 只能是 record（只记录）或 delete（记录后删除）")
+			return
+		}
+		if err := s.m.SetCleanupMode(mode); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.CleanupDelaySeconds != nil {
+		if *body.CleanupDelaySeconds < 0 || *body.CleanupDelaySeconds > 86400 {
+			writeErr(w, 400, "cleanup_delay_seconds 必须在 0..86400 之间")
+			return
+		}
+		if err := s.m.SetCleanupDelay(*body.CleanupDelaySeconds); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if body.RecordRetentionDays != nil {
+		if *body.RecordRetentionDays < 0 || *body.RecordRetentionDays > 3650 {
+			writeErr(w, 400, "record_retention_days 必须在 0..3650 之间（0 = 永久保留）")
+			return
+		}
+		if err := s.m.SetRecordRetentionDays(*body.RecordRetentionDays); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	// 窗口变了，缓存里的「可回收」数字是按旧窗口算的，作废重扫。
 	s.storage.mu.Lock()
 	s.storage.at = time.Time{}
@@ -385,8 +429,11 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[storage] 自动清理参数已更新：窗口 %dh，紧急阈值 %d MB",
 		s.m.workspaceCacheHours(), s.m.workspaceMinFreeMB())
 	writeJSON(w, 200, map[string]any{
-		"cache_hours": s.m.workspaceCacheHours(),
-		"min_free_mb": s.m.workspaceMinFreeMB(),
+		"cache_hours":           s.m.workspaceCacheHours(),
+		"min_free_mb":           s.m.workspaceMinFreeMB(),
+		"cleanup_mode":          s.m.cleanupMode(),
+		"cleanup_delay_seconds": int(s.m.cleanupDelay() / time.Second),
+		"record_retention_days": s.m.recordRetentionDays(),
 	})
 }
 

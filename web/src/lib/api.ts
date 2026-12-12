@@ -342,6 +342,10 @@ export interface StorageOverview {
   // min_free_mb=0 关闭紧急模式。window_hours 是它们的实际生效结果。
   cache_hours: number;
   min_free_mb: number;
+  // 意图收敛：record = 只记录不删，delete = 记录完整片删。
+  cleanup_mode: "record" | "delete";
+  cleanup_delay_seconds: number;
+  record_retention_days: number;
   categories: string[];
   labels: Record<string, string>;
   tasks: StorageTaskRow[];
@@ -371,6 +375,24 @@ export interface StorageReclaimReport {
   tasks: StorageReclaimTaskReport[];
 }
 
+// 意图收敛记录：内容落盘（json.gz），这里只是索引。
+export interface IntentRecord {
+  ID: number;
+  TaskID: number;
+  IntentID: number;
+  State: string;
+  Summary: string;
+  RecordPath: string;
+  FileCount: number;
+  TotalBytes: number;
+  FreedBytes: number;
+  Deleted: boolean;
+  Degraded: boolean;
+  Error: string;
+  CreatedAt: string;
+  CompletedAt: string | null;
+}
+
 // 手动快速清理的报告：它不按任务分组，只关心「删了哪些目录、腾了多少」。
 export interface StorageQuickCleanReport {
   dry_run: boolean;
@@ -394,12 +416,32 @@ export const api = {
     post<StorageReclaimReport>("/storage/reclaim", body),
   // 自动清理的两个参数。两个字段都可空：只改一个不必把另一个也传上来。
   // 0 有特殊语义：cache_hours=0 关闭自动清理，min_free_mb=0 关闭紧急模式。
-  storageSaveSettings: (body: { cache_hours?: number; min_free_mb?: number }) =>
-    post<{ cache_hours: number; min_free_mb: number }>("/storage/settings", body),
+  storageSaveSettings: (body: {
+    cache_hours?: number;
+    min_free_mb?: number;
+    cleanup_mode?: "record" | "delete";
+    cleanup_delay_seconds?: number;
+    record_retention_days?: number;
+  }) =>
+    post<{
+      cache_hours: number;
+      min_free_mb: number;
+      cleanup_mode: "record" | "delete";
+      cleanup_delay_seconds: number;
+      record_retention_days: number;
+    }>("/storage/settings", body),
   // 手动快速清理：只清已结束意图的派生目录（源码副本/解包/构建/临时），
   // 保留 cmd-output、screenshots、artifacts、releases。
   storageQuickClean: (body: { dry_run?: boolean; idle_minutes?: number }) =>
     post<StorageQuickCleanReport>("/storage/quick-clean", body),
+  // 意图收敛：记录列表 / 单条记录内容 / 手动触发一轮。
+  storageRecords: (taskId?: number, limit = 200) =>
+    get<{ records: IntentRecord[] }>(
+      `/storage/records?limit=${limit}${taskId ? `&task_id=${taskId}` : ""}`,
+    ).then((r) => r.records ?? []),
+  storageRecordContent: (id: number) =>
+    get<Record<string, unknown>>(`/storage/records/${id}/content`),
+  storageConverge: () => post<{ started: boolean; mode: string }>("/storage/converge", {}),
 
   // ---- 破甲（模型拒答处理） ----
   // 三层防线：词表改写 → 拒答嗅探+梯度重试 → 兜底模型。
