@@ -29,19 +29,24 @@ const maxLease = 45 * time.Minute
 // 4 核 3.9G 的机器就是被这样打死的（负载飙到 200+，SSH 都上不去）。
 //
 // 1000+ workers 调度设计：
-//   - 使用按 FIFO 排列的逐个 waiter 通道代替全员 broadcast（close(notify)），
-//     释放一个槽只精准唤醒队首 1 个等待者，彻底消除 1000 worker 惊群（O(1) 唤醒 vs O(N) 锁竞争）。
+//   - 使用侵入式 FIFO 双向链表 + sync.Pool 复用 waiter 通道 + 直接槽位交接（direct handoff）：
+//     Release() 直接把槽位过户给队首 waiter 并精准唤醒 1 个等待者，被唤醒者无需二次加锁，
+//     彻底消除 1000-worker 惊群、超发唤醒与长跑队列切片反复扩容；中途 ctx 取消也是 O(1)。
+//   - leases 使用环形缓冲队列，持续满载运行不反复扩容拷贝。
 //   - 支持运行期弹性调低有效并发上限（pressureCap）：当检测到系统高负载（CPU/内存压力）时，
 //     只收紧新槽放行速度、平稳排队而不是把宿主机打死。
 type Policy struct {
 	mu          sync.Mutex
-	waiters     []chan struct{} // FIFO 等待队列，Release 只精准唤醒 1 个 waiter（消除 1000-worker 惊群）
-	max         int             // 配置并发上限，<=0 表示不限制
-	pressureCap int             // 运行期压力自适应上限（0 = 不生效，>0 时取 min(max, pressureCap)）
-	queueCap    int             // <=0 表示排队不设上限
+	waitHead    *policyWaiter // FIFO 队首
+	waitTail    *policyWaiter // FIFO 队尾
+	max         int           // 配置并发上限，<=0 表示不限制
+	pressureCap int           // 运行期压力自适应上限（0 = 不生效，>0 时取 min(max, pressureCap)）
+	queueCap    int           // <=0 表示排队不设上限
 	inUse       int
 	waiting     int
-	leases      []time.Time // 每个占用槽的开始时间，与 inUse 同长
+	leases      []time.Time // 环形缓冲：每个占用槽的开始时间
+	leaseHead   int
+	leaseLen    int
 	brute       bool
 	// stats 用于说明闸门到底起没起作用（/api/settings 回显、排查用）
 	acquiredTotal uint64
@@ -49,6 +54,37 @@ type Policy struct {
 	rejectedTotal uint64
 	reclaimed     uint64
 	peak          int
+}
+
+type policyWaiter struct {
+	ch      chan struct{} // cap=1，由 sync.Pool 复用
+	prev    *policyWaiter
+	next    *policyWaiter
+	queued  bool // 是否仍在 waitHead..waitTail 链表中
+	granted bool // 是否已由 wakeEligibleLocked 直接过户槽位
+}
+
+var policyWaiterPool = sync.Pool{
+	New: func() any {
+		return &policyWaiter{ch: make(chan struct{}, 1)}
+	},
+}
+
+func getPolicyWaiter() *policyWaiter {
+	w := policyWaiterPool.Get().(*policyWaiter)
+	w.prev = nil
+	w.next = nil
+	w.queued = false
+	w.granted = false
+	return w
+}
+
+func putPolicyWaiter(w *policyWaiter) {
+	w.prev = nil
+	w.next = nil
+	w.queued = false
+	w.granted = false
+	policyWaiterPool.Put(w)
 }
 
 // NewPolicy 按生效配置建闸门。max/queueCap 由调用方从 config.Runtime 传进来。
@@ -119,8 +155,9 @@ func (p *Policy) BruteForceBlockEnabled() bool {
 
 // Acquire 申请一个执行槽，拿不到就进入 FIFO 队列阻塞排队；ctx 取消或排队已满时返回错误。
 //
-// 1000+ workers 并发下每个 waiter 持有独立信号通道，Release() 只精准唤醒队首 1 个
-// 等待者（O(1)），彻底避免 broadcast 唤醒全部 1000 个 goroutine 抢一把锁的惊群风暴。
+// 1000+ workers 并发下使用侵入式双向链表 + 槽位直接交接（direct handoff）：
+// Release() 直接把槽位过户给队首 1 个等待者，被唤醒者无需再次抢锁，
+// 入队/出队/取消全部 O(1) 且稳态零堆分配。
 func (p *Policy) Acquire(ctx context.Context) error {
 	p.mu.Lock()
 	p.reclaimLocked()
@@ -129,9 +166,9 @@ func (p *Policy) Acquire(ctx context.Context) error {
 		p.mu.Unlock()
 		return nil
 	}
-	if p.inUse < effMax && len(p.waiters) == 0 {
+	if p.inUse < effMax && p.waitHead == nil {
 		p.inUse++
-		p.leases = append(p.leases, time.Now())
+		p.pushLeaseLocked(time.Now())
 		p.acquiredTotal++
 		if p.inUse > p.peak {
 			p.peak = p.inUse
@@ -139,59 +176,51 @@ func (p *Policy) Acquire(ctx context.Context) error {
 		p.mu.Unlock()
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
 	if p.queueCap > 0 && p.waiting >= p.queueCap {
 		p.rejectedTotal++
 		p.mu.Unlock()
 		return ErrQueueFull
 	}
 
-	// 进入 FIFO 等待队列，只等待属于自己的唤醒通道。
-	ch := make(chan struct{})
-	p.waiters = append(p.waiters, ch)
-	p.waiting++
+	// 进入 FIFO 等待链表，只等待属于自己的复用通道。
+	w := getPolicyWaiter()
+	p.pushWaiterLocked(w)
 	p.queuedTotal++
 	p.mu.Unlock()
 
-	for {
-		select {
-		case <-ch:
-			// 被队首唤醒：重新校验槽位（可能被压力上限或并发 SetMax 调整）
-			p.mu.Lock()
-			p.reclaimLocked()
-			effMax = p.effectiveMaxLocked()
-			if effMax <= 0 {
-				p.mu.Unlock()
-				return nil
+	select {
+	case <-w.ch:
+		// 槽位已在 wakeEligibleLocked 中直接过户（或已切为不限流），无需二次加锁。
+		putPolicyWaiter(w)
+		return nil
+	case <-ctx.Done():
+		p.mu.Lock()
+		if w.queued {
+			p.unlinkWaiterLocked(w)
+		} else {
+			// 在 cancel 同时已被 wakeEligibleLocked 移出并发送了唤醒信号：排干通道并归还已过户的槽位。
+			select {
+			case <-w.ch:
+			default:
 			}
-			if p.inUse < effMax {
-				p.inUse++
-				p.leases = append(p.leases, time.Now())
-				p.acquiredTotal++
-				if p.inUse > p.peak {
-					p.peak = p.inUse
+			if w.granted {
+				if p.inUse > 0 {
+					p.inUse--
 				}
-				// 如果此时还有富余槽位（如 SetMax 调大），继续顺次唤醒下一位
-				p.wakeEligibleLocked()
-				p.mu.Unlock()
-				return nil
-			}
-			// 罕见情况（刚被唤醒瞬间 pressureCap 收紧）：插回队首继续等
-			ch = make(chan struct{})
-			p.waiters = append([]chan struct{}{ch}, p.waiters...)
-			p.waiting++
-			p.mu.Unlock()
-		case <-ctx.Done():
-			p.mu.Lock()
-			removed := p.removeWaiterLocked(ch)
-			if removed {
-				p.waiting--
-			} else {
-				// 刚好在 cancel 同时被移出队列并唤醒了：顺延唤醒下一个 waiter，避免槽位空置
+				if p.acquiredTotal > 0 {
+					p.acquiredTotal--
+				}
+				p.popNewestLeaseLocked()
 				p.wakeEligibleLocked()
 			}
-			p.mu.Unlock()
-			return ctx.Err()
 		}
+		p.mu.Unlock()
+		putPolicyWaiter(w)
+		return ctx.Err()
 	}
 }
 
@@ -201,32 +230,30 @@ func (p *Policy) Release() {
 	if p.inUse > 0 {
 		p.inUse--
 	}
-	if len(p.leases) > 0 {
-		p.leases = p.leases[1:]
-		if cap(p.leases) > 256 && len(p.leases)*4 < cap(p.leases) {
-			next := make([]time.Time, len(p.leases))
-			copy(next, p.leases)
-			p.leases = next
-		}
-	}
+	p.popOldestLeaseLocked()
 	p.wakeEligibleLocked()
 	p.mu.Unlock()
 }
 
 // reclaimLocked 回收超时未释放的槽（防 hook 链断导致永久卡死）。
 func (p *Policy) reclaimLocked() {
-	if len(p.leases) == 0 {
+	if p.leaseLen == 0 {
 		return
 	}
 	cut := time.Now().Add(-maxLease)
+	n := len(p.leases)
 	drop := 0
-	for drop < len(p.leases) && p.leases[drop].Before(cut) {
+	for drop < p.leaseLen && p.leases[(p.leaseHead+drop)%n].Before(cut) {
 		drop++
 	}
 	if drop == 0 {
 		return
 	}
-	p.leases = p.leases[drop:]
+	p.leaseHead = (p.leaseHead + drop) % n
+	p.leaseLen -= drop
+	if p.leaseLen == 0 {
+		p.leaseHead = 0
+	}
 	p.inUse -= drop
 	if p.inUse < 0 {
 		p.inUse = 0
@@ -235,50 +262,122 @@ func (p *Policy) reclaimLocked() {
 	p.wakeEligibleLocked()
 }
 
-// wakeEligibleLocked 按当前可用槽位数精准唤醒对应数量的队首 waiter。
+// wakeEligibleLocked 按当前可用槽位数直接过户并唤醒对应数量的队首 waiter。
 // 若有效上限为不限（<=0），一次性唤醒全部排队者。
 func (p *Policy) wakeEligibleLocked() {
-	if len(p.waiters) == 0 {
+	if p.waitHead == nil {
 		return
 	}
 	effMax := p.effectiveMaxLocked()
-	toWake := len(p.waiters)
-	if effMax > 0 {
-		avail := effMax - p.inUse
-		if avail <= 0 {
-			return
+	if effMax <= 0 {
+		for p.waitHead != nil {
+			w := p.waitHead
+			p.unlinkWaiterLocked(w)
+			w.granted = false
+			w.ch <- struct{}{}
 		}
-		// 每次唤醒 1 个（或不超过可用空槽数），由被唤醒者在拿到槽后链式唤醒后续，
-		// 既避免超发唤醒也保证高并发释放时满速吞吐。
-		if toWake > avail {
-			toWake = avail
+		return
+	}
+	if p.inUse >= effMax {
+		return
+	}
+	now := time.Now()
+	for p.waitHead != nil && p.inUse < effMax {
+		w := p.waitHead
+		p.unlinkWaiterLocked(w)
+		p.inUse++
+		p.pushLeaseLocked(now)
+		p.acquiredTotal++
+		if p.inUse > p.peak {
+			p.peak = p.inUse
 		}
-	}
-	for i := 0; i < toWake; i++ {
-		ch := p.waiters[i]
-		p.waiters[i] = nil
-		close(ch)
-	}
-	p.waiters = p.waiters[toWake:]
-	p.waiting -= toWake
-	if p.waiting < 0 {
-		p.waiting = 0
-	}
-	if len(p.waiters) == 0 && cap(p.waiters) > 256 {
-		p.waiters = nil
+		w.granted = true
+		w.ch <- struct{}{}
 	}
 }
 
-func (p *Policy) removeWaiterLocked(target chan struct{}) bool {
-	for i, ch := range p.waiters {
-		if ch == target {
-			copy(p.waiters[i:], p.waiters[i+1:])
-			p.waiters[len(p.waiters)-1] = nil
-			p.waiters = p.waiters[:len(p.waiters)-1]
-			return true
+func (p *Policy) pushWaiterLocked(w *policyWaiter) {
+	w.prev = p.waitTail
+	w.next = nil
+	w.queued = true
+	if p.waitTail != nil {
+		p.waitTail.next = w
+	} else {
+		p.waitHead = w
+	}
+	p.waitTail = w
+	p.waiting++
+}
+
+func (p *Policy) unlinkWaiterLocked(w *policyWaiter) {
+	if !w.queued {
+		return
+	}
+	if w.prev != nil {
+		w.prev.next = w.next
+	} else {
+		p.waitHead = w.next
+	}
+	if w.next != nil {
+		w.next.prev = w.prev
+	} else {
+		p.waitTail = w.prev
+	}
+	w.prev = nil
+	w.next = nil
+	w.queued = false
+	if p.waiting > 0 {
+		p.waiting--
+	}
+}
+
+func (p *Policy) pushLeaseLocked(t time.Time) {
+	if p.leaseLen == len(p.leases) {
+		newCap := len(p.leases) * 2
+		if newCap < 32 {
+			newCap = 32
+		}
+		next := make([]time.Time, newCap)
+		if p.leaseLen > 0 {
+			n := copy(next, p.leases[p.leaseHead:])
+			copy(next[n:], p.leases[:p.leaseHead])
+		}
+		p.leases = next
+		p.leaseHead = 0
+	}
+	idx := (p.leaseHead + p.leaseLen) % len(p.leases)
+	p.leases[idx] = t
+	p.leaseLen++
+}
+
+func (p *Policy) popOldestLeaseLocked() {
+	if p.leaseLen == 0 {
+		return
+	}
+	p.leaseHead++
+	if p.leaseHead == len(p.leases) {
+		p.leaseHead = 0
+	}
+	p.leaseLen--
+	if p.leaseLen == 0 {
+		p.leaseHead = 0
+		if len(p.leases) > 256 {
+			p.leases = nil
 		}
 	}
-	return false
+}
+
+func (p *Policy) popNewestLeaseLocked() {
+	if p.leaseLen == 0 {
+		return
+	}
+	p.leaseLen--
+	if p.leaseLen == 0 {
+		p.leaseHead = 0
+		if len(p.leases) > 256 {
+			p.leases = nil
+		}
+	}
 }
 
 // Stats 返回闸门的可观测状态。

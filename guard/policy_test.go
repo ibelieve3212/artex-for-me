@@ -191,3 +191,63 @@ func TestPolicyRuntimeToggle(t *testing.T) {
 		t.Fatalf("Max 应为 5，实际 %d", st.Max)
 	}
 }
+
+// TestLaneBatchCancelAndDirectHandoff 验证 1000 并发下批量 ctx 取消不会泄漏槽位或等待计数，
+// 且取消时若恰好已过户槽位会正确顺延给下一个等待者。
+func TestLaneBatchCancelAndDirectHandoff(t *testing.T) {
+	p := NewPolicy(8, 0, false)
+	for i := 0; i < 8; i++ {
+		if err := p.Acquire(context.Background()); err != nil {
+			t.Fatalf("seed acquire %d: %v", i, err)
+		}
+	}
+
+	const cancelN = 500
+	const keepN = 200
+	ctx, cancel := context.WithCancel(context.Background())
+
+	var canceledDone atomic.Int32
+	var keptDone atomic.Int32
+	var wg sync.WaitGroup
+
+	for i := 0; i < cancelN; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := p.Acquire(ctx); err == nil {
+				p.Release()
+			} else {
+				canceledDone.Add(1)
+			}
+		}()
+	}
+	for i := 0; i < keepN; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := p.Acquire(context.Background()); err != nil {
+				t.Errorf("keep acquire failed: %v", err)
+				return
+			}
+			keptDone.Add(1)
+			p.Release()
+		}()
+	}
+
+	// 等大部分进入队列后同时取消 + 释放初始槽，专门压 cancel 与 direct handoff 竞态
+	time.Sleep(15 * time.Millisecond)
+	cancel()
+	for i := 0; i < 8; i++ {
+		p.Release()
+	}
+	wg.Wait()
+
+	if keptDone.Load() != keepN {
+		t.Fatalf("keep workers completed %d/%d", keptDone.Load(), keepN)
+	}
+	st := p.Stats()
+	if st.InUse != 0 || st.Waiting != 0 {
+		t.Fatalf("leak after batch cancel: inUse=%d waiting=%d", st.InUse, st.Waiting)
+	}
+}
+
