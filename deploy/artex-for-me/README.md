@@ -70,25 +70,35 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 
 ---
 
-## 3. 启动顺序（三步，不能合并成一条）
-
-`app` 依赖 `postgres` 健康 + `warp` 已启动，且端口发布在 `warp` 上 —— **必须先起 PG 与 warp，再起 app**。
+## 3. 启动（一条命令）
 
 ```bash
-# 第一步：数据库。等它 healthy 再往下（app 的 depends_on 只保证顺序，不保证真的能连）
-docker compose up -d postgres
-docker compose ps postgres              # 等 STATUS 出现 (healthy)
-
-# 第二步：warp。它是网络命名空间的宿主，必须先于 app 存在
-docker compose up -d warp
-docker compose logs --tail 20 warp      # 看到 wgcf / warp 注册完成
-
-# 第三步：应用
-docker compose up -d app
+docker compose up -d
 ```
 
-**不要**用 `docker compose up -d`（不带服务名）一次性拉起：app 与 warp 的 netns 关联在部分
-docker 版本上会竞争，表现为 app 卡在 `Created`、旧容器卡在 `Removal In Progress`。
+三个服务的先后由 compose 自己排：`postgres` 有 healthcheck，`app` 的 `depends_on` 带
+`condition: service_healthy`；`warp` 先于 `app` 启动，app 的端口发布在 warp 的 netns 上。
+
+实测（Docker 27.4.1 / Compose v2.32.1，`docker compose down` 后冷启动）：
+
+```
+Container artex-fm-pg  Started
+Container artex-fm-wg  Started
+Container artex-fm-pg  Waiting
+Container artex-fm-pg  Healthy          ← PG 健康后才拉 app
+Container artex-for-me Started
+
+artex-fm-pg    Up 57 seconds (healthy)
+artex-fm-wg    Up 57 seconds (healthy)
+artex-for-me   Up 51 seconds (healthy)
+```
+
+从零到三个容器 healthy 约 60 秒，app 真正监听约 40 秒（建连接池 → 删废弃索引 →
+起共享 Chrome → 起 8788 录制代理）。启动期健康检查会一直失败，这是正常的。
+
+> 旧版 docker 上曾经出现过 app 卡 `Created`、旧容器卡 `Removal In Progress` 的
+> netns 竞争。如果碰到，分两步起：`docker compose up -d postgres warp`，
+> 等 PG healthy 后再 `docker compose up -d app`。
 
 ---
 
