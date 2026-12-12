@@ -12,6 +12,7 @@ package server
 import (
 	"net/http"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"time"
 
@@ -68,11 +69,15 @@ type SystemResources struct {
 }
 
 type sysSampler struct {
-	mu       sync.RWMutex
-	latest   SystemResources
-	history  []ResourceSample
-	diskPath string
-	started  bool
+	mu           sync.RWMutex
+	sampleMu     sync.Mutex // serializes cold-start / background sampleOnce calls
+	latest       SystemResources
+	history      []ResourceSample
+	diskPath     string
+	started      bool
+	hostOnce     sync.Once
+	hostname     string
+	hostPlatform string
 }
 
 var sysInfo sysSampler
@@ -116,6 +121,9 @@ func startSystemSampler(baseDir string) {
 
 // sampleOnce 采一次并写入快照与历史。
 func sampleOnce() {
+	sysInfo.sampleMu.Lock()
+	defer sysInfo.sampleMu.Unlock()
+
 	var snap SystemResources
 
 	// CPU：interval=0 表示"距上次调用以来"的平均占用，正好配 Ticker
@@ -139,6 +147,9 @@ func sampleOnce() {
 	sysInfo.mu.RLock()
 	dp := sysInfo.diskPath
 	sysInfo.mu.RUnlock()
+	if dp == "" {
+		dp = diskPathFor()
+	}
 	if du, err := disk.Usage(dp); err == nil {
 		snap.Disk.Path = dp
 		snap.Disk.Total = du.Total
@@ -150,14 +161,25 @@ func sampleOnce() {
 	if up, err := host.Uptime(); err == nil {
 		snap.Host.Uptime = up
 	}
-	if hi, err := host.Info(); err == nil {
-		snap.Host.Hostname = hi.Hostname
-		snap.Host.Platform = hi.Platform + " " + hi.PlatformVersion
-	}
+	// Hostname and OS platform never change at runtime; cache once to avoid
+	// repeated WMI/sysctl/proc queries every 5 seconds.
+	sysInfo.hostOnce.Do(func() {
+		if hi, err := host.Info(); err == nil {
+			sysInfo.hostname = hi.Hostname
+			sysInfo.hostPlatform = hi.Platform + " " + hi.PlatformVersion
+		}
+	})
+	snap.Host.Hostname = sysInfo.hostname
+	snap.Host.Platform = sysInfo.hostPlatform
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	snap.Process.HeapMB = round1(float64(ms.HeapAlloc) / 1024 / 1024)
+	// Lock-free heap metric via runtime/metrics (avoids stop-the-world pause of
+	// runtime.ReadMemStats under 300+ concurrent worker goroutines).
+	var mSample [1]metrics.Sample
+	mSample[0].Name = "/memory/classes/heap/objects:bytes"
+	metrics.Read(mSample[:])
+	if mSample[0].Value.Kind() == metrics.KindUint64 {
+		snap.Process.HeapMB = round1(float64(mSample[0].Value.Uint64()) / 1024 / 1024)
+	}
 	snap.Process.Goroutines = runtime.NumGoroutine()
 
 	now := time.Now()

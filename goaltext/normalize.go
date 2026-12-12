@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Rule 是一条改写规则。Note 只用于前端展示和排查，不参与匹配。
@@ -256,14 +257,147 @@ var builtinRules = []Rule{
 	{"command and control", "control channel", "infra"},
 }
 
+// normCompiled holds the pre-compiled single-pass case-folded matcher built from
+// sortedCache. Matching longest-first at each position in a single O(len(s)) pass
+// avoids scanning the input string 180+ times and allocating 180+ intermediate copies.
+type normCompiled struct {
+	rules  []Rule
+	nodes  []normTrieNode
+	hasAny bool
+}
+
+type normTrieNode struct {
+	// ASCII bytes (0..127) use a direct 128-slot table for O(1) lookup (with A-Z folded
+	// to a-z); non-ASCII UTF-8 bytes (128..255) live in a tiny slice/map.
+	ascii    [128]int32
+	nonASCII map[byte]int32
+	ruleIdx  int32 // >=0 when a rule ends at this node (longest-first insertion preserves priority)
+}
+
+func foldASCIIByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func compileRules(rules []Rule) *normCompiled {
+	c := &normCompiled{
+		rules: rules,
+		nodes: []normTrieNode{{ruleIdx: -1}},
+	}
+	for idx, r := range rules {
+		if r.From == "" {
+			continue
+		}
+		c.hasAny = true
+		cur := int32(0)
+		for i := 0; i < len(r.From); i++ {
+			b := foldASCIIByte(r.From[i])
+			var next int32
+			if b < 128 {
+				next = c.nodes[cur].ascii[b]
+				if next == 0 {
+					next = int32(len(c.nodes))
+					c.nodes = append(c.nodes, normTrieNode{ruleIdx: -1})
+					c.nodes[cur].ascii[b] = next
+				}
+			} else {
+				if c.nodes[cur].nonASCII == nil {
+					c.nodes[cur].nonASCII = make(map[byte]int32, 2)
+				}
+				next = c.nodes[cur].nonASCII[b]
+				if next == 0 {
+					next = int32(len(c.nodes))
+					c.nodes = append(c.nodes, normTrieNode{ruleIdx: -1})
+					c.nodes[cur].nonASCII[b] = next
+				}
+			}
+			cur = next
+		}
+		// Keep first rule in priority order (longest-first, extra overrides builtin).
+		if c.nodes[cur].ruleIdx < 0 {
+			c.nodes[cur].ruleIdx = int32(idx)
+		}
+	}
+	return c
+}
+
+func (c *normCompiled) normalize(s string) string {
+	if c == nil || !c.hasAny || s == "" {
+		return s
+	}
+	nodes := c.nodes
+	rules := c.rules
+	root := &nodes[0]
+	n := len(s)
+
+	// Fast-path: scan without allocating until the first match is actually found.
+	var b strings.Builder
+	copied := 0
+	i := 0
+	for i < n {
+		// Quick check on first byte from root.
+		b0 := foldASCIIByte(s[i])
+		var cur int32
+		if b0 < 128 {
+			cur = root.ascii[b0]
+		} else if root.nonASCII != nil {
+			cur = root.nonASCII[b0]
+		}
+		if cur == 0 {
+			i++
+			continue
+		}
+		bestRule := int32(-1)
+		bestEnd := i
+		if nodes[cur].ruleIdx >= 0 {
+			bestRule = nodes[cur].ruleIdx
+			bestEnd = i + 1
+		}
+		for j := i + 1; j < n; j++ {
+			bj := foldASCIIByte(s[j])
+			if bj < 128 {
+				cur = nodes[cur].ascii[bj]
+			} else if nodes[cur].nonASCII != nil {
+				cur = nodes[cur].nonASCII[bj]
+			} else {
+				cur = 0
+			}
+			if cur == 0 {
+				break
+			}
+			if nodes[cur].ruleIdx >= 0 {
+				bestRule = nodes[cur].ruleIdx
+				bestEnd = j + 1
+			}
+		}
+		if bestRule >= 0 {
+			if copied == 0 {
+				b.Grow(n + 32)
+			}
+			b.WriteString(s[copied:i])
+			b.WriteString(rules[bestRule].To)
+			i = bestEnd
+			copied = i
+			continue
+		}
+		i++
+	}
+	if copied == 0 {
+		return s // zero allocations when no rule matched!
+	}
+	b.WriteString(s[copied:])
+	return b.String()
+}
+
 var (
 	extraMu    sync.RWMutex
 	extraRules []Rule
 
-	// sorted 是 builtin + extra 合并后、按 From 长度降序排好的快照。
-	// 每次 SetExtraRules 重建，Normalize 只读不写。
-	sortedCache []Rule
-	rebuildOnce sync.Once
+	// compiled holds an immutable snapshot of sorted rules + trie.
+	compiledCache atomic.Pointer[normCompiled]
+	rebuildOnce   sync.Once
 )
 
 func rebuild() {
@@ -304,16 +438,20 @@ func rebuild() {
 	sort.SliceStable(all, func(i, j int) bool {
 		return len(all[i].From) > len(all[j].From)
 	})
-	sortedCache = all
+	compiledCache.Store(compileRules(all))
+}
+
+func currentCompiled() *normCompiled {
+	if c := compiledCache.Load(); c != nil {
+		return c
+	}
+	rebuildOnce.Do(rebuild)
+	return compiledCache.Load()
 }
 
 // Rules 返回当前生效的全部规则（已按长度排序）。
 func Rules() []Rule {
-	// 缓存只在词表变化时重建（SetExtraRules 里做）。原来这里「有扩展就每轮
-	// 重建一次」，等于每次 LLM 调用都白白分配+排序两百多条规则；扩展规则没变
-	// 就没有重建的理由。
-	rebuildOnce.Do(rebuild)
-	return sortedCache
+	return currentCompiled().rules
 }
 
 // SetExtraRules 注入来自 DB 的扩展规则；server 启动时调用一次，
@@ -359,17 +497,25 @@ func ReplaceFold(s, from, to string) string {
 		return s
 	}
 	var b strings.Builder
-	b.Grow(len(s))
+	copied := 0
 	i := 0
-	for i < len(s) {
-		if i+fl <= len(s) && equalFold(s[i:i+fl], from) {
+	for i <= len(s)-fl {
+		if equalFold(s[i:i+fl], from) {
+			if copied == 0 {
+				b.Grow(len(s))
+			}
+			b.WriteString(s[copied:i])
 			b.WriteString(to)
 			i += fl
+			copied = i
 			continue
 		}
-		b.WriteByte(s[i])
 		i++
 	}
+	if copied == 0 {
+		return s
+	}
+	b.WriteString(s[copied:])
 	return b.String()
 }
 
@@ -396,7 +542,7 @@ func equalFold(a, b string) bool {
 	return true
 }
 
-// Normalize 是主入口：把所有规则依次跑一遍。
+// Normalize 是主入口：单遍最长优先扫描替换所有规则。
 //
 // 幂等性：改写后的文本不会再被后续规则命中（规则表里的 To 都刻意避开了
 // 其它规则 From 的写法），所以重复调用结果稳定，不会越改越乱。
@@ -404,11 +550,5 @@ func Normalize(s string) string {
 	if s == "" {
 		return s
 	}
-	for _, r := range Rules() {
-		if r.From == "" {
-			continue
-		}
-		s = ReplaceFold(s, r.From, r.To)
-	}
-	return s
+	return currentCompiled().normalize(s)
 }

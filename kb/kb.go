@@ -157,6 +157,7 @@ type Client struct {
 	hasReuseLog bool
 
 	meta MetaStore
+	wmu  sync.Mutex // serializes infrequent writes so WAL readers can use a multi-conn pool
 
 	// Stats 缓存。/api/kb/status 每次打开页面都会调用，而 Stats() 要把
 	// 四列全量拉出来、逐行跑 GuessPolarity（九千多行、约 4MB 文本、100ms
@@ -186,14 +187,14 @@ func Open(dir string) (*Client, error) {
 	}
 	// Same DSN shape the traffic store uses: the driver splits at the first '?',
 	// so keep the path free of query-looking characters (true for a filesystem path).
-	dsn := "file:" + dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	dsn := "file:" + dbPath + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16384)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开知识库失败: %w", err)
 	}
-	// One connection: writes are serialized in-process and SQLite handles the
-	// cross-process side via busy_timeout.
-	db.SetMaxOpenConns(1)
+	// WAL mode supports concurrent readers; in-process writes are serialized by wmu.
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("连接知识库失败: %w", err)
@@ -432,6 +433,8 @@ func (c *Client) Get(key string, opts GetOptions) (*Entry, error) {
 // markUsed implements the "take = record reuse" write: hit_count+1, used_on,
 // updated_at, and the reuse_log tail when the (optional) column exists.
 func (c *Client) markUsed(id int64, usedOn string) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
 	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	usedOn = strings.TrimSpace(usedOn)
 	if c.hasReuseLog {

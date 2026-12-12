@@ -126,6 +126,27 @@ const (
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
 	reclaimBudget = 5 * time.Minute
+	// recordBatchSize caps how many queued proxy exchanges flush in a single SQLite
+	// transaction. Coalescing concurrent responses turns N per-request commits into
+	// one transaction and keeps the MITM proxy response hook non-blocking.
+	recordBatchSize  = 128
+	recordBatchWait  = 15 * time.Millisecond
+	recordQueueCap   = 8192
+	passCacheMaxSize = 4096
+)
+
+type queuedExchange struct {
+	id, host, method, tmpl, url, ct, reqHead, respHead string
+	ts                                                 int64
+	status, reqLen, respLen                            int
+	reqBody, respBody                                  []byte
+	reqCT                                              string
+	done                                               chan struct{}
+}
+
+var (
+	sanitizeReplacer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+	legacyBlobRefRe  = regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -161,10 +182,20 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// recordCh buffers captured proxy exchanges for batched background SQLite
+	// persistence so sink.Response never blocks HTTP forwarding on disk I/O or wmu.
+	recordCh       chan *queuedExchange
+	recordFlushReq chan chan struct{}
+	recordWG       sync.WaitGroup
+	// countCache caches SELECT COUNT(*) FROM exchanges to avoid repeated full scans
+	// during /api/stats polling; invalidated on every write/delete/import.
+	countValid atomic.Bool
+	countVal   atomic.Int64
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
-	pass sync.Map // hostname(string) -> struct{}
+	pass      sync.Map // hostname(string) -> struct{}
+	passCount atomic.Int64
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -189,17 +220,33 @@ func Open(dir, addr string) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		// synchronous=NORMAL in WAL mode avoids an fsync per commit (still crash-safe
+		// against app crashes, and dramatically faster under 300 concurrent workers).
+		// cache_size=-32768 (~32 MiB) + temp_store=MEMORY keep hot B-tree and FTS
+		// pages in RAM instead of thrashing disk.
+		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32768)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	// Bounded pool: WAL allows concurrent readers alongside the single serialized
+	// writer without opening dozens of redundant SQLite handles.
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	t := &Traffic{
+		dir:            dir,
+		addr:           addr,
+		db:             db,
+		closed:         make(chan struct{}),
+		recordCh:       make(chan *queuedExchange, recordQueueCap),
+		recordFlushReq: make(chan chan struct{}, 16),
+	}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
 	}
+	t.startRecorder()
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
@@ -256,7 +303,13 @@ func (t *Traffic) initIndex() error {
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
 	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	for _, p := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA busy_timeout=5000`,
+		`PRAGMA synchronous=NORMAL`,
+		`PRAGMA temp_store=MEMORY`,
+		`PRAGMA cache_size=-32768`,
+	} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -367,6 +420,7 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	t.recordWG.Wait()
 	t.reaping.Wait()
 	return t.db.Close()
 }
@@ -393,7 +447,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	s.t.record(f)
+	s.t.recordAsync(f)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -413,7 +467,18 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" {
 		return
 	}
+	// Bound pass cache size so long-running scans across thousands of hosts never leak memory.
+	if t.passCount.Load() >= passCacheMaxSize {
+		if _, exists := t.pass.Load(host); !exists {
+			t.pass.Range(func(k, _ any) bool {
+				t.pass.Delete(k)
+				t.passCount.Add(-1)
+				return t.passCount.Load() > passCacheMaxSize/2
+			})
+		}
+	}
 	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
+		t.passCount.Add(1)
 		log.Printf("[traffic] 与 %s 的 MITM 出错，改为透传（该 host 后续直连目标、不再记录，但请求照常）：%v", host, err)
 	}
 }
@@ -430,14 +495,7 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
-// full-text index. Nothing is written to a per-request directory — only bodies
-// above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
-	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
-	// can run under the same lock without racing a concurrent record.
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+func (t *Traffic) buildQueuedExchange(f *mproxy.Flow, syncDone bool) *queuedExchange {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
@@ -446,66 +504,315 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
+	reqCT := f.Request.Header.Get("Content-Type")
+	u := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
-	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+
+	// Copy body slices so async persistence never races with go-mitmproxy reusing buffers.
+	var reqCopy, respCopy []byte
+	if len(f.Request.Body) > 0 {
+		reqCopy = make([]byte, len(f.Request.Body))
+		copy(reqCopy, f.Request.Body)
+	}
+	if len(f.Response.Body) > 0 {
+		respCopy = make([]byte, len(f.Response.Body))
+		copy(respCopy, f.Response.Body)
+	}
+	q := &queuedExchange{
+		id:       id,
+		host:     host,
+		method:   method,
+		tmpl:     tmpl,
+		url:      u,
+		ct:       ct,
+		reqCT:    reqCT,
+		reqHead:  reqHead,
+		respHead: respHead,
+		ts:       now.Unix(),
+		status:   f.Response.StatusCode,
+		reqLen:   len(reqCopy),
+		respLen:  len(respCopy),
+		reqBody:  reqCopy,
+		respBody: respCopy,
+	}
+	if syncDone {
+		q.done = make(chan struct{})
+	}
+	return q
+}
+
+// recordAsync enqueues an exchange for background batched persistence without
+// blocking the MITM proxy response path. If the queue is momentarily saturated
+// under extreme bursts, the exchange is dropped from recording rather than
+// stalling 300 workers' HTTP traffic.
+func (t *Traffic) recordAsync(f *mproxy.Flow) {
+	if t.recordCh == nil || t.stopping() {
+		t.record(f)
+		return
+	}
+	q := t.buildQueuedExchange(f, false)
+	select {
+	case t.recordCh <- q:
+	default:
+		// Queue saturated: drop recording rather than stalling proxy forwarding.
+	}
+}
+
+// Flush blocks until all exchanges enqueued before this call have been persisted
+// to SQLite. Used before reads/deletes/exports that need strict point-in-time
+// visibility and during graceful shutdown.
+func (t *Traffic) Flush() {
+	if t == nil || t.recordFlushReq == nil || t.stopping() {
+		return
+	}
+	ack := make(chan struct{})
+	select {
+	case t.recordFlushReq <- ack:
+	case <-t.closed:
+		return
+	}
+	select {
+	case <-ack:
+	case <-t.closed:
+	}
+}
+
+func (t *Traffic) startRecorder() {
+	t.recordWG.Add(1)
+	go func() {
+		defer t.recordWG.Done()
+		batch := make([]*queuedExchange, 0, recordBatchSize)
+		var flushAcks []chan struct{}
+		timer := time.NewTimer(recordBatchWait)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive := false
+		resetTimer := func() {
+			if !timerActive {
+				timer.Reset(recordBatchWait)
+				timerActive = true
+			}
+		}
+		stopTimer := func() {
+			if timerActive {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timerActive = false
+			}
+		}
+		flush := func() {
+			stopTimer()
+			if len(batch) > 0 {
+				t.persistBatch(batch)
+				for i, q := range batch {
+					if q.done != nil {
+						close(q.done)
+					}
+					batch[i] = nil
+				}
+				batch = batch[:0]
+			}
+			for i, ack := range flushAcks {
+				close(ack)
+				flushAcks[i] = nil
+			}
+			flushAcks = flushAcks[:0]
+		}
+		drainNonBlocking := func() {
+			for len(batch) < recordBatchSize {
+				select {
+				case q := <-t.recordCh:
+					batch = append(batch, q)
+				default:
+					return
+				}
+			}
+		}
+		for {
+			select {
+			case q := <-t.recordCh:
+				batch = append(batch, q)
+				drainNonBlocking()
+				if len(batch) >= recordBatchSize || q.done != nil {
+					flush()
+				} else {
+					resetTimer()
+				}
+			case ack := <-t.recordFlushReq:
+				drainNonBlocking()
+				flushAcks = append(flushAcks, ack)
+				flush()
+			case <-timer.C:
+				timerActive = false
+				drainNonBlocking()
+				flush()
+			case <-t.closed:
+				for {
+					drainNonBlocking()
+					if len(batch) == 0 {
+						break
+					}
+					flush()
+				}
+				for i, ack := range flushAcks {
+					close(ack)
+					flushAcks[i] = nil
+				}
+				return
+			}
+		}
+	}()
+}
+
+// record persists one exchange synchronously (used by direct callers and tests
+// that expect immediate SQLite visibility on return). When the background batch
+// writer is active, it routes through the same writer and waits for commit.
+func (t *Traffic) record(f *mproxy.Flow) {
+	q := t.buildQueuedExchange(f, true)
+	if t.recordCh != nil && !t.stopping() {
+		select {
+		case t.recordCh <- q:
+			select {
+			case <-q.done:
+			case <-t.closed:
+			}
+			return
+		case <-t.closed:
+		}
+	}
+	t.persistBatch([]*queuedExchange{q})
+}
+
+// persistBatch spills large bodies and commits a batch of exchanges in a single
+// SQLite transaction under wmu.
+func (t *Traffic) persistBatch(batch []*queuedExchange) {
+	if len(batch) == 0 {
+		return
+	}
+	type prepared struct {
+		q     *queuedExchange
+		reqB  storedBody
+		respB storedBody
+	}
+	// Prepare bodies (hashing + blob spills) outside the SQLite transaction,
+	// under wmu so blob GC never races with newly spilled blobs.
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+
+	items := make([]prepared, len(batch))
+	for i, q := range batch {
+		items[i] = prepared{
+			q:     q,
+			reqB:  t.spill(q.reqBody, q.reqCT),
+			respB: t.spill(q.respBody, q.ct),
+		}
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（开启事务）：%v", url, err)
+		log.Printf("[traffic] 批量记录 %d 条失败（开启事务）：%v", len(batch), err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 
-	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
-	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
+	stmtEx, err := tx.Prepare(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,'')`)
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写索引）：%v", url, err)
+		log.Printf("[traffic] 批量记录失败（prepare exchanges）：%v", err)
 		return
 	}
-	rowid, err := res.LastInsertId()
+	defer stmtEx.Close()
+
+	stmtBody, err := tx.Prepare(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
+VALUES(?,?,?,?,?,?,?)`)
 	if err != nil {
-		log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", url, err)
+		log.Printf("[traffic] 批量记录失败（prepare exchange_bodies）：%v", err)
 		return
+	}
+	defer stmtBody.Close()
+
+	stmtBlob, err := tx.Prepare(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`)
+	if err != nil {
+		log.Printf("[traffic] 批量记录失败（prepare blob_refs）：%v", err)
+		return
+	}
+	defer stmtBlob.Close()
+
+	var stmtFTS *sql.Stmt
+	if t.fts {
+		stmtFTS, err = tx.Prepare(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`)
+		if err != nil {
+			log.Printf("[traffic] 批量记录失败（prepare ex_fts）：%v", err)
+			return
+		}
+		defer stmtFTS.Close()
 	}
 
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（写正文）：%v", url, err)
-		return
-	}
-
-	for _, h := range []string{reqB.hash, respB.hash} {
-		if h == "" {
+	inserted := 0
+	for _, it := range items {
+		q, reqB, respB := it.q, it.reqB, it.respB
+		res, err := stmtEx.Exec(
+			q.id, q.ts, q.host, q.method, q.tmpl, q.url, q.status, q.ct, q.reqLen, q.respLen,
+		)
+		if err != nil {
+			log.Printf("[traffic] 记录 %s 失败（写索引）：%v", q.url, err)
 			continue
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（登记 blob 引用）：%v", url, err)
-			return
+		rowid, err := res.LastInsertId()
+		if err != nil {
+			log.Printf("[traffic] 记录 %s 失败（取 rowid）：%v", q.url, err)
+			continue
 		}
-	}
-
-	if t.fts {
-		// The index is fed from memory, so a body that spilled to _blobs is still
-		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", url, err)
-			return
+		if _, err := stmtBody.Exec(
+			q.id, q.reqHead, reqB.inline, nullIfEmpty(reqB.hash), q.respHead, respB.inline, nullIfEmpty(respB.hash),
+		); err != nil {
+			log.Printf("[traffic] 记录 %s 失败（写正文）：%v", q.url, err)
+			continue
 		}
+		if reqB.hash != "" {
+			if _, err := stmtBlob.Exec(reqB.hash, q.id); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（登记 req blob 引用）：%v", q.url, err)
+			}
+		}
+		if respB.hash != "" {
+			if _, err := stmtBlob.Exec(respB.hash, q.id); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（登记 resp blob 引用）：%v", q.url, err)
+			}
+		}
+		if stmtFTS != nil {
+			var sb strings.Builder
+			sb.Grow(len(q.url) + len(q.reqHead) + len(reqB.index) + len(q.respHead) + len(respB.index) + 4)
+			sb.WriteString(q.url)
+			sb.WriteByte('\n')
+			sb.WriteString(q.reqHead)
+			sb.WriteByte('\n')
+			sb.WriteString(reqB.index)
+			sb.WriteByte('\n')
+			sb.WriteString(q.respHead)
+			sb.WriteByte('\n')
+			sb.WriteString(respB.index)
+			if _, err := stmtFTS.Exec(rowid, sb.String()); err != nil {
+				log.Printf("[traffic] 记录 %s 失败（写全文索引）：%v", q.url, err)
+			}
+		}
+		inserted++
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] 记录 %s 失败（提交）：%v", url, err)
+		log.Printf("[traffic] 批量记录 %d 条失败（提交）：%v", len(batch), err)
+		return
+	}
+	if inserted > 0 {
+		t.countValid.Store(false)
 	}
 }
 
@@ -668,8 +975,7 @@ func requestHeaderLines(req *mproxy.Request) string {
 }
 
 func sanitize(s string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
-	out := r.Replace(s)
+	out := sanitizeReplacer.Replace(s)
 	if out == "" || out == "_" {
 		return "root"
 	}
@@ -1014,10 +1320,18 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 	return out, rows.Err()
 }
 
-// Count returns total recorded exchanges.
+// Count returns total recorded exchanges. Uses a write-invalidated cache so
+// /api/stats polling does not scan exchanges repeatedly.
 func (t *Traffic) Count() (int, error) {
+	if t.countValid.Load() {
+		return int(t.countVal.Load()), nil
+	}
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
+	if err == nil {
+		t.countVal.Store(int64(n))
+		t.countValid.Store(true)
+	}
 	return n, err
 }
 
@@ -1028,6 +1342,7 @@ func (t *Traffic) Count() (int, error) {
 // blobs are shared across hosts and so are garbage-collected afterwards rather
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
+	t.Flush()
 	like := "%" + host + "%"
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
@@ -1056,6 +1371,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	if err := tx.Commit(); err != nil {
 		return 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	t.countValid.Store(false)
 	t.reapStage(stageDir)
 	if n > 0 {
 		t.reclaim()
@@ -1081,6 +1397,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // Returns the number of exchanges deleted and how many bytes of index the
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
+	t.Flush()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	before := t.indexBytes()
@@ -1105,6 +1422,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := tx.Commit(); err != nil {
 		return 0, 0, errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreTrees(stageDir, moves))
 	}
+	t.countValid.Store(false)
 	t.reapStage(stageDir)
 	if err := t.gcBlobs(); err != nil {
 		return deleted, 0, err
@@ -1422,6 +1740,7 @@ func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, tas
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+	t.Flush()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -1658,6 +1977,7 @@ func (s *HostDeleteStage) Commit() error {
 		s.traffic.wmu.Unlock()
 		return errors.Join(fmt.Errorf("提交流量索引删除: %w", err), restoreErr)
 	}
+	s.traffic.countValid.Store(false)
 	// Unlinking the staged trees is what used to hold the write lock for hours;
 	// it now runs in the background, while collection below only needs them to be
 	// out of the live tree — which the staging rename already guaranteed.
@@ -1865,7 +2185,6 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 	if n == 0 {
 		return nil
 	}
-	blobRe := regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
 	return filepath.WalkDir(t.dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d == nil {
 			return nil // skip unreadable entries
@@ -1884,7 +2203,7 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 		if err != nil {
 			return nil
 		}
-		for _, m := range blobRe.FindAllSubmatch(b, -1) {
+		for _, m := range legacyBlobRefRe.FindAllSubmatch(b, -1) {
 			refs[string(m[1])] = struct{}{}
 		}
 		return nil

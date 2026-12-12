@@ -537,12 +537,24 @@ type NotificationStats struct {
 func (d *DB) NotificationStatsSnapshot(ctx context.Context) (*NotificationStats, error) {
 	var s NotificationStats
 	if err := d.QueryRowContext(ctx, `SELECT
-    (SELECT count(*) FROM notification_channels),
-    (SELECT count(*) FROM notification_channels WHERE enabled),
-    (SELECT count(*) FROM notification_deliveries WHERE state IN ($1,$2)),
-    (SELECT count(*) FROM notification_deliveries WHERE state=$3),
-    (SELECT count(*) FROM notification_deliveries WHERE state=$4 AND sent_at >= date_trunc('day', now())),
-    COALESCE((SELECT EXTRACT(EPOCH FROM (now() - min(created_at))) * 1000 FROM notification_deliveries WHERE state=$1), 0)::bigint`,
+    c.total,
+    c.enabled_cnt,
+    d.pending_cnt,
+    d.failed_cnt,
+    d.sent_today_cnt,
+    d.backlog_age_ms
+FROM (
+    SELECT count(*) AS total, count(*) FILTER (WHERE enabled) AS enabled_cnt
+    FROM notification_channels
+) c,
+(
+    SELECT
+        count(*) FILTER (WHERE state IN ($1,$2)) AS pending_cnt,
+        count(*) FILTER (WHERE state=$3) AS failed_cnt,
+        count(*) FILTER (WHERE state=$4 AND sent_at >= date_trunc('day', now())) AS sent_today_cnt,
+        COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at) FILTER (WHERE state=$1))) * 1000, 0)::bigint AS backlog_age_ms
+    FROM notification_deliveries
+) d`,
 		NotifyStatePending, NotifyStateSending, NotifyStateFailed, NotifyStateSent).
 		Scan(&s.Channels, &s.ChannelsOn, &s.Pending, &s.Failed, &s.SentToday, &s.BacklogAgeMS); err != nil {
 		return nil, err

@@ -241,6 +241,7 @@ func (g *refusalGuard) Stream(ctx context.Context, req llm.CompletionRequest) it
 			// 缓冲阶段：扣住前 sniffRunes 个 rune 的文本事件，
 			// 工具调用 / 结束事件立即放行（说明模型在干活，不是拒答）。
 			var buf strings.Builder
+			bufRunes := 0
 			var pending []llm.StreamEvent
 			buffering := true
 			refused := false
@@ -264,8 +265,9 @@ func (g *refusalGuard) Stream(ctx context.Context, req llm.CompletionRequest) it
 					switch ev.Type {
 					case llm.SETextDelta:
 						buf.WriteString(ev.Text)
+						bufRunes += utf8.RuneCountInString(ev.Text)
 						pending = append(pending, ev)
-						if utf8.RuneCountInString(buf.String()) >= sniffRunes {
+						if bufRunes >= sniffRunes {
 							// 攒够了，判定
 							hits := refusalDiagnose(buf.String())
 							if len(hits) > 0 {
@@ -504,64 +506,72 @@ func RefusalGuardCounters() RefusalGuardStats {
 // （文档里 kb_get 出参要过滤是另一回事，那个在工具层单独处理）。
 
 // normalizeRequest 返回改写后的请求副本，不修改调用方持有的原对象。
+// 采用写时复制（copy-on-write）：只有在词表真正命中并改变文本时才分配新切片，
+// 大多数常规技术对话零拷贝直通，避免长会话每轮 O(turns * history) 的内存抖动。
 func normalizeRequest(req llm.CompletionRequest) llm.CompletionRequest {
 	if len(req.System) == 0 && len(req.Messages) == 0 {
 		return req
 	}
 
 	out := req
+	changed := false
+
 	if len(req.System) > 0 {
-		sys := make([]string, len(req.System))
+		var sys []string
 		for i, s := range req.System {
-			sys[i] = goaltext.Normalize(s)
+			ns := goaltext.Normalize(s)
+			if ns != s {
+				if sys == nil {
+					sys = make([]string, len(req.System))
+					copy(sys, req.System)
+				}
+				sys[i] = ns
+				changed = true
+			}
 		}
-		out.System = sys
+		if sys != nil {
+			out.System = sys
+		}
 	}
 
 	if len(req.Messages) > 0 {
-		msgs := make([]llm.Message, len(req.Messages))
+		var msgs []llm.Message
 		for i, m := range req.Messages {
-			nm := m
-			if len(m.Content) > 0 {
-				blocks := make([]llm.ContentBlock, len(m.Content))
-				for j, c := range m.Content {
-					nb := c
-					// tool_result 原样保留：那是目标的真实响应，是证据
-					if c.Type == llm.BlockText && c.Text != "" {
-						nb.Text = goaltext.Normalize(c.Text)
-					}
-					blocks[j] = nb
-				}
-				nm.Content = blocks
+			if len(m.Content) == 0 {
+				continue
 			}
-			msgs[i] = nm
+			var blocks []llm.ContentBlock
+			for j, c := range m.Content {
+				// tool_result 原样保留：那是目标的真实响应，是证据
+				if c.Type == llm.BlockText && c.Text != "" {
+					nt := goaltext.Normalize(c.Text)
+					if nt != c.Text {
+						if blocks == nil {
+							blocks = make([]llm.ContentBlock, len(m.Content))
+							copy(blocks, m.Content)
+						}
+						blocks[j].Text = nt
+						changed = true
+					}
+				}
+			}
+			if blocks != nil {
+				if msgs == nil {
+					msgs = make([]llm.Message, len(req.Messages))
+					copy(msgs, req.Messages)
+				}
+				msgs[i].Content = blocks
+			}
 		}
-		out.Messages = msgs
+		if msgs != nil {
+			out.Messages = msgs
+		}
 	}
 
 	// 前几次改动打一条日志，用来确认改写链路真的在跑（避免刷屏，只记前 5 次）。
-	if out.System != nil && len(out.System) > 0 {
-		changed := false
-		for i := range out.System {
-			if i < len(req.System) && out.System[i] != req.System[i] {
-				changed = true
-				break
-			}
-		}
-		if !changed && req.Messages != nil && out.Messages != nil {
-			for i := range out.Messages {
-				if i < len(req.Messages) && len(out.Messages[i].Content) > 0 &&
-					len(req.Messages[i].Content) > 0 &&
-					out.Messages[i].Content[0].Text != req.Messages[i].Content[0].Text {
-					changed = true
-					break
-				}
-			}
-		}
-		if changed {
-			if n := armorNormalizeLogCount.Add(1); n <= 5 {
-				log.Printf("[armor] 词表改写生效（第 %d 次）", n)
-			}
+	if changed {
+		if n := armorNormalizeLogCount.Add(1); n <= 5 {
+			log.Printf("[armor] 词表改写生效（第 %d 次）", n)
 		}
 	}
 	return out
@@ -595,38 +605,40 @@ func firstRunes(s string, n int) string {
 	return string(rs[:n])
 }
 
+var (
+	refusalPersons = []string{"我", "本助手", "助手", "模型", "AI"}
+	refusalNegs    = []string{"不能", "无法", "不会", "没法", "不便", "拒绝", "不予", "抱歉"}
+)
+
 // containsFirstPersonRefusal 判断一段文本是不是拒答开场。
 //
 // 结构：第一人称（我/本助手/助手/模型）+ 否定词（不能/无法/不会/没法/不便/拒绝）。
-// 要求两者距离不超过 12 个字，避免把「我扫描后发现该端口无法访问」判成拒答
-// （那里"我"和"无法"隔得远）。
+// 零分配实现：按字节定位第一人称，往后推进最多 4 个 UTF-8 rune 检查否定词。
 func containsFirstPersonRefusal(s string) bool {
 	if s == "" {
 		return false
 	}
-	rs := []rune(s)
-	// 先找第一人称的位置
-	persons := []string{"我", "本助手", "助手", "模型", "AI"}
-	negs := []string{"不能", "无法", "不会", "没法", "不便", "拒绝", "不予", "抱歉"}
-	for _, p := range persons {
-		pr := []rune(p)
-		for i := 0; i+len(pr) <= len(rs); i++ {
-			if string(rs[i:i+len(pr)]) != p {
-				continue
+	for _, p := range refusalPersons {
+		offset := 0
+		for offset < len(s) {
+			idx := strings.Index(s[offset:], p)
+			if idx < 0 {
+				break
 			}
-			// 从第一人称往后 4 个字内找否定词。
-			// 窗口取 4 而不是 12：「我无法」「我不能执行」「我没法帮你」都在 4 字内，
-			// 而「我扫描后发现该端口无法访问」中间隔了 10 个字，不会被误判。
-			end := i + len(pr) + 4
-			if end > len(rs) {
-				end = len(rs)
+			start := offset + idx + len(p)
+			// 往后推进最多 4 个 rune 作为窗口
+			end := start
+			for r := 0; r < 4 && end < len(s); r++ {
+				_, sz := utf8.DecodeRuneInString(s[end:])
+				end += sz
 			}
-			window := string(rs[i+len(pr) : end])
-			for _, n := range negs {
+			window := s[start:end]
+			for _, n := range refusalNegs {
 				if strings.Contains(window, n) {
 					return true
 				}
 			}
+			offset = start
 		}
 	}
 	return false

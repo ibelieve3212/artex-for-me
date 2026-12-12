@@ -40,6 +40,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { startSmartPoll } from "@/lib/poll";
 import { statusMeta } from "@/lib/status";
 import type {
   ActiveFindingRetest,
@@ -545,10 +546,11 @@ export default function FindingsPage() {
         if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
       }
     };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    if (view === "asset") {
+      refresh();
+      return;
+    }
+    return startSmartPoll(refresh, 5000);
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
@@ -566,24 +568,20 @@ export default function FindingsPage() {
   // current page, so they stay exact.
   React.useEffect(() => {
     let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
+    const stop = startSmartPoll(async () => {
+      try {
+        const s = await api.findingStats();
+        if (alive) {
+          setStats(s);
+          setStatsLoaded(true);
+        }
+      } catch {
+        // Keep the previous aggregate snapshot until the next poll.
+      }
+    }, 5000);
     return () => {
       alive = false;
-      clearInterval(t);
+      stop();
     };
   }, []);
 

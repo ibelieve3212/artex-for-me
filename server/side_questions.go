@@ -102,7 +102,7 @@ func (s *Server) flushSideSnapshots() {
 	s.side.mu.Unlock()
 	for key, snap := range pending {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		err := s.m.pg.SaveSideSnapshot(ctx, snap)
+		err := s.m.pg.Work().SaveSideSnapshot(ctx, snap)
 		cancel()
 		s.side.mu.Lock()
 		if err == nil || errors.Is(err, db.ErrSideParentGone) {

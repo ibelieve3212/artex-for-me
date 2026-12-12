@@ -7,6 +7,8 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -14,6 +16,48 @@ import (
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+const skillCacheTTL = 10 * time.Second
+
+type cachedSkillReg struct {
+	mu    sync.RWMutex
+	dir   string
+	reg   *skill.Registry
+	expAt time.Time
+}
+
+var skillDirCache cachedSkillReg
+
+// loadSkillDirCached avoids walking the skills directory and parsing every
+// SKILL.md on every worker spawn (300 workers starting simultaneously would
+// otherwise hit the disk 300x in parallel).
+func loadSkillDirCached(dir string) (*skill.Registry, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	now := time.Now()
+	skillDirCache.mu.RLock()
+	if skillDirCache.dir == dir && skillDirCache.reg != nil && now.Before(skillDirCache.expAt) {
+		reg := skillDirCache.reg
+		skillDirCache.mu.RUnlock()
+		return reg, nil
+	}
+	skillDirCache.mu.RUnlock()
+
+	skillDirCache.mu.Lock()
+	defer skillDirCache.mu.Unlock()
+	if skillDirCache.dir == dir && skillDirCache.reg != nil && time.Now().Before(skillDirCache.expAt) {
+		return skillDirCache.reg, nil
+	}
+	reg, err := skill.LoadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	skillDirCache.dir = dir
+	skillDirCache.reg = reg
+	skillDirCache.expAt = time.Now().Add(skillCacheTTL)
+	return reg, nil
+}
 
 // wireAgentAugment connects the PG agent_visibility table into the agent runtime:
 // an agent's visible skills are loaded from the filesystem and packed into one
@@ -45,7 +89,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			for _, n := range names {
 				nameSet[n] = true
 			}
-			if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
+			if allReg, err := loadSkillDirCached(skillDir); err == nil && allReg != nil {
 				reg = skill.NewRegistry()
 				for _, s := range allReg.List() {
 					// match by directory name (Base of Dir), not by skill display Name

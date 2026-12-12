@@ -246,7 +246,12 @@ func (s *HTTPShell) Lang() string { return s.lang }
 // isPHP 返回该会话是否走 PHP eval 代码执行通道（标准 eval 马与自定义 XOR 马）。
 func (s *HTTPShell) isPHP() bool                 { return s.lang == "php" || s.lang == LangPHPCustomXOR }
 func (s *HTTPShell) URL() string                 { return s.url }
-func (s *HTTPShell) Close(context.Context) error { return nil } // HTTP 会话无资源
+func (s *HTTPShell) Close(context.Context) error {
+	if s != nil && s.client != nil {
+		s.client.CloseIdleConnections()
+	}
+	return nil
+}
 
 // Secret 是落库 secret JSON 的形态（连接参数，由 db 层加密存储）。
 type Secret struct {
@@ -422,6 +427,14 @@ var xorShellLimiter = struct {
 func waitXORShellSlot(ctx context.Context, host string) error {
 	xorShellLimiter.mu.Lock()
 	now := time.Now()
+	if len(xorShellLimiter.last) > 1024 {
+		cutoff := now.Add(-xorShellMinInterval * 2)
+		for h, ts := range xorShellLimiter.last {
+			if ts.Before(cutoff) {
+				delete(xorShellLimiter.last, h)
+			}
+		}
+	}
 	next := now
 	if last, ok := xorShellLimiter.last[host]; ok {
 		if earliest := last.Add(xorShellMinInterval); earliest.After(next) {

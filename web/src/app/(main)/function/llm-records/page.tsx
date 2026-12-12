@@ -68,7 +68,10 @@ function fmtTokens(n: number) {
   return String(n);
 }
 
+const MAX_PRETTY_JSON_CHARS = 512_000;
+
 function tryFormatJSON(s: string): string {
+  if (s.length > MAX_PRETTY_JSON_CHARS) return s;
   try {
     return JSON.stringify(JSON.parse(s), null, 2);
   } catch {
@@ -148,12 +151,21 @@ export default function LLMRecordsPage() {
   const showRaw = rawView && hasRaw;
   // 原文请求体是 JSON，pretty-print 只改排版不改语义，便于阅读；原文响应是 SSE
   // 帧，tryFormatJSON 解析失败会原样返回，故两边共用一个函数即可。
-  const reqText = showRaw
-    ? detail?.raw_request && tryFormatJSON(detail.raw_request)
-    : detail?.request_body && tryFormatJSON(detail.request_body);
-  const respText = showRaw
-    ? detail?.raw_response
-    : detail?.response_body && tryFormatJSON(detail.response_body);
+  // Memoized so typing in search/filter controls never re-parses multi-MB JSON.
+  const reqText = React.useMemo(
+    () =>
+      showRaw
+        ? detail?.raw_request && tryFormatJSON(detail.raw_request)
+        : detail?.request_body && tryFormatJSON(detail.request_body),
+    [showRaw, detail?.raw_request, detail?.request_body],
+  );
+  const respText = React.useMemo(
+    () =>
+      showRaw
+        ? detail?.raw_response
+        : detail?.response_body && tryFormatJSON(detail.response_body),
+    [showRaw, detail?.raw_response, detail?.response_body],
+  );
 
   // Per-task delete (task picker + confirm dialog)
   const [tasks, setTasks] = React.useState<LLMTask[]>([]);

@@ -65,6 +65,7 @@ type Task struct {
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
+	APIStore             *pgdb.ExplorationStore `json:"-"`
 	Guard                *guard.Guard           `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
@@ -934,7 +935,20 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor, lane *guard.Policy) *Task {
+// ReadStore returns the API-pool ExplorationStore for UI/HTTP read endpoints
+// so user-facing queries never queue behind 300 concurrent workers on the
+// worker pool. Falls back to Store in unit tests where APIStore wasn't wired.
+func (t *Task) ReadStore() *pgdb.ExplorationStore {
+	if t == nil {
+		return nil
+	}
+	if t.APIStore != nil {
+		return t.APIStore
+	}
+	return t.Store
+}
+
+func taskFromPG(pt *pgdb.Task, store, apiStore *pgdb.ExplorationStore, ic *intercept.Interceptor, lane *guard.Policy) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -954,7 +968,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		EndlessRun:          pt.EndlessRun,
 		EndlessRunEffective: config.EndlessEffective(pt.EndlessRun),
 		FirstRunAt:          unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
-		Store: store, Guard: newGuardWith(ic, lane), notify: make(chan struct{}, 1),
+		Store: store, APIStore: apiStore, Guard: newGuardWith(ic, lane), notify: make(chan struct{}, 1),
 	}
 }
 
@@ -1038,10 +1052,10 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := // 任务的 ExplorationStore 绑到**工作池**：引擎/派发器/agent 工具有 100+ 处
-		// task.Store.xxx 调用，它们全走这里。让它们用 worker 池，API/UI 继续用主池，
-		// 两类负载从此互不挤占 —— 这也是整个隔离方案唯一需要改的地方。
-		taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.interceptor, m.lane)
+	t := // 任务的 ExplorationStore 绑到**工作池**，APIStore 绑到**API 主池**：
+		// 引擎/派发器/agent 工具全部走 t.Store（worker 池），UI 只读接口走 t.ReadStore()（API 主池），
+		// 300 并发 worker 打满工作池时 Web 界面依然秒响应。
+		taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1240,10 +1254,8 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := // 任务的 ExplorationStore 绑到**工作池**：引擎/派发器/agent 工具有 100+ 处
-			// task.Store.xxx 调用，它们全走这里。让它们用 worker 池，API/UI 继续用主池，
-			// 两类负载从此互不挤占 —— 这也是整个隔离方案唯一需要改的地方。
-			taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.interceptor, m.lane)
+		t := // 任务的 ExplorationStore 绑到**工作池**，APIStore 绑到**API 主池**（见 CreateTaskWithOptions）。
+			taskFromPG(pt, m.pg.Work().Exploration(pt.ExplorationID), m.pg.Exploration(pt.ExplorationID), m.interceptor, m.lane)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -1870,26 +1882,36 @@ func (m *Manager) ResolveTask(id string) *Task {
 
 func (m *Manager) List() []*Task {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*Task, 0, len(m.tasks))
-	for _, t := range m.tasks {
-		out = append(out, t)
+	type sortItem struct {
+		t        *Task
+		pinnedAt int64
+		numID    int64
 	}
-	// 置顶任务优先，组内按置顶时间倒序；普通任务按 id 倒序。m.tasks 是 map，
-	// 每次轮询都必须重排，id 则为同刻创建任务提供稳定且唯一的兜底顺序。
-	sort.Slice(out, func(i, j int) bool {
-		iState := out[i].lifecycleSnapshot()
-		jState := out[j].lifecycleSnapshot()
-		if (iState.PinnedAt > 0) != (jState.PinnedAt > 0) {
-			return iState.PinnedAt > 0
+	items := make([]sortItem, 0, len(m.tasks))
+	for _, t := range m.tasks {
+		t.lifecycleMu.RLock()
+		pinnedAt := t.PinnedAt
+		t.lifecycleMu.RUnlock()
+		nid, _ := strconv.ParseInt(t.ID, 10, 64)
+		items = append(items, sortItem{t: t, pinnedAt: pinnedAt, numID: nid})
+	}
+	m.mu.RUnlock()
+	// 置顶任务优先，组内按置顶时间倒序；普通任务按 id 倒序。预提取排序键，避免
+	// 在 sort 比较器内反复加锁拷贝整个 lifecycleSnapshot 和 strconv.ParseInt。
+	sort.Slice(items, func(i, j int) bool {
+		pi, pj := items[i].pinnedAt, items[j].pinnedAt
+		if (pi > 0) != (pj > 0) {
+			return pi > 0
 		}
-		if iState.PinnedAt != jState.PinnedAt {
-			return iState.PinnedAt > jState.PinnedAt
+		if pi != pj {
+			return pi > pj
 		}
-		ai, _ := strconv.ParseInt(out[i].ID, 10, 64)
-		aj, _ := strconv.ParseInt(out[j].ID, 10, 64)
-		return ai > aj
+		return items[i].numID > items[j].numID
 	})
+	out := make([]*Task, len(items))
+	for i, it := range items {
+		out[i] = it.t
+	}
 	return out
 }
 

@@ -42,7 +42,7 @@ const softTripAfter = 3
 // (saving an unrelated profile, toggling a setting) never clears what we've learned
 // about which backends are broken.
 type Registry struct {
-	mu sync.Mutex
+	mu sync.RWMutex
 	m  map[int64]*State
 
 	// persist / forget mirror state to the DB so a cooling-off window survives a
@@ -103,22 +103,40 @@ func (r *Registry) Restore(id int64, st State) {
 
 // Get returns a copy of one profile's state.
 func (r *Registry) Get(id int64) State {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if st := r.m[id]; st != nil {
-		return *st
+	r.mu.RLock()
+	st := r.m[id]
+	if st == nil {
+		r.mu.RUnlock()
+		return State{}
 	}
-	return State{}
+	cp := *st
+	r.mu.RUnlock()
+	return cp
 }
 
 // IsOpen reports whether a profile is in its cooling-off window.
-func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
+func (r *Registry) IsOpen(id int64) bool {
+	r.mu.RLock()
+	st := r.m[id]
+	open := st != nil && time.Now().Before(st.OpenUntil)
+	r.mu.RUnlock()
+	return open
+}
 
 // Pass records a successful call: clears the failure counters so a profile that
 // recovers is fully trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
-	r.mu.Lock()
+	// Fast path under RLock: steady-state healthy profiles have no entry in r.m,
+	// so 300 concurrent workers avoid exclusive lock contention on every LLM turn.
+	r.mu.RLock()
 	st := r.m[id]
+	clean := st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero())
+	r.mu.RUnlock()
+	if clean {
+		return
+	}
+	r.mu.Lock()
+	st = r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
 		r.mu.Unlock()
 		return // already clean — nothing to write
@@ -174,8 +192,8 @@ func (r *Registry) Reset(id int64) {
 
 // Snapshot returns a copy of all tracked state, for the status API.
 func (r *Registry) Snapshot() map[int64]State {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make(map[int64]State, len(r.m))
 	for id, st := range r.m {
 		out[id] = *st

@@ -498,16 +498,25 @@ func (d *DB) GetAgentByKey(key string) (*Agent, error) {
 	if a, hit := d.meta.getAgent(key); hit {
 		return a, nil
 	}
-	a, err := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
-	if err == sql.ErrNoRows {
-		d.meta.setAgent(key, nil)
-		return nil, nil
-	}
+	res, err := d.meta.singleflightDo("agent:"+key, func() (any, error) {
+		if a, hit := d.meta.getAgent(key); hit {
+			return a, nil
+		}
+		a, qerr := scanAgent(d.QueryRow(`SELECT `+agentCols+` FROM agents WHERE key=$1`, key))
+		if qerr == sql.ErrNoRows {
+			d.meta.setAgent(key, nil)
+			return (*Agent)(nil), nil
+		}
+		if qerr != nil {
+			return (*Agent)(nil), qerr
+		}
+		d.meta.setAgent(key, a)
+		return a, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	d.meta.setAgent(key, a)
-	return a, nil
+	return res.(*Agent), nil
 }
 
 // AgentBindingCounts returns per-agent binding counts in a few grouped queries
@@ -749,17 +758,26 @@ func (d *DB) CurrentPrompt(agentID int64) (string, error) {
 	if tmpl, hit := d.meta.getPrompt(agentID); hit {
 		return tmpl, nil
 	}
-	var tmpl sql.NullString
-	err := d.QueryRow(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
-	if err == sql.ErrNoRows {
-		d.meta.setPrompt(agentID, "")
-		return "", nil
-	}
+	res, err := d.meta.singleflightDo(fmt.Sprintf("prompt:%d", agentID), func() (any, error) {
+		if tmpl, hit := d.meta.getPrompt(agentID); hit {
+			return tmpl, nil
+		}
+		var tmpl sql.NullString
+		qerr := d.QueryRow(`SELECT p.template_text FROM agents a JOIN agent_prompts p ON p.id=a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&tmpl)
+		if qerr == sql.ErrNoRows {
+			d.meta.setPrompt(agentID, "")
+			return "", nil
+		}
+		if qerr != nil {
+			return "", qerr
+		}
+		d.meta.setPrompt(agentID, tmpl.String)
+		return tmpl.String, nil
+	})
 	if err != nil {
 		return "", err
 	}
-	d.meta.setPrompt(agentID, tmpl.String)
-	return tmpl.String, nil
+	return res.(string), nil
 }
 
 // SeedPromptIfEmpty writes the code-default template as the agent's first prompt
@@ -855,32 +873,57 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	if cached, hit := d.meta.getMCPList(); hit {
 		return cached, nil
 	}
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
-	if err != nil {
-		return nil, err
-	}
-	var out []*MCPServer
-	for rows.Next() {
-		var m MCPServer
-		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+	res, err := d.meta.singleflightDo("mcp_list", func() (any, error) {
+		if cached, hit := d.meta.getMCPList(); hit {
+			return cached, nil
+		}
+		rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+		if err != nil {
+			return nil, err
+		}
+		var out []*MCPServer
+		byID := map[int64]*MCPServer{}
+		for rows.Next() {
+			var m MCPServer
+			var args, env []byte
+			if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+			out = append(out, &m)
+			byID[m.ID] = &m
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
-		out = append(out, &m)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
+		// Fetch all cached tool names in a single query instead of N+1 per server.
+		if len(out) > 0 {
+			if trows, terr := d.Query(`SELECT server_id, tool_name FROM mcp_tools_cache ORDER BY server_id, tool_name`); terr == nil {
+				for trows.Next() {
+					var sid int64
+					var tname string
+					if trows.Scan(&sid, &tname) == nil {
+						if m := byID[sid]; m != nil {
+							m.Tools = append(m.Tools, tname)
+						}
+					}
+				}
+				trows.Close()
+			}
+		}
+		d.meta.setMCPList(out)
+		return out, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	rows.Close() // free the connection before the per-server tool-cache queries below
-	// Attach each server's cached tool names (best-effort; empty until discovered).
-	for _, m := range out {
-		m.Tools, _ = d.MCPToolNames(m.ID)
+	if cached, hit := d.meta.getMCPList(); hit {
+		return cached, nil
 	}
-	d.meta.setMCPList(out)
-	return out, nil
+	return res.([]*MCPServer), nil
 }
 
 // MCPToolNames returns the cached tool names for a server (empty until discovered).
@@ -994,24 +1037,36 @@ func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
 	if cached, hit := d.meta.getSkillNames(agentID); hit {
 		return cached, nil
 	}
-	rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
+	res, err := d.meta.singleflightDo(fmt.Sprintf("skill_names:%d", agentID), func() (any, error) {
+		if cached, hit := d.meta.getSkillNames(agentID); hit {
+			return cached, nil
+		}
+		rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				return nil, err
+			}
+			out = append(out, name)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		d.meta.setSkillNames(agentID, out)
+		return out, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		out = append(out, name)
+	if cached, hit := d.meta.getSkillNames(agentID); hit {
+		return cached, nil
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	d.meta.setSkillNames(agentID, out)
-	return out, nil
+	return res.([]string), nil
 }
 
 // SkillAgents returns the agent IDs that can see a skill.
@@ -1080,24 +1135,36 @@ func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
 	if cached, hit := d.meta.getVisibleIDs(agentID, kind); hit {
 		return cached, nil
 	}
-	rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
+	res, err := d.meta.singleflightDo(fmt.Sprintf("vis:%d:%s", agentID, kind), func() (any, error) {
+		if cached, hit := d.meta.getVisibleIDs(agentID, kind); hit {
+			return cached, nil
+		}
+		rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				return nil, err
+			}
+			out = append(out, id)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		d.meta.setVisibleIDs(agentID, kind, out)
+		return out, nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
+	if cached, hit := d.meta.getVisibleIDs(agentID, kind); hit {
+		return cached, nil
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	d.meta.setVisibleIDs(agentID, kind, out)
-	return out, nil
+	return res.([]int64), nil
 }
 
 // ResourceAgents returns the agent ids that can see a resource.

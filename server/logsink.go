@@ -86,30 +86,105 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 			s.mu.Unlock()
 		}
 
-		// Async writer: picks from channel and inserts into server_logs.
+		// Async batched writer: drains up to 100 log lines (or 100ms window) into
+		// one multi-row INSERT on the work pool so heavy logging under 300 workers
+		// never floods PostgreSQL or contends with the API connection pool.
 		// Uses os.Stderr directly to report errors and avoids recursive log calls.
 		go func() {
+			const (
+				logBatchMax  = 100
+				logBatchWait = 100 * time.Millisecond
+			)
+			writeDB := pg.Work()
+			batch := make([]dbWriteReq, 0, logBatchMax)
+			entries := make([]db.LogEntry, 0, logBatchMax)
+			flush := func() {
+				if len(batch) == 0 {
+					return
+				}
+				entries = entries[:0]
+				for _, req := range batch {
+					entries = append(entries, db.LogEntry{
+						Level: req.ll.Level,
+						Tag:   req.ll.Tag,
+						Text:  req.ll.Text,
+					})
+				}
+				ids, err := writeDB.InsertLogsBatch(entries)
+				if err != nil {
+					_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
+					batch = batch[:0]
+					return
+				}
+				if len(ids) == len(batch) {
+					// Stamp DBIDs back into the ring in a single lock acquisition
+					// using O(1) index calculation from ring[0].Seq (monotonic).
+					s.mu.Lock()
+					if len(s.ring) > 0 {
+						baseSeq := s.ring[0].Seq
+						ringLen := len(s.ring)
+						for i, req := range batch {
+							idx := int(req.seq - baseSeq)
+							if idx >= 0 && idx < ringLen && s.ring[idx].Seq == req.seq {
+								s.ring[idx].DBID = ids[i]
+							}
+						}
+					}
+					s.mu.Unlock()
+				}
+				batch = batch[:0]
+			}
+			timer := time.NewTimer(logBatchWait)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			defer timer.Stop()
+			timerArmed := false
 			for {
 				select {
 				case req, ok := <-ch:
 					if !ok {
+						flush()
 						return
 					}
-					id, err := pg.InsertLog(req.ll.Level, req.ll.Tag, req.ll.Text)
-					if err != nil {
-						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
-						continue
-					}
-					// Stamp DBID back into the ring entry so history pagination works.
-					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
-							break
+					batch = append(batch, req)
+					// Greedily drain already-queued lines up to logBatchMax.
+					for len(batch) < logBatchMax {
+						select {
+						case more, ok2 := <-ch:
+							if !ok2 {
+								flush()
+								return
+							}
+							batch = append(batch, more)
+						default:
+							goto drained
 						}
 					}
-					s.mu.Unlock()
+				drained:
+					if len(batch) >= logBatchMax {
+						if timerArmed {
+							if !timer.Stop() {
+								select {
+								case <-timer.C:
+								default:
+								}
+							}
+							timerArmed = false
+						}
+						flush()
+					} else if !timerArmed {
+						timer.Reset(logBatchWait)
+						timerArmed = true
+					}
+				case <-timer.C:
+					timerArmed = false
+					flush()
 				case <-ctx.Done():
+					flush()
 					return
 				}
 			}
@@ -133,12 +208,22 @@ func (s *logSinkT) add(l LogLine) {
 	l.Seq = s.seq
 	s.ring = append(s.ring, l)
 	if len(s.ring) > s.cap {
-		s.ring = s.ring[len(s.ring)-s.cap:]
+		// Copy down when backing array grows too large to avoid retaining old memory.
+		if cap(s.ring) > s.cap*2 {
+			next := make([]LogLine, s.cap, s.cap*2)
+			copy(next, s.ring[len(s.ring)-s.cap:])
+			s.ring = next
+		} else {
+			s.ring = s.ring[len(s.ring)-s.cap:]
+		}
 	}
 	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
-	for sub := range s.subs {
-		subs = append(subs, sub)
+	var subs []chan LogLine
+	if len(s.subs) > 0 {
+		subs = make([]chan LogLine, 0, len(s.subs))
+		for sub := range s.subs {
+			subs = append(subs, sub)
+		}
 	}
 	s.mu.Unlock()
 

@@ -55,6 +55,11 @@ func serveFileIfExists(w http.ResponseWriter, r *http.Request, fsys fs.FS, name 
 	if statErr != nil || st.IsDir() {
 		return false
 	}
+	// Next.js content-hashed bundles under _next/static/ are immutable; caching
+	// them aggressively avoids re-fetching megabytes of JS/CSS on every page load.
+	if strings.HasPrefix(name, "_next/static/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
 	http.ServeFileFS(w, r, fsys, name)
 	return true
 }

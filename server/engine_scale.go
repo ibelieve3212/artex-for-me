@@ -280,6 +280,27 @@ func (d *taskDispatcher) Run(ctx context.Context) {
 			return
 		default:
 		}
+		// 计算本次可安全领取的批量上限 = min(空闲 worker 数, 剩余缓冲容量, dispatchClaimBatchMax)。
+		// 没有空闲 worker 时先阻塞等待回槽，避免满载时以 10Hz 反复调用 snapshotFor / TaskStatus。
+		idle := int(d.idleCount.Load())
+		freeBuf := cap(d.workCh) - len(d.workCh)
+		want := idle
+		if want > freeBuf {
+			want = freeBuf
+		}
+		if want > dispatchClaimBatchMax {
+			want = dispatchClaimBatchMax
+		}
+		if want <= 0 {
+			if d.e.IsDeleting(t.ID) {
+				return
+			}
+			// 所有 worker 都在忙（或缓冲区已满），等待某个 worker 完工回槽或短暂超时
+			if waitCtxOrWake(ctx, d.wakeCh, 500*time.Millisecond) {
+				return
+			}
+			continue
+		}
 		_, worker := d.e.snapshotFor(t)
 		if worker == nil || d.e.IsPaused(t.ID) || d.e.isSettling(t.ID) || isTerminalStatus(d.e.m.TaskStatus(t.ID)) {
 			if d.e.IsDeleting(t.ID) {
@@ -293,25 +314,6 @@ func (d *taskDispatcher) Run(ctx context.Context) {
 		}
 		if d.e.IsDeleting(t.ID) {
 			return
-		}
-
-		// 计算本次可安全领取的批量上限 = min(空闲 worker 数, 剩余缓冲容量, dispatchClaimBatchMax)。
-		// 没有空闲 worker 时不提前占用 DB 中的 open 意图，避免出现“已被领成 running 却没人执行”的悬空行。
-		idle := int(d.idleCount.Load())
-		freeBuf := cap(d.workCh) - len(d.workCh)
-		want := idle
-		if want > freeBuf {
-			want = freeBuf
-		}
-		if want > dispatchClaimBatchMax {
-			want = dispatchClaimBatchMax
-		}
-		if want <= 0 {
-			// 所有 worker 都在忙（或缓冲区已满），等待某个 worker 完工回槽或短暂超时
-			if waitCtxOrWake(ctx, d.wakeCh, 100*time.Millisecond) {
-				return
-			}
-			continue
 		}
 
 		if !d.e.beginTaskOperation(t.ID) {

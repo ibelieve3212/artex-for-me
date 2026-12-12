@@ -54,12 +54,14 @@ func (c *metaCache) singleflightDo(key string, fn func() (any, error)) (any, err
 	c.sf[key] = call
 	c.sfMu.Unlock()
 
-	call.val, call.err = fn()
-	close(call.done)
+	defer func() {
+		close(call.done)
+		c.sfMu.Lock()
+		delete(c.sf, key)
+		c.sfMu.Unlock()
+	}()
 
-	c.sfMu.Lock()
-	delete(c.sf, key)
-	c.sfMu.Unlock()
+	call.val, call.err = fn()
 	return call.val, call.err
 }
 
@@ -116,7 +118,7 @@ type cachedMCPList struct {
 	exp  time.Time
 }
 
-const metaCacheTTL = 5 * time.Second
+const metaCacheTTL = 30 * time.Second
 
 func newMetaCache() *metaCache {
 	return &metaCache{

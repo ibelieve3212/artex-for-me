@@ -52,6 +52,42 @@ WHERE kind='intent' AND state='open'`,
 		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_act_exp_id
 ON activity(exploration_id, id DESC)`,
 	},
+	{
+		// activity.tool_use_id 自连接（ListCommands / ToolStats / NewToolCallsSince / GetInterceptExecution）
+		name: "idx_act_tool_use_id",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_act_tool_use_id
+ON activity(tool_use_id) WHERE tool_use_id IS NOT NULL`,
+	},
+	{
+		// exploration_nodes 按 exploration_id + kind + state 聚合与 running 意图计数
+		name: "idx_expnodes_running_intent",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_expnodes_running_intent
+ON exploration_nodes(exploration_id) WHERE kind='intent' AND state='running'`,
+	},
+	{
+		// findings 按 node_id 反查与删除（FindingIDByNodeID / CancelIntent）
+		name: "idx_findings_node_id",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_findings_node_id
+ON findings(node_id) WHERE node_id IS NOT NULL`,
+	},
+	{
+		// task_scope 按 task_id 查范围（ScopeOverview / baseScopes / ListTaskScopeWithSources）
+		name: "idx_task_scope_task_id",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_task_scope_task_id
+ON task_scope(task_id)`,
+	},
+	{
+		// llm_records 按 task_id 查/删
+		name: "idx_llm_records_task_id",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_llm_records_task_id
+ON llm_records(task_id) WHERE task_id IS NOT NULL`,
+	},
+	{
+		// notification_deliveries 按 sent_at 统计当日投递
+		name: "idx_notif_deliveries_sent_at",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_notif_deliveries_sent_at
+ON notification_deliveries(sent_at DESC)`,
+	},
 }
 
 // deadIndexes：已确认没人用、但老库里一定存在的索引。

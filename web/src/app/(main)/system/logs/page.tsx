@@ -43,10 +43,11 @@ export default function LogsPage() {
   const [paused, setPaused] = React.useState(false);
   const [loadingHistory, setLoadingHistory] = React.useState(false);
   const [hasMore, setHasMore] = React.useState(false);
-  const bottom = React.useRef<HTMLDivElement>(null);
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
+  const seenSeqRef = React.useRef<Set<number>>(new Set());
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -57,24 +58,51 @@ export default function LogsPage() {
     return min;
   }, [lines]);
 
-  // Live tail via SSE. on connect, replays whatever is in the ring (includes
-  // DB-restored history from the last 100 rows written before restart).
+  // Live tail via SSE. Batch incoming frames on a 150ms timer with O(1) Set
+  // dedup so log bursts under 300 workers don't trigger hundreds of React
+  // commits/sec or O(N^2) .some() scans.
   React.useEffect(() => {
     if (MOCK) {
       setLines(MOCK_LOGS);
       return;
     }
+    let alive = true;
+    let pending: LogLine[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+      flushTimer = null;
+      if (!alive || pending.length === 0) return;
+      const batch = pending;
+      pending = [];
+      setLines((prev) => {
+        const next = [...prev, ...batch];
+        if (next.length <= 3000) return next;
+        const trimmed = next.slice(-3000);
+        // Keep seenSeqRef bounded to the live window.
+        seenSeqRef.current = new Set(trimmed.map((x) => x.seq));
+        return trimmed;
+      });
+    };
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"));
     es.onmessage = (e) => {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        if (seenSeqRef.current.has(l.seq)) return;
+        seenSeqRef.current.add(l.seq);
+        pending.push(l);
+        if (flushTimer === null) {
+          flushTimer = setTimeout(flush, 150);
+        }
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      alive = false;
+      if (flushTimer !== null) clearTimeout(flushTimer);
+      es.close();
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -126,7 +154,9 @@ export default function LogsPage() {
   }, [lines, q, level]);
 
   React.useEffect(() => {
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
+    if (!stick.current || paused) return;
+    const el = scrollContainerRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [filtered, paused]);
 
   const counts = React.useMemo(() => {
@@ -174,7 +204,15 @@ export default function LogsPage() {
           >
             {paused ? "已暂停" : "暂停"}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            onClick={() => {
+              seenSeqRef.current.clear();
+              setLines([]);
+            }}
+          >
             清空
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
@@ -185,6 +223,7 @@ export default function LogsPage() {
         </div>
 
         <div
+          ref={scrollContainerRef}
           onScroll={(e) => {
             const el = e.currentTarget;
             stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
@@ -213,7 +252,10 @@ export default function LogsPage() {
                   ? l.text.slice(l.tag.length + 2).trimStart()
                   : l.text;
               return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                <div
+                  key={l.seq}
+                  className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40 [content-visibility:auto] [contain-intrinsic-size:auto_22px]"
+                >
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
                   <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
                   {l.tag && (
@@ -224,7 +266,6 @@ export default function LogsPage() {
               );
             })
           )}
-          <div ref={bottom} />
         </div>
       </div>
     </div>

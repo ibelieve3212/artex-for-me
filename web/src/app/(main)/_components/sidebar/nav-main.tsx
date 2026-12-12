@@ -29,6 +29,7 @@ import {
   SidebarMenuSubItem,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { startSmartPoll } from "@/lib/poll";
 import { cn } from "@/lib/utils";
 import type {
   NavBadge,
@@ -161,21 +162,20 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
   );
 }
 
-// InterceptPendingBadge polls /api/intercept/pending every 5 s and shows a red
-// count badge when there are unresolved approval requests.
+// InterceptPendingBadge polls /api/intercept/pending every 5 s (paused in
+// background tabs, non-overlapping) and shows a red count badge when there are
+// unresolved approval requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
   React.useEffect(() => {
     let live = true;
-    async function poll() {
+    const stop = startSmartPoll(async () => {
       try {
         const list = await api.interceptPending();
         if (live) setCount(list.length);
       } catch { /* ignore */ }
-    }
-    poll();
-    const t = setInterval(poll, 5000);
-    return () => { live = false; clearInterval(t); };
+    }, 5000);
+    return () => { live = false; stop(); };
   }, []);
   if (count === 0) return null;
   return (

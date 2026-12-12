@@ -5,7 +5,6 @@ import (
 	"hash/fnv"
 	"regexp"
 	"strings"
-	"unicode/utf8"
 )
 
 // chains L1(CHAINS-INTEGRATION-DESIGN.md §3 L1 行):worker 循环内的同质响应停滞检测。
@@ -130,13 +129,40 @@ func NewStuckDetector(cfg StuckConfig) *StuckDetector {
 	return &StuckDetector{cfg: cfg}
 }
 
+// stuckClipRunes returns the prefix of s containing at most n runes without allocating.
+func stuckClipRunes(s string, n int) string {
+	if n <= 0 || len(s) <= n {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 // Observe 喂入一步 tool_result;判定"信息梯度为零"时返回事件并把干预消息排入
 // pending(供 PreToolUse 在下一次工具调用前 drain),否则返回 nil。冷却期与触发
 // 上限内的同质输入照常统计(冷却一结束、仍同质可再触发,直到 MaxFires 用尽)。
 func (d *StuckDetector) Observe(tool, output string, isErr bool) *StuckEvent {
-	norm := normalizeStuckOutput(output)
-	if d.cfg.SigPrefix > 0 && utf8.RuneCountInString(norm) > d.cfg.SigPrefix {
-		norm = string([]rune(norm)[:d.cfg.SigPrefix])
+	// Pre-clip huge outputs before running 6 regex passes: SigPrefix is 200 runes,
+	// so even after aggressive path/hex/whitespace collapsing, inspecting at most
+	// max(SigPrefix*8, 2048) runes covers the normalized prefix while avoiding
+	// 6 regex passes over 30KB+ tool outputs on every step of 300 workers.
+	in := output
+	if d.cfg.SigPrefix > 0 {
+		preLimit := d.cfg.SigPrefix * 8
+		if preLimit < 2048 {
+			preLimit = 2048
+		}
+		in = stuckClipRunes(output, preLimit)
+	}
+	norm := normalizeStuckOutput(in)
+	if d.cfg.SigPrefix > 0 {
+		norm = stuckClipRunes(norm, d.cfg.SigPrefix)
 	}
 	e := stuckEntry{tool: tool, sig: stuckSignature(tool, norm), norm: norm, isErr: isErr}
 
@@ -153,9 +179,12 @@ func (d *StuckDetector) Observe(tool, output string, isErr bool) *StuckEvent {
 		d.consecFail = 0
 	}
 
-	d.recent = append(d.recent, e)
-	if d.cfg.Window > 0 && len(d.recent) > d.cfg.Window {
-		d.recent = append([]stuckEntry(nil), d.recent[1:]...) // 拷贝滚窗,避免底层数组无限右漂
+	if d.cfg.Window > 0 && len(d.recent) >= d.cfg.Window {
+		// In-place shift avoids allocating a new slice on every tool call.
+		copy(d.recent, d.recent[1:])
+		d.recent[len(d.recent)-1] = e
+	} else {
+		d.recent = append(d.recent, e)
 	}
 
 	if d.cooldown > 0 {

@@ -86,7 +86,7 @@ func (s *AssetStore) HoneypotAssetsByTask(taskID int64, limit int) ([]HoneypotAs
 SELECT id, COALESCE(url,''), COALESCE(domain,''), COALESCE(ip,''), port,
        honeypot_score, COALESCE(honeypot_evidence,'')
 FROM assets
-WHERE $1 = ANY(task_ids) AND honeypot_score > 0
+WHERE task_ids @> ARRAY[$1]::bigint[] AND honeypot_score > 0
 ORDER BY honeypot_score DESC, id DESC
 LIMIT $2`, taskID, limit)
 	if err != nil {

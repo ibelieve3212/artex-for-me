@@ -295,6 +295,18 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
+	if len(want) == 0 {
+		// Fast-path watermark advance without scanning & joining all tool_result/tool_use
+		// rows every 5s when no tool-call trigger is enabled.
+		var maxID int64
+		if err := sc.pg.Work().QueryRow(`SELECT COALESCE(MAX(id),0) FROM activities`).Scan(&maxID); err == nil && maxID > 0 {
+			last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
+			if maxID > last {
+				_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+			}
+		}
+		return
+	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
 	events, err := sc.pg.NewToolCallsSince(last)
 	if err != nil || len(events) == 0 {

@@ -122,6 +122,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { startSmartPoll } from "@/lib/poll";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AssetInterceptRuleInput,
@@ -455,19 +456,17 @@ export default function TasksPage() {
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
 
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
-        const sig = JSON.stringify(next);
-        if (sig === lastRef.current) return;
-        lastRef.current = sig;
-        setTasks(next);
-      })
-      .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
-      });
+  const load = React.useCallback(async () => {
+    try {
+      const r = await api.tasks();
+      const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+      const sig = JSON.stringify(next);
+      if (sig === lastRef.current) return;
+      lastRef.current = sig;
+      setTasks(next);
+    } catch {
+      // Polling is best-effort; the next interval retries automatically.
+    }
   }, []);
 
   const loadCategories = React.useCallback(() => {
@@ -483,10 +482,8 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
+    return startSmartPoll(load, POLL_MS);
   }, [load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
@@ -519,11 +516,15 @@ export default function TasksPage() {
   // 重渲染整张表。
   const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
 
-  // tick every second so running tasks' 运行时长 counts up live.
+  // Update running duration every 5s (while visible) instead of re-rendering the
+  // entire task table every single second.
   React.useEffect(() => {
     if (!hasRunning) return;
     setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    const i = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 5000);
     return () => clearInterval(i);
   }, [hasRunning]);
 

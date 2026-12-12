@@ -28,6 +28,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { startSmartPoll } from "@/lib/poll";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -434,21 +435,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       }
     };
 
-    void load();
     void loadScope();
     void loadPendingScope();
-    void loadTokens();
-    void loadGoals();
-    void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
+    const stop = startSmartPoll(async () => {
+      await Promise.all([load(), loadTokens(), loadGoals(), loadConstraints()]);
+    }, 5000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
 

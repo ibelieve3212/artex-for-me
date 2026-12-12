@@ -16,6 +16,7 @@ import * as React from "react";
 import { CpuIcon, HardDriveIcon, MemoryStickIcon } from "lucide-react";
 
 import { api, type SystemResources } from "@/lib/api";
+import { startSmartPoll } from "@/lib/poll";
 import { cn } from "@/lib/utils";
 
 function tone(pct: number): { bar: string; text: string } {
@@ -68,19 +69,17 @@ export function TaskResourceBar({ className }: { className?: string }) {
 
   React.useEffect(() => {
     let alive = true;
-    const load = async () => {
+    const stop = startSmartPoll(async () => {
       try {
         const r = await api.systemResources();
         if (alive) setRes(r);
       } catch {
         /* 静默：资源条失败不该打扰任务操作 */
       }
-    };
-    void load();
-    const iv = setInterval(load, 5000);
+    }, 5000);
     return () => {
       alive = false;
-      clearInterval(iv);
+      stop();
     };
   }, []);
 

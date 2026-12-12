@@ -1277,6 +1277,20 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 	return exists, err
 }
 
+// RuntimeCounters returns lightweight running-intent and goal counts for this
+// exploration in a single SQL aggregate query (avoiding fetching 100k+ full JSONB
+// intent/goal rows just to count them in Go).
+func (s *ExplorationStore) RuntimeCounters() (inFlight, goalsTotal, goalsMet int, err error) {
+	err = s.db.QueryRow(`SELECT
+  COUNT(*) FILTER (WHERE kind='intent' AND state='running'),
+  COUNT(*) FILTER (WHERE kind='goal'),
+  COUNT(*) FILTER (WHERE kind='goal' AND state='met')
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind IN ('intent','goal')`, s.expID).
+		Scan(&inFlight, &goalsTotal, &goalsMet)
+	return
+}
+
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1

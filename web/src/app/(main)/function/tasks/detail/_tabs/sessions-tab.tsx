@@ -53,6 +53,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { startSmartPoll } from "@/lib/poll";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
@@ -97,7 +98,10 @@ function fmtBytes(n: number): string {
 
 const PAGE = 200; // history page size
 const SYSTEM_SCAN_PAGE = 500; // generic activity pages scanned to recover sparse system audit events
-const MAX_KEEP = 4000; // per-session in-memory cap; older pages re-fetched on scroll-up
+const MAX_KEEP = 1500; // per-session in-memory cap; older pages re-fetched on scroll-up
+const MAX_HARD_KEEP = 3000; // hard safety cap even when scrolled up so browser RAM stays bounded
+const MAX_LOADED_SESSIONS = 12; // LRU bound on loaded inactive sessions under 300+ workers
+const SSE_BATCH_MS = 120; // coalesce bursts of SSE frames into one React commit
 const STREAM_WINDOW_MS = 5000; // "live" = activity seen within this window
 const MAX_WORKER_MESSAGE_CHARS = 4000;
 
@@ -154,8 +158,35 @@ function sessionKeyOf(a: Activity): string {
 // mergeBySeq unions two activity lists by seq (dedup) in ascending seq order. Every
 // data source — latest page, older page, SSE compensation, live tail — goes through
 // this, so history responses can never clobber live records received meanwhile.
+// Fast-path O(1) append when incoming frames are strictly newer than current tail
+// (true for >99% of live SSE frames), avoiding O(N log N) Map+sort per event.
 function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
   if (!incoming.length) return current;
+  if (!current.length) {
+    if (incoming.length === 1) return incoming.slice();
+    let sorted = true;
+    for (let i = 1; i < incoming.length; i++) {
+      if (incoming[i].seq <= incoming[i - 1].seq) {
+        sorted = false;
+        break;
+      }
+    }
+    if (sorted) return incoming.slice();
+  } else {
+    const lastSeq = current[current.length - 1].seq;
+    let strictlyNewer = incoming[0].seq > lastSeq;
+    if (strictlyNewer && incoming.length > 1) {
+      for (let i = 1; i < incoming.length; i++) {
+        if (incoming[i].seq <= incoming[i - 1].seq) {
+          strictlyNewer = false;
+          break;
+        }
+      }
+    }
+    if (strictlyNewer) {
+      return [...current, ...incoming];
+    }
+  }
   const bySeq = new Map<number, Activity>();
   for (const a of current) bySeq.set(a.seq, a);
   for (const a of incoming) bySeq.set(a.seq, a);
@@ -164,11 +195,12 @@ function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
 
 // statusIcon maps a session status to its icon. Worker terminal states are
 // distinct & color-coded: 完成(绿勾圈) / 取消停止(琥珀斜杠圈) / 出错(红叉圈) /
-// 步数耗尽(紫). running=蓝色转圈, pending(待领取)=灰时钟.
-function statusIcon(status: SessionStatus) {
+// 步数耗尽(紫). running=蓝色指示点/图标 (避免 300 个并发 worker 同时触发 300 个
+// CSS animate-spin 合成层烧干浏览器 GPU/CPU), pending(待领取)=灰时钟.
+function statusIcon(status: SessionStatus, animate = false) {
   switch (status) {
     case "running": // 执行中
-      return <Loader2Icon className="size-3.5 animate-spin text-blue-500" />;
+      return <Loader2Icon className={cn("size-3.5 text-blue-500", animate && "animate-spin")} />;
     case "paused":
       return <PauseIcon className="size-3.5 text-amber-500" />;
     case "pending": // 待领取(open intent)
@@ -336,7 +368,7 @@ function intentToSession(n: TaskNode): Session {
   };
 }
 
-function SessionItem({
+const SessionItem = React.memo(function SessionItem({
   s,
   active,
   displayTitle,
@@ -357,10 +389,12 @@ function SessionItem({
   controlling?: boolean;
   deleted?: boolean;
 }) {
+  // Only animate the spinner/pulse on the active row or fixed non-worker rows
+  // (main/planner) — 300 simultaneous CSS animations in the sidebar burn GPU/CPU.
   const icon = deleted ? (
     <Trash2Icon className="size-3.5 text-destructive" />
   ) : s.role === "worker" ? (
-    statusIcon(s.status)
+    statusIcon(s.status, active)
   ) : s.live ? (
     <Loader2Icon className="size-3.5 animate-spin text-blue-500" />
   ) : null;
@@ -374,7 +408,7 @@ function SessionItem({
   return (
     <div
       className={cn(
-        "group/session flex w-full items-center rounded-md transition-colors",
+        "group/session flex w-full items-center rounded-md transition-colors [content-visibility:auto] [contain-intrinsic-size:auto_32px]",
         active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
       )}
     >
@@ -412,7 +446,7 @@ function SessionItem({
         ) : null}
         {s.live && (
           <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
-            <span className="size-1 animate-pulse rounded-full bg-blue-500" />
+            <span className={cn("size-1 rounded-full bg-blue-500", active && "animate-pulse")} />
             实时
           </span>
         )}
@@ -435,7 +469,7 @@ function SessionItem({
       )}
     </div>
   );
-}
+});
 
 function truncateWorkerAssetLabel(value: string, maxChars = 30): string {
   const chars = Array.from(value.trim());
@@ -782,90 +816,64 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // ── task token total (whole task, all agents) ───────────────────────────────────
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+    return startSmartPoll(async () => {
+      try {
+        const r = await api.tokenStats(taskId);
+        if (!alive) return;
+        setTaskTokens(r.total);
+        setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+      } catch {
+        // Polling is best-effort; the next interval retries automatically.
+      }
+    }, 6000);
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
     setMainChatRunning(null);
-    const load = () => {
+    return startSmartPoll(async () => {
       const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+      try {
+        const { running } = await api.chatStatus(taskId);
+        if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
+      } catch {
+        // Keep the last authoritative value.
+      }
+    }, 3000);
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+    return startSmartPoll(async () => {
+      try {
+        const value = await api.taskLLMResolution(taskId);
+        if (alive) setLLMResolutions(value);
+      } catch {
+        // Polling is best-effort; the next interval retries automatically.
+      }
+    }, 15_000);
   }, [taskId]);
 
   React.useEffect(() => {
     let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+    return startSmartPoll(async () => {
+      try {
+        const rows = await api.interceptTask(taskId);
+        if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+      } catch {
+        // Polling is best-effort; the next interval retries automatically.
+      }
+    }, 6000);
   }, [taskId]);
 
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
+  // Re-render on a slower timer (only while page is visible) so planner "streaming"
+  // liveness recomputes as activity goes stale without hammering React 300x/min.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setTick((t) => t + 1);
+    }, 4000);
     return () => clearInterval(id);
   }, []);
 
@@ -969,6 +977,57 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           };
         });
         // Open the single task SSE from the snapshot cursor.
+        // Batch incoming frames on a 120ms timer so 300 concurrent workers producing
+        // hundreds of activity events/sec trigger at most ~8 React commits/sec instead
+        // of hundreds of full tree reconciliations.
+        let pendingFrames: Activity[] = [];
+        let flushTimer: ReturnType<typeof setTimeout> | null = null;
+        const flushFrames = () => {
+          flushTimer = null;
+          if (!alive || pendingFrames.length === 0) return;
+          const batch = pendingFrames;
+          pendingFrames = [];
+          // Group batch by session key once before mutating state.
+          const byKey = new Map<string, Activity[]>();
+          for (const a of batch) {
+            const k = sessionKeyOf(a);
+            const list = byKey.get(k);
+            if (list) list.push(a);
+            else byKey.set(k, [a]);
+          }
+          setStore((prev) => {
+            const next: SessionStore = { ...prev };
+            const activeK = activeKeyRef.current;
+            for (const [k, frames] of byKey) {
+              const cur = next[k] ?? emptyState();
+              const lastFrame = frames[frames.length - 1];
+              if (!cur.loaded && !cur.loading && k !== activeK) {
+                const acct = frames.filter((a) => a.kind === "usage" || a.kind === "result");
+                const accountingItems = acct.length > 0 ? mergeBySeq(cur.items, acct).slice(-4) : cur.items;
+                next[k] = {
+                  ...cur,
+                  items: accountingItems,
+                  lastTs: lastFrame.ts,
+                  unread: cur.unread + frames.length,
+                };
+                continue;
+              }
+              let items = mergeBySeq(cur.items, frames);
+              let hasMore = cur.hasMore;
+              let earliestSeq = cur.earliestSeq;
+              const cap = k !== activeK || atBottomRef.current ? MAX_KEEP : MAX_HARD_KEEP;
+              if (items.length > cap) {
+                items = items.slice(items.length - cap);
+                hasMore = true;
+                earliestSeq = items[0].seq;
+              }
+              const unread = k === activeK ? 0 : cur.unread + frames.length;
+              next[k] = { ...cur, items, lastTs: lastFrame.ts, unread, hasMore, earliestSeq };
+            }
+            return next;
+          });
+        };
+
         const es = new EventSource(
           sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
         );
@@ -1001,36 +1060,20 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 // The periodic resolver poll will retry if this event-triggered refresh fails.
               });
           }
-          const k = sessionKeyOf(a);
-          setStore((prev) => {
-            const cur = prev[k] ?? emptyState();
-            const activeK = activeKeyRef.current;
-            // Merge into sessions that are loaded, actively loading, or the current
-            // view (so returning is instant + a frame that lands mid-load isn't lost).
-            // A cold, inactive session also keeps a tiny accounting tail so the
-            // sidebar can add the latest unfinished usage without loading history.
-            if (!cur.loaded && !cur.loading && k !== activeK) {
-              const accountingItems =
-                a.kind === "usage" || a.kind === "result" ? mergeBySeq(cur.items, [a]).slice(-4) : cur.items;
-              return {
-                ...prev,
-                [k]: { ...cur, items: accountingItems, lastTs: a.ts, unread: cur.unread + 1 },
-              };
-            }
-            let items = mergeBySeq(cur.items, [a]);
-            // Memory bound: trim oldest when over cap (older re-fetched on scroll-up),
-            // but never while the user is reading this session's history (scrolled up).
-            let hasMore = cur.hasMore;
-            let earliestSeq = cur.earliestSeq;
-            const trimmable = k !== activeK || atBottomRef.current;
-            if (trimmable && items.length > MAX_KEEP) {
-              items = items.slice(items.length - MAX_KEEP);
-              hasMore = true;
-              earliestSeq = items[0].seq;
-            }
-            const unread = k === activeK ? 0 : cur.unread + 1;
-            return { ...prev, [k]: { ...cur, items, lastTs: a.ts, unread, hasMore, earliestSeq } };
-          });
+          pendingFrames.push(a);
+          if (flushTimer === null) {
+            flushTimer = setTimeout(flushFrames, SSE_BATCH_MS);
+          }
+        };
+        // Ensure pending timer is cleared when EventSource closes on cleanup.
+        const origClose = es.close.bind(es);
+        es.close = () => {
+          if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+          }
+          pendingFrames = [];
+          origClose();
         };
       })
       .catch((err) => {
@@ -1049,21 +1092,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) setIntentAssets(assets);
-        })
-        .catch(() => {
-          // The next poll retries; Worker controls and transcripts remain available.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+    return startSmartPoll(async () => {
+      try {
+        const assets = await api.taskIntentAssets(taskId);
+        if (active) setIntentAssets(assets);
+      } catch {
+        // The next poll retries; Worker controls and transcripts remain available.
+      }
+    }, 6000);
   }, [taskId]);
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
@@ -1074,36 +1110,29 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setOlderIntents([]);
     setFirstIntentsHasMore(false);
     setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (!active) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+    return startSmartPoll(async () => {
+      try {
+        const r = await api.intentsPage(taskId, 0, 300);
+        if (!active) return;
+        const freshIds = new Set(r.items.map((item) => item.id));
+        const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+        const displaced = r.hasMore
+          ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+          : [];
+        if (displaced.length > 0) {
+          setOlderIntents((previous) => {
+            const byId = new Map(previous.map((item) => [item.id, item]));
+            for (const item of displaced) byId.set(item.id, item);
+            return [...byId.values()];
+          });
+        }
+        firstIntentsRef.current = r.items;
+        setIntents(r.items);
+        setFirstIntentsHasMore(r.hasMore);
+      } catch {
+        // Polling is best-effort; the next interval retries automatically.
+      }
+    }, 5000);
   }, [taskId]);
 
   const loadOlderIntents = React.useCallback(() => {
@@ -1174,21 +1203,32 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return map;
   }, [allIntents]);
 
+  // Pre-index pending intercept agent keys into Sets for O(1) per-session lookup
+  // instead of O(pending × sessions) regex scans on every render.
+  const pendingIndex = React.useMemo(() => {
+    let main = false;
+    let planner = false;
+    const workerIntentIds = new Set<string>();
+    for (const r of pendingIntercepts) {
+      if (r.agent_name === "mainagent") main = true;
+      else if (r.agent_name === "planner") planner = true;
+      else {
+        const m = r.agent_name.match(/·\s*#(\d+)$/);
+        if (m) workerIntentIds.add(m[1]);
+      }
+    }
+    return { main, planner, workerIntentIds };
+  }, [pendingIntercepts]);
+
   // Returns true if any pending intercept belongs to this session.
-  // Worker agent_name format: "work#N · #intentID". Main/planner match by role key.
   const hasPendingForSession = React.useCallback(
     (s: Session): boolean => {
       if (s.inherited) return false;
-      if (!pendingIntercepts.length) return false;
-      if (s.role === "mainagent") return pendingIntercepts.some((r) => r.agent_name === "mainagent");
-      if (s.role === "planner") return pendingIntercepts.some((r) => r.agent_name === "planner");
-      // Worker: extract intent ID from "work#N · #<intentID>"
-      return pendingIntercepts.some((r) => {
-        const m = r.agent_name.match(/·\s*#(\d+)$/);
-        return m ? m[1] === s.intent_id : false;
-      });
+      if (s.role === "mainagent") return pendingIndex.main;
+      if (s.role === "planner") return pendingIndex.planner;
+      return s.intent_id ? pendingIndex.workerIntentIds.has(s.intent_id) : false;
     },
-    [pendingIntercepts],
+    [pendingIndex],
   );
 
   // Liveness from each session's last-seen activity time (kept fresh by the 1.5s tick).
@@ -1288,16 +1328,39 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     [store, activeKey],
   );
 
+  // Track LRU order of opened sessions and evict old inactive worker sessions
+  // beyond MAX_LOADED_SESSIONS so clicking through dozens of workers doesn't
+  // accumulate unbounded transcripts in memory.
+  const loadedOrderRef = React.useRef<string[]>([]);
   // Keep the SSE dispatcher's notion of the active session current, and lazily load
   // + clear unread whenever the active session changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: cache updates must not reactivate the current session.
   React.useEffect(() => {
     activeKeyRef.current = activeKey;
+    loadedOrderRef.current = [activeKey, ...loadedOrderRef.current.filter((k) => k !== activeKey)];
     const st = store[activeKey];
     if (!st || (!st.loaded && !st.loading)) {
       loadSession(activeKey);
     } else if (st.unread) {
       patchStore(activeKey, (s) => ({ ...s, unread: 0 }));
+    }
+    if (loadedOrderRef.current.length > MAX_LOADED_SESSIONS) {
+      const keep = new Set(loadedOrderRef.current.slice(0, MAX_LOADED_SESSIONS));
+      setStore((prev) => {
+        let changed = false;
+        const next: SessionStore = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (k === activeKey || keep.has(k) || !k.startsWith("intent:")) continue;
+          const s = next[k];
+          if (s.loaded && !s.loading && s.items.length > 4) {
+            const tail = s.items.filter((a) => a.kind === "usage" || a.kind === "result").slice(-4);
+            next[k] = { ...s, items: tail, loaded: false, hasMore: false, earliestSeq: 0 };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      loadedOrderRef.current = loadedOrderRef.current.slice(0, MAX_LOADED_SESSIONS);
     }
   }, [activeKey]);
 

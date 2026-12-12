@@ -111,14 +111,28 @@ function HighlightedBody({ body, format }: { body: string; format: BodyFormat })
   return body;
 }
 
+const MAX_HIGHLIGHT_CHARS = 120_000;
+const MAX_HIGHLIGHT_LINES = 1500;
+
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const [wrapLines, setWrapLines] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
+  const [showFull, setShowFull] = React.useState(false);
   const value = raw || "（空）";
-  const lines = value.replaceAll("\r\n", "\n").split("\n");
-  const separator = lines.indexOf("");
-  const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
-  const bodyFormat = detectBodyFormat(body);
+  const isHuge = value.length > MAX_HIGHLIGHT_CHARS;
+  const displayValue = isHuge && !showFull ? value.slice(0, MAX_HIGHLIGHT_CHARS) : value;
+  const { lines, separator, bodyFormat, enableHighlight } = React.useMemo(() => {
+    const ls = displayValue.replaceAll("\r\n", "\n").split("\n");
+    const sep = ls.indexOf("");
+    const body = sep >= 0 ? ls.slice(sep + 1).join("\n") : "";
+    const fmt = detectBodyFormat(body);
+    return {
+      lines: ls,
+      separator: sep,
+      bodyFormat: fmt,
+      enableHighlight: !isHuge && ls.length <= MAX_HIGHLIGHT_LINES,
+    };
+  }, [displayValue, isHuge]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -139,6 +153,7 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
     if (index === 0) return <StartLine line={line} />;
     if (separator < 0 || index < separator) return <HeaderLine line={line} />;
     if (index === separator) return null;
+    if (!enableHighlight || line.length > 8000) return line;
     return <HighlightedBody body={line} format={bodyFormat} />;
   };
 
@@ -196,9 +211,9 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
       >
         {lines.map((line, index) => (
           <div
-            key={`${index}-${line}`}
+            key={index}
             data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)] [content-visibility:auto] [contain-intrinsic-size:auto_20px]"
           >
             <code
               className={cn(
@@ -210,6 +225,17 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
             </code>
           </div>
         ))}
+        {isHuge && !showFull && (
+          <div className="flex items-center justify-between border-t bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+            <span>
+              报文较大（{(value.length / 1024).toFixed(1)} KB），已展示前 {(MAX_HIGHLIGHT_CHARS / 1024).toFixed(0)} KB
+              以保持界面流畅（点击右上角可复制完整报文）
+            </span>
+            <Button type="button" size="xs" variant="outline" onClick={() => setShowFull(true)}>
+              展开全部
+            </Button>
+          </div>
+        )}
       </div>
     </div>
   );

@@ -117,7 +117,12 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 	if len(schema) == 0 {
 		schema = t.InputSchema()
 	}
-	return &overriddenTool{CoreTool: t, desc: desc, schema: schema}
+	return &overriddenTool{
+		CoreTool: t,
+		desc:     desc,
+		schema:   schema,
+		defaults: scalarDefaults(schema),
+	}
 }
 
 // overriddenTool is a CoreTool decorator: it embeds the original (so all behavioral
@@ -125,22 +130,26 @@ func DecorateTool(t actool.CoreTool, desc string, schema map[string]any) actool.
 // and overrides only the model-facing description/schema plus default injection.
 type overriddenTool struct {
 	actool.CoreTool
-	desc   string
-	schema map[string]any
+	desc     string
+	schema   map[string]any
+	defaults map[string]json.RawMessage
 }
 
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
+	return o.CoreTool.Call(ctx, injectDefaultsMap(in, o.defaults), tc)
 }
 
 // injectDefaults fills scalar parameter defaults declared in the (possibly edited)
 // schema into the input JSON whenever the model omitted the field or left it empty/
 // null. Structure (names/types/required) is untouched — only缺省值 are merged in.
 func injectDefaults(in json.RawMessage, schema map[string]any) json.RawMessage {
-	defs := scalarDefaults(schema)
+	return injectDefaultsMap(in, scalarDefaults(schema))
+}
+
+func injectDefaultsMap(in json.RawMessage, defs map[string]json.RawMessage) json.RawMessage {
 	if len(defs) == 0 {
 		return in
 	}

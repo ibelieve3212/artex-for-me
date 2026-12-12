@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
@@ -74,12 +75,38 @@ func renderSystemVariant(agentKey, variant, def string, vars any) string {
 	return renderSystem(agentKey, def, vars)
 }
 
+var (
+	tmplCacheMu sync.RWMutex
+	tmplCache   = map[string]*template.Template{}
+)
+
+func parseCachedTmpl(tmpl string) (*template.Template, error) {
+	tmplCacheMu.RLock()
+	t := tmplCache[tmpl]
+	tmplCacheMu.RUnlock()
+	if t != nil {
+		return t, nil
+	}
+	parsed, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+	if err != nil {
+		return nil, err
+	}
+	tmplCacheMu.Lock()
+	if len(tmplCache) >= 128 {
+		clear(tmplCache)
+	}
+	tmplCache[tmpl] = parsed
+	tmplCacheMu.Unlock()
+	return parsed, nil
+}
+
 func renderTmpl(tmpl string, vars any) (string, error) {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
+	t, err := parseCachedTmpl(tmpl)
 	if err != nil {
 		return "", err
 	}
 	var b bytes.Buffer
+	b.Grow(len(tmpl) + 256)
 	if err := t.Execute(&b, vars); err != nil {
 		return "", err
 	}

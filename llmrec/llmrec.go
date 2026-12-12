@@ -9,6 +9,7 @@ import (
 	"iter"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -262,6 +263,91 @@ func thinkingText(msg llm.Message) string {
 	return b.String()
 }
 
+// usageBatcher coalesces concurrent InsertLLMUsage calls from up to hundreds of
+// workers into a single multi-row INSERT per ~2ms window, cutting PostgreSQL
+// round-trips and WAL flushes dramatically while preserving synchronous visibility
+// by the time recordUsage returns.
+type usageWriteReq struct {
+	row  *db.LLMUsage
+	done chan error
+}
+
+type usageBatcher struct {
+	pg *db.DB
+	ch chan usageWriteReq
+}
+
+var (
+	usageBatchersMu sync.Mutex
+	usageBatchers   = map[*db.DB]*usageBatcher{}
+)
+
+func usageBatcherFor(pg *db.DB) *usageBatcher {
+	usageBatchersMu.Lock()
+	b := usageBatchers[pg]
+	if b == nil {
+		b = &usageBatcher{
+			pg: pg,
+			ch: make(chan usageWriteReq, 2048),
+		}
+		usageBatchers[pg] = b
+		go b.loop()
+	}
+	usageBatchersMu.Unlock()
+	return b
+}
+
+func (b *usageBatcher) Write(u *db.LLMUsage) error {
+	req := usageWriteReq{row: u, done: make(chan error, 1)}
+	b.ch <- req
+	return <-req.done
+}
+
+func (b *usageBatcher) loop() {
+	const (
+		maxBatch = 128
+		maxWait  = 2 * time.Millisecond
+	)
+	reqs := make([]usageWriteReq, 0, maxBatch)
+	rows := make([]*db.LLMUsage, 0, maxBatch)
+	timer := time.NewTimer(maxWait)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	for {
+		first := <-b.ch
+		reqs = append(reqs[:0], first)
+		timer.Reset(maxWait)
+	collect:
+		for len(reqs) < maxBatch {
+			select {
+			case req := <-b.ch:
+				reqs = append(reqs, req)
+			case <-timer.C:
+				break collect
+			}
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		rows = rows[:0]
+		for _, r := range reqs {
+			rows = append(rows, r.row)
+		}
+		err := b.pg.InsertLLMUsageBatch(rows)
+		for i, r := range reqs {
+			r.done <- err
+			reqs[i].row = nil
+		}
+	}
+}
+
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
 func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
@@ -272,7 +358,7 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
+	err := usageBatcherFor(r.pg).Write(&db.LLMUsage{
 		TaskID:        taskID,
 		ExplorationID: expID,
 		Worker:        worker,

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -131,15 +133,61 @@ func Path() string {
 	return candidates[0]
 }
 
-// Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
+var loadCache struct {
+	mu      sync.RWMutex
+	path    string
+	exists  bool
+	modTime time.Time
+	size    int64
+	cfg     Config
+}
+
+// Load reads and parses the config file with stat-validated caching (path + mtime
+// + size). A missing/unreadable file yields a zero Config (so callers fall back to
+// defaults) rather than an error.
 func Load() Config {
-	var c Config
-	b, err := os.ReadFile(Path())
+	p := Path()
+	st, err := os.Stat(p)
 	if err != nil {
+		loadCache.mu.RLock()
+		hit := loadCache.path == p && !loadCache.exists
+		loadCache.mu.RUnlock()
+		if hit {
+			return Config{}
+		}
+		loadCache.mu.Lock()
+		loadCache.path = p
+		loadCache.exists = false
+		loadCache.modTime = time.Time{}
+		loadCache.size = 0
+		loadCache.cfg = Config{}
+		loadCache.mu.Unlock()
+		return Config{}
+	}
+	mt := st.ModTime()
+	sz := st.Size()
+	loadCache.mu.RLock()
+	if loadCache.path == p && loadCache.exists && loadCache.modTime.Equal(mt) && loadCache.size == sz {
+		c := loadCache.cfg
+		loadCache.mu.RUnlock()
+		return c
+	}
+	loadCache.mu.RUnlock()
+
+	var c Config
+	b, readErr := os.ReadFile(p)
+	if readErr != nil {
 		return c
 	}
 	_ = json.Unmarshal(b, &c)
+
+	loadCache.mu.Lock()
+	loadCache.path = p
+	loadCache.exists = true
+	loadCache.modTime = mt
+	loadCache.size = sz
+	loadCache.cfg = c
+	loadCache.mu.Unlock()
 	return c
 }
 

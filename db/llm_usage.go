@@ -1,8 +1,10 @@
 package db
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -42,9 +44,6 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     cache_write    INTEGER NOT NULL DEFAULT 0,
     status         TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
-CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
-CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
@@ -75,6 +74,38 @@ INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, late
 VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
 		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+	return err
+}
+
+// InsertLLMUsageBatch appends multiple metering rows in a single multi-row INSERT,
+// amortizing PostgreSQL round-trips and WAL flushes across concurrent workers.
+func (d *DB) InsertLLMUsageBatch(rows []*LLMUsage) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if len(rows) == 1 {
+		return d.InsertLLMUsage(rows[0])
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status) VALUES `)
+	args := make([]any, 0, len(rows)*11)
+	for i, u := range rows {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		base := i*11 + 1
+		fmt.Fprintf(&sb, "(NULLIF($%d,''),$%d,NULLIF($%d,''),NULLIF($%d,''),NULLIF($%d,''),$%d,$%d,$%d,$%d,$%d,$%d)",
+			base, base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10)
+		var expID any
+		if u.ExplorationID > 0 {
+			expID = u.ExplorationID
+		}
+		args = append(args,
+			u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
+			u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status,
+		)
+	}
+	_, err := d.Exec(sb.String(), args...)
 	return err
 }
 

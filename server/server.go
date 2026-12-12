@@ -150,9 +150,13 @@ type Server struct {
 	// limiter. applyLLM also resolves the persisted global-active profile through this
 	// cache, so global fallback and task chains do not accidentally double the
 	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
-	provCacheMu   sync.Mutex
+	provCacheMu   sync.RWMutex
 	provByProfile map[int64]*provEntry
 	provCacheGen  uint64
+
+	// apiCache deduplicates and briefly caches hot read-only API responses
+	// (stats / tasks / tokens) across concurrent UI polls.
+	apiCache *shortTTLCache
 
 	// llmHealth is the process-wide circuit-breaker state for LLM failover (轮询).
 	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
@@ -206,7 +210,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		provByProfile:  map[int64]*provEntry{}, apiCache: newShortTTLCache(), llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.initSideQuestions()
 	// 破甲运行时：建预设/样本/词表三张表，注入 resolver（系统提示末尾追加）、
@@ -679,13 +683,13 @@ func (s *Server) chatUnavailableReason() string {
 // bound/pinned to the same profile shares one provider instance (one rate limiter).
 // ok=false when the profile is missing/invalid → caller falls back to the global pair.
 func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool) {
-	s.provCacheMu.Lock()
+	s.provCacheMu.RLock()
 	if e := s.provByProfile[id]; e != nil {
-		s.provCacheMu.Unlock()
+		s.provCacheMu.RUnlock()
 		return e.prov, e.cfg, true
 	}
 	generation := s.provCacheGen
-	s.provCacheMu.Unlock()
+	s.provCacheMu.RUnlock()
 	cfg, ok := s.loadProfileConfig(id)
 	if !ok {
 		return nil, agent.Config{}, false
@@ -1168,7 +1172,7 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := cors(gzipMiddleware(s.requireAuth(mux)))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	// 受管暂存下载：必须挂在 JWT 之外 —— 拉文件的是目标机器，它没有平台 token。
@@ -1185,88 +1189,81 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{}
-	out["engine_mode"] = "idle"              // spec enum; overridden below when a task is active
-	out["llm_configured"] = s.engine.Ready() // is an LLM provider installed at all
-	if tr := s.m.Traffic(); tr != nil {
-		c, _ := tr.Count()
-		out["traffic"] = c
-		out["traffic_enabled"] = true
-	}
-	if counts, err := s.m.Assets().CountsByType(); err == nil {
-		total := 0
-		for _, n := range counts {
-			total += n
-		}
-		out["assets"] = total
-		out["asset_counts"] = counts
-	}
-
-	// resolve the task: explicit ?task=<id> binds to that task (so a detail view
-	// never silently follows a globally-changed active task); empty = active.
 	taskParam := r.URL.Query().Get("task")
 	t := s.m.ResolveTask(taskParam)
-	if t == nil {
-		if taskParam != "" && taskParam != "active" {
-			writeErr(w, 404, "task not found")
-			return
-		}
-		writeJSON(w, 200, out) // no task selected: only global fields
+	if t == nil && taskParam != "" && taskParam != "active" {
+		writeErr(w, 404, "task not found")
 		return
 	}
-	out["llm_configured"] = s.engine.ReadyFor(t)
-
-	st, _ := t.Store.Stats()
-	out["exploration"] = st
-
-	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
+	cacheKey := "stats:global"
+	if t != nil {
+		cacheKey = "stats:task:" + t.ID
+	}
+	val, _ := s.apiCache.GetOrDo(cacheKey, 1500*time.Millisecond, func() (any, error) {
+		out := map[string]any{}
+		out["engine_mode"] = "idle" // spec enum; overridden below when a task is active
+		if tr := s.m.Traffic(); tr != nil {
+			c, _ := tr.Count()
+			out["traffic"] = c
+			out["traffic_enabled"] = true
 		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
+		if counts, err := s.m.Assets().CountsByType(); err == nil {
+			total := 0
+			for _, n := range counts {
+				total += n
+			}
+			out["assets"] = total
+			out["asset_counts"] = counts
 		}
-	}
-	last := s.engine.LastActivity(t.ID)
-	paused := s.engine.IsPaused(t.ID)
-	activeCalls := s.engine.ActiveLLMCalls(t.ID)
-	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
-	// A live event-driven engine with no work is healthy idle. Only a persisted
-	// running intent without any corresponding LLM call can be considered stalled.
-	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
+		if t == nil {
+			out["llm_configured"] = s.engine.Ready()
+			return out, nil
+		}
+		readyForTask := s.engine.ReadyFor(t)
+		out["llm_configured"] = readyForTask
 
-	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
-	engineMode := "idle"
-	switch {
-	case paused:
-		engineMode = "paused"
-	case stalled:
-		engineMode = "stalled"
-	case running && activeCalls > 0:
-		engineMode = "exploring"
-	}
-	out["engine_mode"] = engineMode
+		rs := t.ReadStore()
+		st, _ := rs.Stats()
+		out["exploration"] = st
 
-	out["active_task"] = map[string]any{
-		"id": t.ID, "description": t.Description, "goal": t.Goal,
-		"running":       running,
-		"paused":        paused,
-		"engine_mode":   engineMode,
-		"in_flight":     inFlight,
-		"llm_in_flight": activeCalls,
-		"last_activity": last,
-		"stalled":       stalled,
-		"goals_total":   len(goals),
-		"goals_met":     goalsMet,
-	}
-	writeJSON(w, 200, out)
+		// Lightweight single-query SQL counts on the API pool instead of
+		// fetching 100k+ intent rows and 10k+ goal rows just to count them.
+		inFlight, goalsTotal, goalsMet, _ := rs.RuntimeCounters()
+		last := s.engine.LastActivity(t.ID)
+		paused := s.engine.IsPaused(t.ID)
+		activeCalls := s.engine.ActiveLLMCalls(t.ID)
+		running := readyForTask && s.engine.Started(t.ID) && !paused
+		// A live event-driven engine with no work is healthy idle. Only a persisted
+		// running intent without any corresponding LLM call can be considered stalled.
+		stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
+
+		// engine_mode follows the spec enum (exploring|paused|stalled|idle).
+		engineMode := "idle"
+		switch {
+		case paused:
+			engineMode = "paused"
+		case stalled:
+			engineMode = "stalled"
+		case running && activeCalls > 0:
+			engineMode = "exploring"
+		}
+		out["engine_mode"] = engineMode
+
+		out["active_task"] = map[string]any{
+			"id": t.ID, "description": t.Description, "goal": t.Goal,
+			"running":       running,
+			"paused":        paused,
+			"engine_mode":   engineMode,
+			"in_flight":     inFlight,
+			"llm_in_flight": activeCalls,
+			"last_activity": last,
+			"stalled":       stalled,
+			"goals_total":   goalsTotal,
+			"goals_met":     goalsMet,
+		}
+		return out, nil
+	})
+	writeJSON(w, 200, val)
 }
 
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
@@ -1275,8 +1272,21 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	if len(list) == 0 {
+		writeJSON(w, 200, map[string]any{"tasks": []TaskDTO{}, "active": active})
+		return
+	}
+	type taskListAux struct {
+		metrics  map[int64]db.TaskListMetrics
+		blockers map[int64]int64
+	}
+	auxAny, _ := s.apiCache.GetOrDo("tasks:metrics", 2*time.Second, func() (any, error) {
+		m, _ := s.m.PG().TaskListMetricsAll()
+		b, _ := s.m.PG().TaskArchiveBlockers()
+		return taskListAux{metrics: m, blockers: b}, nil
+	})
+	aux := auxAny.(taskListAux)
+	metrics, archiveBlockers := aux.metrics, aux.blockers
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
@@ -2052,7 +2062,7 @@ func (s *Server) taskAssetRefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "需要 asset_id")
 		return
 	}
-	refs, err := t.Store.AssetRefsWithSources(assetID)
+	refs, err := t.ReadStore().AssetRefsWithSources(assetID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2159,7 +2169,7 @@ func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	fr, _ := t.Store.Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
+	fr, _ := t.ReadStore().Frontier(atoiDefault(r.URL.Query().Get("limit"), 100))
 	writeJSON(w, 200, taskNodeDTOs(fr))
 }
 
@@ -2201,7 +2211,8 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, []any{})
 		return
 	}
-	f, err := t.Store.ListByKind(db.KindFinding, 200)
+	rs := t.ReadStore()
+	f, err := rs.ListByKind(db.KindFinding, 200)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2220,7 +2231,7 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 
 	// Related-task findings are a live, read-only view. Provenance metadata lets
 	// the task UI suppress mutation affordances while retaining stable ids.
-	sources, err := t.Store.DirectSourceStores()
+	sources, err := rs.DirectSourceStores()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2496,7 +2507,7 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, empty)
 		return
 	}
-	nodes, edges, err := t.Store.FindingLineage(*f.NodeID)
+	nodes, edges, err := t.ReadStore().FindingLineage(*f.NodeID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2627,10 +2638,11 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit := min(atoiDefault(q.Get("limit"), 300), 500)
+	rs := t.ReadStore()
 	// No paging params → preserve the legacy bare-array response so existing callers
 	// (and the poll) keep working unchanged.
 	if q.Get("before") == "" && q.Get("page") == "" {
-		in, err := t.Store.ListByKind(db.KindIntent, limit)
+		in, err := rs.ListByKind(db.KindIntent, limit)
 		if err != nil {
 			log.Printf("[intents] task=%s limit=%d: %v", t.ID, limit, err)
 			writeErr(w, 500, err.Error())
@@ -2644,13 +2656,13 @@ func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
 	// also includes immutable intent results from directly related tasks; those
 	// rows never participate in this task's frontier or claim path.
 	before := int64(atoiDefault(q.Get("before"), 0))
-	in, hasMore, err := taskIntentHistoryPage(t.Store, before, limit, false, 0)
+	in, hasMore, err := taskIntentHistoryPage(rs, before, limit, false, 0)
 	if err != nil {
 		log.Printf("[intents] task=%s before=%d limit=%d: %v", t.ID, before, limit, err)
 		writeErr(w, 500, err.Error())
 		return
 	}
-	sources, err := t.Store.DirectSourceStores()
+	sources, err := rs.DirectSourceStores()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2749,17 +2761,18 @@ func (s *Server) explorationGraph(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"nodes": []any{}, "edges": []any{}})
 		return
 	}
-	nodes, err := t.Store.Nodes(2000)
+	rs := t.ReadStore()
+	nodes, err := rs.Nodes(2000)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	edges, err := t.Store.Edges(5000)
+	edges, err := rs.Edges(5000)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	sources, err := t.Store.DirectSourceStores()
+	sources, err := rs.DirectSourceStores()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2807,7 +2820,8 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 		Query:  q.Get("q"),
 		Asc:    q.Get("order") == "asc",
 	}
-	nodes, total, err := t.Store.NodesPage(filter, page, size)
+	rs := t.ReadStore()
+	nodes, total, err := rs.NodesPage(filter, page, size)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2818,7 +2832,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, n.ID)
 		onPage[n.ID] = true
 	}
-	edges, err := t.Store.EdgesTouching(ids)
+	edges, err := rs.EdgesTouching(ids)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2836,7 +2850,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 	for id := range neighbourSet {
 		neighbourIDs = append(neighbourIDs, id)
 	}
-	neighbours, err := t.Store.NodesByIDs(neighbourIDs)
+	neighbours, err := rs.NodesByIDs(neighbourIDs)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -2862,7 +2876,7 @@ func (s *Server) explorationNodes(w http.ResponseWriter, r *http.Request) {
 // logged and degrade to "no assets".
 func (s *Server) nodeAnchoredAssets(t *Task, nodeIDs []int64) map[string][]FindingAssetDTO {
 	out := map[string][]FindingAssetDTO{}
-	anchors, err := t.Store.NodeAssets(nodeIDs)
+	anchors, err := t.ReadStore().NodeAssets(nodeIDs)
 	if err != nil {
 		log.Printf("[broadcast] node assets: %v", err)
 		return out
@@ -2911,10 +2925,11 @@ func (s *Server) activity(w http.ResponseWriter, r *http.Request) {
 		cursor int64
 		err    error
 	)
+	rs := t.ReadStore()
 	if intentPtr != nil {
-		items, cursor, err = t.Store.ActivityListWithSources(*intentPtr, since, limit)
+		items, cursor, err = rs.ActivityListWithSources(*intentPtr, since, limit)
 	} else {
-		items, cursor, err = t.Store.ActivityList(nil, since, limit)
+		items, cursor, err = rs.ActivityList(nil, since, limit)
 	}
 	if err != nil {
 		log.Printf("[activity] task=%s since=%d limit=%d intent=%v: %v", t.ID, since, limit, intentPtr, err)
@@ -2954,10 +2969,11 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 // its direct sources. Planner/main always stay local; inherited intent sessions
 // are immutable history and use the source exploration only for reads.
 func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.ExplorationStore, int64, error) {
+	rs := t.ReadStore()
 	if filter.NodeID == nil {
-		return t.Store, 0, nil
+		return rs, 0, nil
 	}
-	node, err := t.Store.GetNodeWithSources(*filter.NodeID)
+	node, err := rs.GetNodeWithSources(*filter.NodeID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -2965,12 +2981,12 @@ func activitySessionStore(t *Task, filter db.ActivitySessionFilter) (*db.Explora
 		return nil, 0, nil
 	}
 	if !node.Inherited {
-		return t.Store, 0, nil
+		return rs, 0, nil
 	}
 	if !inheritedIntentResult(node.State) {
 		return nil, 0, nil
 	}
-	sources, err := t.Store.DirectSourceStores()
+	sources, err := rs.DirectSourceStores()
 	if err != nil {
 		return nil, 0, err
 	}
@@ -3001,7 +3017,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if filter.Main && filter.MainSeg == nil { // bare "main" → the current segment
-		seg, err := t.Store.CurrentMainSeg()
+		seg, err := t.ReadStore().CurrentMainSeg()
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -3021,7 +3037,7 @@ func (s *Server) activityHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	// The browser tails only this task's broadcaster. Keep the SSE join cursor
 	// local even when the opened worker transcript comes from a related task.
-	snapshot, err := t.Store.ActivityMaxID()
+	snapshot, err := t.ReadStore().ActivityMaxID()
 	if err != nil {
 		log.Printf("[activity/history] task=%s session=%s snapshot: %v", t.ID, sess, err)
 		writeErr(w, 500, err.Error())
@@ -3071,22 +3087,27 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	stats, err := t.Store.TokenStatsByWorker()
+	val, err := s.apiCache.GetOrDo("tokens:task:"+t.ID, 2500*time.Millisecond, func() (any, error) {
+		rs := t.ReadStore()
+		stats, err := rs.TokenStatsByWorker()
+		if err != nil {
+			return nil, err
+		}
+		sessions, err := rs.TokenStatsBySession()
+		if err != nil {
+			return nil, err
+		}
+		total, err := rs.TokenTotal() // whole-task total (all agents)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"workers": stats, "sessions": sessions, "total": tokenTotalDTO(total)}, nil
+	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	sessions, err := t.Store.TokenStatsBySession()
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	total, err := t.Store.TokenTotal() // whole-task total (all agents)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
-	writeJSON(w, 200, map[string]any{"workers": stats, "sessions": sessions, "total": tokenTotalDTO(total)})
+	writeJSON(w, 200, val)
 }
 
 // tokenDailyStats returns global token consumption aggregated by calendar day
@@ -3192,14 +3213,13 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := logSink.subscribe()
 	defer unsub()
-	send := func(l LogLine) {
+	writeLine := func(l LogLine) {
 		b, _ := json.Marshal(l)
 		fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
 	}
 	lines, cursor := logSink.recent(since, 1000)
 	for _, l := range lines {
-		send(l)
+		writeLine(l)
 	}
 	if cursor > since {
 		since = cursor
@@ -3217,11 +3237,35 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if l.Seq <= since {
-				continue
+			wrote := false
+			if l.Seq > since {
+				since = l.Seq
+				writeLine(l)
+				wrote = true
 			}
-			since = l.Seq
-			send(l)
+			// Drain already-queued log lines in one flush to cut syscalls under bursts.
+			for n := 0; n < 64; n++ {
+				select {
+				case l2, ok2 := <-ch:
+					if !ok2 {
+						if wrote {
+							flusher.Flush()
+						}
+						return
+					}
+					if l2.Seq > since {
+						since = l2.Seq
+						writeLine(l2)
+						wrote = true
+					}
+				default:
+					goto flushLogs
+				}
+			}
+		flushLogs:
+			if wrote {
+				flusher.Flush()
+			}
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
@@ -3264,33 +3308,40 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Subscribe BEFORE replaying history so events in between aren't lost; dedup the
 	// overlap by skipping channel events whose id was already replayed.
-	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
+	// Scoped subscriptions (?intent=<id>) route O(1) inside Broadcaster so they
+	// don't wake up on events from 299 other workers.
+	var scopeIntent int64
+	if intentPtr != nil {
+		scopeIntent = *intentPtr
+	}
+	ch, unsub := s.engine.Broadcaster().SubscribeIntent(t.ID, scopeIntent)
 	defer unsub()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
-	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
+	// auto-reconnect (see cursor precedence above). Write without per-row Flush so
+	// replay batches and burst drains coalesce into far fewer TCP writes.
+	writeSSE := func(a db.Activity) {
 		b, _ := json.Marshal(activityDTO(a))
 		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
-		flusher.Flush()
 	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
 	// gap between the history snapshot and the live tail — NOT the first-page history
-	// (that's the /activity/history endpoint). A long task can have far more than one
-	// batch, so loop instead of a single fixed read; on a query error log it and close
-	// so the client reconnects and retries from its last id (broadcast is lossy — the
-	// DB is the source of truth). The Broadcaster keeps buffering live events meanwhile;
-	// the id<=since skip below drops any that this replay already covered.
+	// (that's the /activity/history endpoint). Read via API pool so SSE reconnects
+	// never stall behind 300 workers.
 	const replayBatch = 500
+	rs := t.ReadStore()
 	for {
-		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
+		items, cursor, err := rs.ActivityList(intentPtr, since, replayBatch)
 		if err != nil {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
 			return
 		}
 		for _, a := range items {
-			sendSSE(a)
+			writeSSE(a)
+		}
+		if len(items) > 0 {
+			flusher.Flush()
 		}
 		if cursor > since {
 			since = cursor
@@ -3312,14 +3363,38 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if a.ID <= since {
-				continue // already replayed
+			wrote := false
+			handle := func(ev db.Activity) {
+				if ev.ID <= since {
+					return // already replayed
+				}
+				if intentPtr != nil && (ev.NodeID == nil || *ev.NodeID != *intentPtr) {
+					return // scoped session: only this intent's steps
+				}
+				since = ev.ID
+				writeSSE(ev)
+				wrote = true
 			}
-			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
-				continue // scoped session: only this intent's steps
+			handle(a)
+			// Coalesce burst events queued in channel before flushing once.
+			for n := 0; n < 64; n++ {
+				select {
+				case a2, ok2 := <-ch:
+					if !ok2 {
+						if wrote {
+							flusher.Flush()
+						}
+						return
+					}
+					handle(a2)
+				default:
+					goto flushAct
+				}
 			}
-			since = a.ID
-			sendSSE(a)
+		flushAct:
+			if wrote {
+				flusher.Flush()
+			}
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
@@ -3348,7 +3423,7 @@ func (s *Server) activityDetail(w http.ResponseWriter, r *http.Request) {
 // This prevents a guessed global activity id from exposing source planner/main
 // or in-flight transcripts.
 func taskActivityDetail(t *Task, seq int64) (string, error) {
-	return t.Store.ActivityDetailWithSources(seq)
+	return t.ReadStore().ActivityDetailWithSources(seq)
 }
 
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
@@ -3934,7 +4009,7 @@ func (s *Server) mainSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	list, err := t.Store.ListMainSessions()
+	list, err := t.ReadStore().ListMainSessions()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -4159,12 +4234,13 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	findings, _ := t.ReadStore().ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
 	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
+	if allCounts, err := s.m.Assets().CountsByType(); err == nil {
+		for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
+			if n := allCounts[ty]; n > 0 {
+				counts[ty] = n
+			}
 		}
 	}
 	md := report.Markdown(report.Input{

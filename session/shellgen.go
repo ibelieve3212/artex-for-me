@@ -24,6 +24,11 @@ var phpEncTemplate string
 //go:embed shelltpl/jsp_enc.jsp.tpl
 var jspEncTemplate string
 
+var (
+	phpEncParsed = template.Must(template.New("php_enc").Option("missingkey=error").Parse(phpEncTemplate))
+	jspEncParsed = template.Must(template.New("jsp_enc").Option("missingkey=error").Parse(jspEncTemplate))
+)
+
 // GeneratedShell 是 generate_webshell 的产物。KeyB64 是 register_session 的
 // secret 参数;KeyDigest 供审计对照（不落库明文场景使用）。
 type GeneratedShell struct {
@@ -79,13 +84,14 @@ func randPick(items []string) string {
 // 对渲染后的马体做轻度语法变形（高特征字符串字面量拆分/拼接）。
 func GenerateShell(lang string, obfuscate bool, note string) (*GeneratedShell, error) {
 	lang = strings.ToLower(strings.TrimSpace(lang))
-	var tpl, mode string
+	var t *template.Template
+	var mode string
 	switch lang {
 	case "php":
-		tpl = phpEncTemplate
+		t = phpEncParsed
 		mode = "auto:gcm|cbc" // GCM 优先，目标无 GCM 时马体运行时降级 CBC+HMAC
 	case "jsp":
-		tpl = jspEncTemplate
+		t = jspEncParsed
 		mode = "gcm"
 	default:
 		return nil, opError("generate", "不支持的马体语言 %q（支持 php/jsp)", lang)
@@ -109,10 +115,6 @@ func GenerateShell(lang string, obfuscate bool, note string) (*GeneratedShell, e
 		}
 		used[id] = true
 		fields[name] = id
-	}
-	t, err := template.New("shell").Option("missingkey=error").Parse(tpl)
-	if err != nil {
-		return nil, opError("generate", "马体模板解析失败： %v", err)
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, fields); err != nil {

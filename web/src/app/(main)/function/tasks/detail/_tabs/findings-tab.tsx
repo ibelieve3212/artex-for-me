@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { api } from "@/lib/api";
+import { startSmartPoll } from "@/lib/poll";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus } from "@/lib/types";
@@ -148,21 +149,17 @@ export function FindingsTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(load, 3000);
+    const stop = startSmartPoll(async () => {
+      try {
+        const fs = await api.findings(taskId);
+        if (active) setFindings(fs);
+      } catch {
+        // Keep the last successful snapshot during transient refresh failures.
+      }
+    }, 5000);
     return () => {
       active = false;
-      clearInterval(t);
+      stop();
     };
   }, [taskId]);
 

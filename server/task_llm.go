@@ -643,11 +643,12 @@ func (s *Server) syncTaskLLMState(pt *db.Task) {
 		return
 	}
 	id := fmt.Sprintf("%d", pt.ID)
-	s.m.mu.Lock()
-	if task := s.m.tasks[id]; task != nil {
+	s.m.mu.RLock()
+	task := s.m.tasks[id]
+	s.m.mu.RUnlock()
+	if task != nil {
 		task.setLLMState(pt.LLMProfileID, pt.ActiveLLMProfileID, pt.LLMProfileIDs, pt.LLMChainRevision, pt.LLMFailoverState, pt.LLMFailoverReason)
 	}
-	s.m.mu.Unlock()
 }
 
 func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition, cause error) {

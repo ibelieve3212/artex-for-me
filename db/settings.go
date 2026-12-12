@@ -10,16 +10,31 @@ func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
 	if v, ok, hit := d.meta.getSetting(key); hit {
 		return v, ok, nil
 	}
-	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
-	if err == sql.ErrNoRows {
-		d.meta.setSetting(key, "", false)
-		return "", false, nil
+	type settingRes struct {
+		val string
+		ok  bool
 	}
+	res, err := d.meta.singleflightDo("setting:"+key, func() (any, error) {
+		if v, ok, hit := d.meta.getSetting(key); hit {
+			return settingRes{val: v, ok: ok}, nil
+		}
+		var v string
+		qerr := d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&v)
+		if qerr == sql.ErrNoRows {
+			d.meta.setSetting(key, "", false)
+			return settingRes{val: "", ok: false}, nil
+		}
+		if qerr != nil {
+			return settingRes{}, qerr
+		}
+		d.meta.setSetting(key, v, true)
+		return settingRes{val: v, ok: true}, nil
+	})
 	if err != nil {
 		return "", false, err
 	}
-	d.meta.setSetting(key, value, true)
-	return value, true, nil
+	sr := res.(settingRes)
+	return sr.val, sr.ok, nil
 }
 
 // SetSetting upserts a setting value.

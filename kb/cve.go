@@ -59,13 +59,14 @@ func OpenCVE(path string) (*CVEClient, error) {
 		return nil, nil
 	}
 	// query_only：这是只读语料，杜绝任何写入把包里的文件改脏
-	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=query_only(true)"
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=query_only(true)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32768)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开 CVE 语料失败: %w", err)
 	}
-	// 只读查询，可以并发；不像 knowledge.db 那样有写者需要串行
-	db.SetMaxOpenConns(4)
+	// 只读查询，高并发 300 workers 下可多连接并发查，避免 4 连接排队
+	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(8)
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("连接 CVE 语料失败: %w", err)

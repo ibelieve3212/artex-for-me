@@ -368,9 +368,14 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
 	// raw wire bodies can be persisted. This is the only layer that still sees
 	// them: norma builds the request body internally and decodes the SSE response
-	// before either reaches the recorder.
+	// before either reaches the recorder. Guard on capt != nil BEFORE calling
+	// requestBodySnapshot(req) — Go evaluates call arguments eagerly, so skipping
+	// the check would copy every multi-MB LLM request body on every turn even when
+	// recording is disabled.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {

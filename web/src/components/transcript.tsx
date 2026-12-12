@@ -43,13 +43,50 @@ function workerColor(name: string): string {
 const chip = (worker: string) =>
   "mt-0.5 shrink-0 rounded px-1 text-[9px] font-medium text-white " + workerColor(worker);
 
-// useInView latches true when the ref'd element first comes within `rootMargin` of
+// Shared per-scroll-root IntersectionObserver pool so rendering 500+ transcript
+// rows creates 1 observer instead of 500 individual IntersectionObservers.
+const sharedObservers = new WeakMap<
+  Element,
+  { ob: IntersectionObserver; cbs: Map<Element, () => void> }
+>();
+let viewportFallbackObserver: { ob: IntersectionObserver; cbs: Map<Element, () => void> } | null = null;
+
+function observeOnceInView(el: Element, root: Element | null, cb: () => void): () => void {
+  let entry = root ? sharedObservers.get(root) : viewportFallbackObserver ?? undefined;
+  if (!entry) {
+    const cbs = new Map<Element, () => void>();
+    const ob = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          if (!e.isIntersecting) continue;
+          const fn = cbs.get(e.target);
+          if (fn) {
+            cbs.delete(e.target);
+            ob.unobserve(e.target);
+            fn();
+          }
+        }
+      },
+      { root, rootMargin: "400px" },
+    );
+    entry = { ob, cbs };
+    if (root) sharedObservers.set(root, entry);
+    else viewportFallbackObserver = entry;
+  }
+  entry.cbs.set(el, cb);
+  entry.ob.observe(el);
+  return () => {
+    entry!.cbs.delete(el);
+    entry!.ob.unobserve(el);
+  };
+}
+
+// useInView latches true when the ref'd element first comes within 400px of
 // the enclosing scroll viewport. Blocks that always show their full body (user
 // bubbles, answers) use it to defer fetching that body until they're about to be
 // seen — so opening a long thread doesn't fire a detail request for every off-
-// screen step. Observes the ScrollArea viewport (falls back to eager load when
-// IntersectionObserver is unavailable, e.g. SSR).
-function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null>, boolean] {
+// screen step.
+function useInView(): [React.RefObject<HTMLDivElement | null>, boolean] {
   const ref = React.useRef<HTMLDivElement | null>(null);
   const [inView, setInView] = React.useState(false);
   React.useEffect(() => {
@@ -60,16 +97,9 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
       setInView(true);
       return;
     }
-    const root = el.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null;
-    const ob = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((e) => e.isIntersecting)) setInView(true);
-      },
-      { root, rootMargin },
-    );
-    ob.observe(el);
-    return () => ob.disconnect();
-  }, [inView, rootMargin]);
+    const root = el.closest('[data-slot="scroll-area-viewport"]');
+    return observeOnceInView(el, root, () => setInView(true));
+  }, [inView]);
   return [ref, inView];
 }
 
@@ -676,7 +706,7 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
 // the compact, grouped, expand-to-detail format — thinking, tool calls/results,
 // and (for the main agent) the human turns. Worker lane chips show only when the
 // view actually mixes agents.
-function ExecView({
+const ExecView = React.memo(function ExecView({
   activity,
   taskId,
   chat,
@@ -689,7 +719,15 @@ function ExecView({
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
 }) {
-  const showWorker = new Set(activity.map((a) => a.worker)).size > 1;
+  const showWorker = React.useMemo(() => {
+    let first: string | undefined;
+    for (const a of activity) {
+      if (first === undefined) first = a.worker;
+      else if (a.worker !== first) return true;
+    }
+    return false;
+  }, [activity]);
+  const groups = React.useMemo(() => groupSteps(activity, !!chat), [activity, chat]);
   // default detail fetcher: the task-scoped activity endpoint. The chat page passes
   // its own (conversation-scoped) fetcher instead.
   const getDetail = React.useCallback(
@@ -698,34 +736,35 @@ function ExecView({
   );
   return (
     <div className="flex flex-col">
-      {groupSteps(activity, !!chat).map((g) =>
-        g.type === "round" ? (
-          <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
-            {g.label}
-            <span className="h-px flex-1 bg-border" />
-          </div>
-        ) : g.type === "user" ? (
-          <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
-        ) : g.type === "tool" ? (
-          <ToolBlock
-            key={"t" + g.key}
-            group={g}
-            getDetail={getDetail}
-            showWorker={showWorker}
-            focused={focusedSeq != null && g.use?.seq === focusedSeq}
-          />
-        ) : g.type === "intercept" ? (
-          <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
-        ) : (
-          <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
-        ),
-      )}
+      {groups.map((g) => (
+        <div key={(g.type === "round" ? "r" : g.type === "user" ? "u" : g.type === "answer" ? "a" : g.type === "tool" ? "t" : g.type === "intercept" ? "ic" : "m") + g.key} className="[content-visibility:auto] [contain-intrinsic-size:auto_48px]">
+          {g.type === "round" ? (
+            <div className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
+              <span className="h-px flex-1 bg-border" />
+              {g.label}
+              <span className="h-px flex-1 bg-border" />
+            </div>
+          ) : g.type === "user" ? (
+            <UserRow step={g.step} intent={g.intent} getDetail={getDetail} />
+          ) : g.type === "answer" ? (
+            <AnswerBlock step={g.step} getDetail={getDetail} />
+          ) : g.type === "tool" ? (
+            <ToolBlock
+              group={g}
+              getDetail={getDetail}
+              showWorker={showWorker}
+              focused={focusedSeq != null && g.use?.seq === focusedSeq}
+            />
+          ) : g.type === "intercept" ? (
+            <InterceptCard step={g.step} getDetail={getDetail} />
+          ) : (
+            <MessageBlock group={g} getDetail={getDetail} showWorker={showWorker} />
+          )}
+        </div>
+      ))}
     </div>
   );
-}
+});
 
 // Transcript renders a session's activity as a compact grouped execution replay:
 // human turns, thinking, tool calls (command+result paired), and messages — for
