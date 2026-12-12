@@ -198,6 +198,10 @@ func sampleOnce() {
 	copy(hist, sysInfo.history)
 	sysInfo.latest.History = hist
 	sysInfo.mu.Unlock()
+
+	// Feed live host pressure to the adaptive scheduler so local command lanes
+	// and intent dispatchers throttle smoothly before the machine saturates.
+	sysPressure.Update(snap)
 }
 
 // systemResources 返回当前快照（含历史）。首次调用时同步采一次，避免空白。

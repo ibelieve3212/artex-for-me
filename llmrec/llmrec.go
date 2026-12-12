@@ -288,13 +288,113 @@ func usageBatcherFor(pg *db.DB) *usageBatcher {
 	if b == nil {
 		b = &usageBatcher{
 			pg: pg,
-			ch: make(chan usageWriteReq, 2048),
+			ch: make(chan usageWriteReq, 4096),
 		}
 		usageBatchers[pg] = b
 		go b.loop()
 	}
 	usageBatchersMu.Unlock()
 	return b
+}
+
+// recordBatcher coalesces concurrent InsertLLMRecord calls from 1000+ workers
+// into multi-row INSERTs (bounded by both row count and byte budget so huge
+// request/response payloads never blow PG max parameter/packet limits) while
+// preserving synchronous visibility before Stream/Complete returns.
+type recordWriteReq struct {
+	row  *db.LLMRecord
+	size int
+	done chan error
+}
+
+type recordBatcher struct {
+	pg *db.DB
+	ch chan recordWriteReq
+}
+
+var (
+	recordBatchersMu sync.Mutex
+	recordBatchers   = map[*db.DB]*recordBatcher{}
+)
+
+func recordBatcherFor(pg *db.DB) *recordBatcher {
+	recordBatchersMu.Lock()
+	b := recordBatchers[pg]
+	if b == nil {
+		b = &recordBatcher{
+			pg: pg,
+			ch: make(chan recordWriteReq, 2048),
+		}
+		recordBatchers[pg] = b
+		go b.loop()
+	}
+	recordBatchersMu.Unlock()
+	return b
+}
+
+func (b *recordBatcher) Write(r *db.LLMRecord) error {
+	sz := len(r.RequestBody) + len(r.ResponseBody) + len(r.RawRequest) + len(r.RawResponse)
+	req := recordWriteReq{row: r, size: sz, done: make(chan error, 1)}
+	b.ch <- req
+	return <-req.done
+}
+
+func (b *recordBatcher) loop() {
+	const (
+		maxBatchRows  = 32
+		maxBatchBytes = 4 * 1024 * 1024 // keep each multi-row INSERT <= 4MB
+		maxWait       = 4 * time.Millisecond
+	)
+	reqs := make([]recordWriteReq, 0, maxBatchRows)
+	rows := make([]*db.LLMRecord, 0, maxBatchRows)
+	timer := time.NewTimer(maxWait)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	for {
+		first := <-b.ch
+		reqs = append(reqs[:0], first)
+		batchBytes := first.size
+		if batchBytes < maxBatchBytes {
+			timer.Reset(maxWait)
+		collect:
+			for len(reqs) < maxBatchRows && batchBytes < maxBatchBytes {
+				select {
+				case req := <-b.ch:
+					reqs = append(reqs, req)
+					batchBytes += req.size
+				case <-timer.C:
+					break collect
+				}
+			}
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		rows = rows[:0]
+		for _, r := range reqs {
+			rows = append(rows, r.row)
+		}
+		err := b.pg.InsertLLMRecordBatch(rows)
+		if err != nil && len(rows) > 1 {
+			// Fallback row-by-row on batch error so one malformed record doesn't fail siblings.
+			for i, r := range reqs {
+				r.done <- b.pg.InsertLLMRecord(r.row)
+				reqs[i].row = nil
+			}
+			continue
+		}
+		for i, r := range reqs {
+			r.done <- err
+			reqs[i].row = nil
+		}
+	}
 }
 
 func (b *usageBatcher) Write(u *db.LLMUsage) error {
@@ -432,7 +532,7 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		RawResponse: capt.RawResponse(),
 	}
 
-	if err := r.pg.InsertLLMRecord(rec); err != nil {
+	if err := recordBatcherFor(r.pg).Write(rec); err != nil {
 		log.Printf("[llmrec] insert: %v", err)
 	}
 }

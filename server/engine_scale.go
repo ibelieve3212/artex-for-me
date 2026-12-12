@@ -31,17 +31,17 @@ import (
 // ===========================================================================
 
 const (
-	actBatchMaxSize  = 128
-	actBatchMaxWait  = 3 * time.Millisecond
-	actQueueCapacity = 8192
+	actBatchMaxSize  = 256
+	actBatchMaxWait  = 4 * time.Millisecond
+	actQueueCapacity = 32768
 
-	// dispatcher 单次批量领取上限：每次最多一次 SQL 拉 256 条意图，让 1000 个
+	// dispatcher 单次批量领取上限：每次最多一次 SQL 拉 256 条意图，让 1000+ 个
 	// worker 在 4 次 DB 往返内就全部满载起飞。
 	dispatchClaimBatchMax = 256
 
-	stateBatchMaxSize  = 128
-	stateBatchMaxWait  = 3 * time.Millisecond
-	stateQueueCapacity = 8192
+	stateBatchMaxSize  = 256
+	stateBatchMaxWait  = 4 * time.Millisecond
+	stateQueueCapacity = 32768
 )
 
 // errDatabaseClosedText 是 database/sql 在连接池被 Close() 后返回的错误文案。
@@ -239,8 +239,8 @@ func newTaskDispatcher(e *Engine, t *Task, workers int) *taskDispatcher {
 	if capSz < 16 {
 		capSz = 16
 	}
-	if capSz > 1024 {
-		capSz = 1024
+	if capSz > 2048 {
+		capSz = 2048
 	}
 	return &taskDispatcher{
 		e:       e,
@@ -281,7 +281,7 @@ func (d *taskDispatcher) Run(ctx context.Context) {
 		default:
 		}
 		// 计算本次可安全领取的批量上限 = min(空闲 worker 数, 剩余缓冲容量, dispatchClaimBatchMax)。
-		// 没有空闲 worker 时先阻塞等待回槽，避免满载时以 10Hz 反复调用 snapshotFor / TaskStatus。
+		// 没有空闲 worker 时先阻塞等待回槽，避免满载时反复调用 snapshotFor / TaskStatus。
 		idle := int(d.idleCount.Load())
 		freeBuf := cap(d.workCh) - len(d.workCh)
 		want := idle
@@ -297,6 +297,23 @@ func (d *taskDispatcher) Run(ctx context.Context) {
 			}
 			// 所有 worker 都在忙（或缓冲区已满），等待某个 worker 完工回槽或短暂超时
 			if waitCtxOrWake(ctx, d.wakeCh, 500*time.Millisecond) {
+				return
+			}
+			continue
+		}
+		// 宿主机高压自适应节流：CPU/内存进入高位时平滑收窄本轮派发量，防止 1000+ worker
+		// 瞬间起跑把机器拖入 OOM/抖动；压力回落后自动恢复满速。
+		activeWorkers := d.workers - idle
+		if activeWorkers < 0 {
+			activeWorkers = 0
+		}
+		var pressurePaused bool
+		want, pressurePaused = dispatchLimitForPressure(want, activeWorkers, d.workers, sysPressure.Level())
+		if pressurePaused || want <= 0 {
+			if d.e.IsDeleting(t.ID) {
+				return
+			}
+			if waitCtxOrWake(ctx, d.wakeCh, 1500*time.Millisecond) {
 				return
 			}
 			continue

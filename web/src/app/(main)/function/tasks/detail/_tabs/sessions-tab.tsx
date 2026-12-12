@@ -577,6 +577,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
   // 方式1 文件上传:选好的附件(已落到任务工作目录 uploads/),随下条消息一起发。
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
+  const [workerFilter, setWorkerFilter] = React.useState<"all" | "running" | "done">("all");
+  const [workerQuery, setWorkerQuery] = React.useState("");
+  const [workerVisibleLimit, setWorkerVisibleLimit] = React.useState(80);
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
@@ -1291,12 +1294,55 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return items;
   }, [mainSessions, workerSessions, plannerLive, focusSession, retainedSession]);
 
-  const grouped = {
-    mainagent: sessions.filter((s) => s.role === "mainagent"),
-    planner: sessions.filter((s) => s.role === "planner"),
-    worker: sessions.filter((s) => s.role === "worker"),
-    system: sessions.filter((s) => s.role === "system"),
-  };
+  // Filter and window the worker list so 1000+ concurrent workers never mount
+  // 1000+ DOM nodes at once; active worker is always included in the visible window.
+  const isWorkerActive = (s: Session) =>
+    s.live || s.status === "running" || s.status === "pending" || s.status === "paused";
+
+  const workerCounts = React.useMemo(() => {
+    let running = 0;
+    let done = 0;
+    for (const s of workerSessions) {
+      if (isWorkerActive(s)) running++;
+      else done++;
+    }
+    return { total: workerSessions.length, running, done };
+  }, [workerSessions]);
+
+  const filteredWorkers = React.useMemo(() => {
+    const q = workerQuery.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (s.role !== "worker") return false;
+      if (workerFilter === "running" && !isWorkerActive(s)) return false;
+      if (workerFilter === "done" && isWorkerActive(s)) return false;
+      if (q) {
+        const title = (sessionMeta.get(s.id)?.title ?? s.title).toLowerCase();
+        const idStr = (s.intent_id ?? s.id).toLowerCase();
+        if (!title.includes(q) && !idStr.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [sessions, workerFilter, workerQuery, sessionMeta]);
+
+  const visibleWorkers = React.useMemo(() => {
+    if (filteredWorkers.length <= workerVisibleLimit) return filteredWorkers;
+    const head = filteredWorkers.slice(0, workerVisibleLimit);
+    if (activeId && !head.some((s) => s.id === activeId)) {
+      const found = filteredWorkers.find((s) => s.id === activeId);
+      if (found) return [found, ...head];
+    }
+    return head;
+  }, [filteredWorkers, workerVisibleLimit, activeId]);
+
+  const grouped = React.useMemo(
+    () => ({
+      mainagent: sessions.filter((s) => s.role === "mainagent"),
+      planner: sessions.filter((s) => s.role === "planner"),
+      worker: visibleWorkers,
+      system: sessions.filter((s) => s.role === "system"),
+    }),
+    [sessions, visibleWorkers],
+  );
 
   const active = sessions.find((s) => s.id === activeId) ?? MAIN_SESSION;
   const side = useSideQuestions(
@@ -1718,13 +1764,19 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             <div className="flex w-full flex-col gap-3 p-2">
               {(["mainagent", "planner", "system", "worker"] as const).map((role) => {
                 const items = grouped[role];
-                if (!items.length) return null;
+                if (!items.length && !(role === "worker" && workerCounts.total > 0)) return null;
                 const Meta = roleMeta[role];
+                const hiddenWorkerCount = role === "worker" ? Math.max(0, filteredWorkers.length - visibleWorkers.length) : 0;
                 return (
                   <div key={role} className="flex flex-col gap-0.5">
                     <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground">
                       <Meta.icon className="size-3.5" />
                       {Meta.label}
+                      {role === "worker" && workerCounts.total > 0 && (
+                        <span className="text-[10px] tabular-nums text-muted-foreground/80">
+                          ({workerCounts.running}/{workerCounts.total})
+                        </span>
+                      )}
                       {role === "mainagent" && (
                         <button
                           type="button"
@@ -1743,6 +1795,46 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         </button>
                       )}
                     </div>
+                    {role === "worker" && workerCounts.total > 20 && (
+                      <div className="mb-1 flex flex-col gap-1 px-1">
+                        <div className="flex items-center gap-1 text-[10px]">
+                          {(
+                            [
+                              ["all", `全部 ${workerCounts.total}`],
+                              ["running", `活跃 ${workerCounts.running}`],
+                              ["done", `已结束 ${workerCounts.done}`],
+                            ] as const
+                          ).map(([val, lbl]) => (
+                            <button
+                              key={val}
+                              type="button"
+                              onClick={() => {
+                                setWorkerFilter(val);
+                                setWorkerVisibleLimit(80);
+                              }}
+                              className={cn(
+                                "rounded px-1.5 py-0.5 transition-colors",
+                                workerFilter === val
+                                  ? "bg-accent font-medium text-foreground"
+                                  : "text-muted-foreground hover:bg-accent/50",
+                              )}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          type="search"
+                          value={workerQuery}
+                          onChange={(e) => {
+                            setWorkerQuery(e.target.value);
+                            setWorkerVisibleLimit(80);
+                          }}
+                          placeholder="筛选 #ID 或关键词…"
+                          className="h-6 w-full rounded border bg-background px-2 text-[11px] outline-none focus:border-ring"
+                        />
+                      </div>
+                    )}
                     {items.map((s) => {
                       const meta = s.role === "worker" ? sessionMeta.get(s.id) : undefined;
                       return (
@@ -1768,7 +1860,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         />
                       );
                     })}
-                    {role === "worker" && intentsHasMore && (
+                    {role === "worker" && hiddenWorkerCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setWorkerVisibleLimit((n) => n + 100)}
+                        className="mt-0.5 flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-accent/50"
+                      >
+                        展开更多（还有 {hiddenWorkerCount} 个）
+                      </button>
+                    )}
+                    {role === "worker" && hiddenWorkerCount === 0 && intentsHasMore && (
                       <button
                         type="button"
                         onClick={loadOlderIntents}

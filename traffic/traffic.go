@@ -129,10 +129,14 @@ const (
 	// recordBatchSize caps how many queued proxy exchanges flush in a single SQLite
 	// transaction. Coalescing concurrent responses turns N per-request commits into
 	// one transaction and keeps the MITM proxy response hook non-blocking.
-	recordBatchSize  = 128
-	recordBatchWait  = 15 * time.Millisecond
-	recordQueueCap   = 8192
-	passCacheMaxSize = 4096
+	recordBatchSize  = 256
+	recordBatchWait  = 20 * time.Millisecond
+	recordQueueCap   = 16384
+	passCacheMaxSize = 8192
+	// maxRecordQueueBytes caps total buffered request/response body memory inside
+	// recordCh so 1000+ workers downloading large responses can't cause OOM if
+	// SQLite disk writes momentarily lag behind network throughput.
+	maxRecordQueueBytes = 128 * 1024 * 1024 // 128 MiB
 )
 
 type queuedExchange struct {
@@ -184,9 +188,11 @@ type Traffic struct {
 	closeOnce sync.Once
 	// recordCh buffers captured proxy exchanges for batched background SQLite
 	// persistence so sink.Response never blocks HTTP forwarding on disk I/O or wmu.
-	recordCh       chan *queuedExchange
-	recordFlushReq chan chan struct{}
-	recordWG       sync.WaitGroup
+	recordCh         chan *queuedExchange
+	recordFlushReq   chan chan struct{}
+	recordWG         sync.WaitGroup
+	recordQueueBytes atomic.Int64 // live buffered body bytes in recordCh (OOM backpressure)
+	recordDropped    atomic.Int64 // exchanges shed when queue or byte budget saturated
 	// countCache caches SELECT COUNT(*) FROM exchanges to avoid repeated full scans
 	// during /api/stats polling; invalidated on every write/delete/import.
 	countValid atomic.Bool
@@ -543,19 +549,34 @@ func (t *Traffic) buildQueuedExchange(f *mproxy.Flow, syncDone bool) *queuedExch
 }
 
 // recordAsync enqueues an exchange for background batched persistence without
-// blocking the MITM proxy response path. If the queue is momentarily saturated
-// under extreme bursts, the exchange is dropped from recording rather than
-// stalling 300 workers' HTTP traffic.
+// blocking the MITM proxy response path. Under extreme 1000-worker bursts where
+// either the queue count or the 128 MiB body memory budget is saturated, the
+// exchange is shed from recording rather than stalling HTTP forwarding or OOMing.
 func (t *Traffic) recordAsync(f *mproxy.Flow) {
 	if t.recordCh == nil || t.stopping() {
 		t.record(f)
 		return
 	}
+	bodyBytes := int64(len(f.Request.Body) + len(f.Response.Body))
+	if t.recordQueueBytes.Load()+bodyBytes > maxRecordQueueBytes {
+		dropped := t.recordDropped.Add(1)
+		if dropped == 1 || dropped%1000 == 0 {
+			log.Printf("[traffic] 异步落盘内存水位已满（%d MB），已限流丢弃 %d 条抓包记录（不影响目标请求转发）",
+				t.recordQueueBytes.Load()/(1024*1024), dropped)
+		}
+		return
+	}
 	q := t.buildQueuedExchange(f, false)
+	t.recordQueueBytes.Add(bodyBytes)
 	select {
 	case t.recordCh <- q:
 	default:
-		// Queue saturated: drop recording rather than stalling proxy forwarding.
+		t.recordQueueBytes.Add(-bodyBytes)
+		dropped := t.recordDropped.Add(1)
+		if dropped == 1 || dropped%1000 == 0 {
+			log.Printf("[traffic] 异步落盘队列已满（%d），已限流丢弃 %d 条抓包记录（不影响目标请求转发）",
+				recordQueueCap, dropped)
+		}
 	}
 }
 
@@ -613,11 +634,17 @@ func (t *Traffic) startRecorder() {
 			stopTimer()
 			if len(batch) > 0 {
 				t.persistBatch(batch)
+				var freedBytes int64
 				for i, q := range batch {
-					if q.done != nil {
+					if q.done == nil {
+						freedBytes += int64(q.reqLen + q.respLen)
+					} else {
 						close(q.done)
 					}
 					batch[i] = nil
+				}
+				if freedBytes > 0 {
+					t.recordQueueBytes.Add(-freedBytes)
 				}
 				batch = batch[:0]
 			}

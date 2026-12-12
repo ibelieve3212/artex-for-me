@@ -27,15 +27,22 @@ const maxLease = 45 * time.Minute
 // 为什么是全局而不是每任务：worker 数 × 每 worker 的并发 × 每命令的子进程，
 // 真实并发是相乘的。任务级上限管不住「10 个任务各 50 条命令」这种叠加 ——
 // 4 核 3.9G 的机器就是被这样打死的（负载飙到 200+，SSH 都上不去）。
+//
+// 1000+ workers 调度设计：
+//   - 使用按 FIFO 排列的逐个 waiter 通道代替全员 broadcast（close(notify)），
+//     释放一个槽只精准唤醒队首 1 个等待者，彻底消除 1000 worker 惊群（O(1) 唤醒 vs O(N) 锁竞争）。
+//   - 支持运行期弹性调低有效并发上限（pressureCap）：当检测到系统高负载（CPU/内存压力）时，
+//     只收紧新槽放行速度、平稳排队而不是把宿主机打死。
 type Policy struct {
-	mu       sync.Mutex
-	notify   chan struct{}
-	max      int // <=0 表示不限制
-	queueCap int // <=0 表示排队不设上限
-	inUse    int
-	waiting  int
-	leases   []time.Time // 每个占用槽的开始时间，与 inUse 同长
-	brute    bool
+	mu          sync.Mutex
+	waiters     []chan struct{} // FIFO 等待队列，Release 只精准唤醒 1 个 waiter（消除 1000-worker 惊群）
+	max         int             // 配置并发上限，<=0 表示不限制
+	pressureCap int             // 运行期压力自适应上限（0 = 不生效，>0 时取 min(max, pressureCap)）
+	queueCap    int             // <=0 表示排队不设上限
+	inUse       int
+	waiting     int
+	leases      []time.Time // 每个占用槽的开始时间，与 inUse 同长
+	brute       bool
 	// stats 用于说明闸门到底起没起作用（/api/settings 回显、排查用）
 	acquiredTotal uint64
 	queuedTotal   uint64
@@ -46,20 +53,45 @@ type Policy struct {
 
 // NewPolicy 按生效配置建闸门。max/queueCap 由调用方从 config.Runtime 传进来。
 func NewPolicy(max, queueCap int, bruteBlock bool) *Policy {
-	p := &Policy{
-		notify:   make(chan struct{}),
+	return &Policy{
 		max:      max,
 		queueCap: queueCap,
 		brute:    bruteBlock,
 	}
-	return p
+}
+
+// effectiveMaxLocked 返回当前实际生效的并发上限（融合配置上限与系统压力自适应上限）。
+func (p *Policy) effectiveMaxLocked() int {
+	if p.max <= 0 {
+		return p.pressureCap // max=0 表示用户未设限；若无压力返回 0（不限），有压力则按压力上限兜底
+	}
+	if p.pressureCap > 0 && p.pressureCap < p.max {
+		return p.pressureCap
+	}
+	return p.max
 }
 
 // SetMax 在运行期调整并发上限（改配置/改设置后调用）。0 或负数 = 不限。
 func (p *Policy) SetMax(n int) {
 	p.mu.Lock()
 	p.max = n
-	p.broadcastLocked()
+	p.wakeEligibleLocked()
+	p.mu.Unlock()
+}
+
+// SetPressureCap 设置系统压力自适应并发上限（0 = 解除压力限制，恢复配置值）。
+// 供后台资源采样器在高 CPU/内存时动态节流，防止 1000+ worker 同时拉起子进程把机器拖死。
+func (p *Policy) SetPressureCap(n int) {
+	if n < 0 {
+		n = 0
+	}
+	p.mu.Lock()
+	if p.pressureCap == n {
+		p.mu.Unlock()
+		return
+	}
+	p.pressureCap = n
+	p.wakeEligibleLocked()
 	p.mu.Unlock()
 }
 
@@ -67,7 +99,7 @@ func (p *Policy) SetMax(n int) {
 func (p *Policy) SetQueueCap(n int) {
 	p.mu.Lock()
 	p.queueCap = n
-	p.broadcastLocked()
+	p.wakeEligibleLocked()
 	p.mu.Unlock()
 }
 
@@ -85,50 +117,81 @@ func (p *Policy) BruteForceBlockEnabled() bool {
 	return p.brute
 }
 
-// Acquire 申请一个执行槽，拿不到就排队；ctx 取消或排队已满时返回错误。
+// Acquire 申请一个执行槽，拿不到就进入 FIFO 队列阻塞排队；ctx 取消或排队已满时返回错误。
 //
-// 语义刻意是「阻塞排队」而不是「直接拒绝」：探测命令大多秒级，排几十毫秒
-// 比让 agent 重试划算；只有在排队本身超限时才拒绝，避免无限堆积把内存和
-// 上下文都拖死。
+// 1000+ workers 并发下每个 waiter 持有独立信号通道，Release() 只精准唤醒队首 1 个
+// 等待者（O(1)），彻底避免 broadcast 唤醒全部 1000 个 goroutine 抢一把锁的惊群风暴。
 func (p *Policy) Acquire(ctx context.Context) error {
-	for {
-		p.mu.Lock()
-		p.reclaimLocked()
-		if p.max <= 0 {
-			p.mu.Unlock()
-			return nil
-		}
-		if p.inUse < p.max {
-			p.inUse++
-			p.leases = append(p.leases, time.Now())
-			p.acquiredTotal++
-			if p.inUse > p.peak {
-				p.peak = p.inUse
-			}
-			p.mu.Unlock()
-			return nil
-		}
-		if p.queueCap > 0 && p.waiting >= p.queueCap {
-			p.rejectedTotal++
-			p.mu.Unlock()
-			return ErrQueueFull
-		}
-		p.waiting++
-		p.queuedTotal++
-		ch := p.notify
+	p.mu.Lock()
+	p.reclaimLocked()
+	effMax := p.effectiveMaxLocked()
+	if effMax <= 0 {
 		p.mu.Unlock()
+		return nil
+	}
+	if p.inUse < effMax && len(p.waiters) == 0 {
+		p.inUse++
+		p.leases = append(p.leases, time.Now())
+		p.acquiredTotal++
+		if p.inUse > p.peak {
+			p.peak = p.inUse
+		}
+		p.mu.Unlock()
+		return nil
+	}
+	if p.queueCap > 0 && p.waiting >= p.queueCap {
+		p.rejectedTotal++
+		p.mu.Unlock()
+		return ErrQueueFull
+	}
 
+	// 进入 FIFO 等待队列，只等待属于自己的唤醒通道。
+	ch := make(chan struct{})
+	p.waiters = append(p.waiters, ch)
+	p.waiting++
+	p.queuedTotal++
+	p.mu.Unlock()
+
+	for {
 		select {
 		case <-ch:
+			// 被队首唤醒：重新校验槽位（可能被压力上限或并发 SetMax 调整）
+			p.mu.Lock()
+			p.reclaimLocked()
+			effMax = p.effectiveMaxLocked()
+			if effMax <= 0 {
+				p.mu.Unlock()
+				return nil
+			}
+			if p.inUse < effMax {
+				p.inUse++
+				p.leases = append(p.leases, time.Now())
+				p.acquiredTotal++
+				if p.inUse > p.peak {
+					p.peak = p.inUse
+				}
+				// 如果此时还有富余槽位（如 SetMax 调大），继续顺次唤醒下一位
+				p.wakeEligibleLocked()
+				p.mu.Unlock()
+				return nil
+			}
+			// 罕见情况（刚被唤醒瞬间 pressureCap 收紧）：插回队首继续等
+			ch = make(chan struct{})
+			p.waiters = append([]chan struct{}{ch}, p.waiters...)
+			p.waiting++
+			p.mu.Unlock()
 		case <-ctx.Done():
 			p.mu.Lock()
-			p.waiting--
+			removed := p.removeWaiterLocked(ch)
+			if removed {
+				p.waiting--
+			} else {
+				// 刚好在 cancel 同时被移出队列并唤醒了：顺延唤醒下一个 waiter，避免槽位空置
+				p.wakeEligibleLocked()
+			}
 			p.mu.Unlock()
 			return ctx.Err()
 		}
-		p.mu.Lock()
-		p.waiting--
-		p.mu.Unlock()
 	}
 }
 
@@ -140,14 +203,19 @@ func (p *Policy) Release() {
 	}
 	if len(p.leases) > 0 {
 		p.leases = p.leases[1:]
+		if cap(p.leases) > 256 && len(p.leases)*4 < cap(p.leases) {
+			next := make([]time.Time, len(p.leases))
+			copy(next, p.leases)
+			p.leases = next
+		}
 	}
-	p.broadcastLocked()
+	p.wakeEligibleLocked()
 	p.mu.Unlock()
 }
 
 // reclaimLocked 回收超时未释放的槽（防 hook 链断导致永久卡死）。
 func (p *Policy) reclaimLocked() {
-	if len(p.leases) == 0 || p.max <= 0 {
+	if len(p.leases) == 0 {
 		return
 	}
 	cut := time.Now().Add(-maxLease)
@@ -164,25 +232,68 @@ func (p *Policy) reclaimLocked() {
 		p.inUse = 0
 	}
 	p.reclaimed += uint64(drop)
-	p.broadcastLocked()
+	p.wakeEligibleLocked()
 }
 
-func (p *Policy) broadcastLocked() {
-	close(p.notify)
-	p.notify = make(chan struct{})
+// wakeEligibleLocked 按当前可用槽位数精准唤醒对应数量的队首 waiter。
+// 若有效上限为不限（<=0），一次性唤醒全部排队者。
+func (p *Policy) wakeEligibleLocked() {
+	if len(p.waiters) == 0 {
+		return
+	}
+	effMax := p.effectiveMaxLocked()
+	toWake := len(p.waiters)
+	if effMax > 0 {
+		avail := effMax - p.inUse
+		if avail <= 0 {
+			return
+		}
+		// 每次唤醒 1 个（或不超过可用空槽数），由被唤醒者在拿到槽后链式唤醒后续，
+		// 既避免超发唤醒也保证高并发释放时满速吞吐。
+		if toWake > avail {
+			toWake = avail
+		}
+	}
+	for i := 0; i < toWake; i++ {
+		ch := p.waiters[i]
+		p.waiters[i] = nil
+		close(ch)
+	}
+	p.waiters = p.waiters[toWake:]
+	p.waiting -= toWake
+	if p.waiting < 0 {
+		p.waiting = 0
+	}
+	if len(p.waiters) == 0 && cap(p.waiters) > 256 {
+		p.waiters = nil
+	}
+}
+
+func (p *Policy) removeWaiterLocked(target chan struct{}) bool {
+	for i, ch := range p.waiters {
+		if ch == target {
+			copy(p.waiters[i:], p.waiters[i+1:])
+			p.waiters[len(p.waiters)-1] = nil
+			p.waiters = p.waiters[:len(p.waiters)-1]
+			return true
+		}
+	}
+	return false
 }
 
 // Stats 返回闸门的可观测状态。
 type Stats struct {
-	Max       int    `json:"max"`
-	InUse     int    `json:"in_use"`
-	Waiting   int    `json:"waiting"`
-	QueueCap  int    `json:"queue_cap"`
-	Peak      int    `json:"peak"`
-	Acquired  uint64 `json:"acquired_total"`
-	Queued    uint64 `json:"queued_total"`
-	Rejected  uint64 `json:"rejected_total"`
-	Reclaimed uint64 `json:"reclaimed_total"`
+	Max          int    `json:"max"`
+	EffectiveMax int    `json:"effective_max"`
+	PressureCap  int    `json:"pressure_cap,omitempty"`
+	InUse        int    `json:"in_use"`
+	Waiting      int    `json:"waiting"`
+	QueueCap     int    `json:"queue_cap"`
+	Peak         int    `json:"peak"`
+	Acquired     uint64 `json:"acquired_total"`
+	Queued       uint64 `json:"queued_total"`
+	Rejected     uint64 `json:"rejected_total"`
+	Reclaimed    uint64 `json:"reclaimed_total"`
 }
 
 // Stats 返回当前闸门状态快照。
@@ -190,7 +301,8 @@ func (p *Policy) Stats() Stats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return Stats{
-		Max: p.max, InUse: p.inUse, Waiting: p.waiting, QueueCap: p.queueCap,
+		Max: p.max, EffectiveMax: p.effectiveMaxLocked(), PressureCap: p.pressureCap,
+		InUse: p.inUse, Waiting: p.waiting, QueueCap: p.queueCap,
 		Peak: p.peak, Acquired: p.acquiredTotal, Queued: p.queuedTotal,
 		Rejected: p.rejectedTotal, Reclaimed: p.reclaimed,
 	}

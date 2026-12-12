@@ -19,6 +19,29 @@ services:
   postgres:
     image: ${PG_IMAGE:-postgres:16-alpine}
     container_name: artex-fm-pg
+    # 1000+ workers 高并发连接与写入调优（配合下方 API=32 + Worker=160 = 192，留足 108 余量）
+    command:
+      - postgres
+      - -c
+      - max_connections=${PG_MAX_CONNECTIONS:-300}
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-512MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-1536MB}
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - synchronous_commit=off
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - random_page_cost=1.1
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-artex}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
@@ -35,11 +58,11 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
-    mem_limit: 1g
-    memswap_limit: 1g
+    mem_limit: ${PG_MEM_LIMIT:-2g}
+    memswap_limit: ${PG_MEM_LIMIT:-2g}
     # VACUUM / 并行查询要按 shared_buffers 比例扩 /dev/shm，默认 64MB 会报
     # could not resize shared memory segment ... No space left on device
-    shm_size: 512m
+    shm_size: ${PG_SHM_SIZE:-1g}
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "3"}
@@ -116,9 +139,9 @@ services:
       # ── 数据库连接预算 ──────────────────────────────────────────────
       # 合计必须 <= PG 的 max_connections - 10（留运维 psql / 健康检查 / 并存实例），
       # 超了启动会直接拒绝（db.checkConnBudget）。改完必须重建容器，池是启动时建的。
-      # worker 设 0 = 退回单池。
-      ARTEX_PG_MAX_CONNS_API: ${ARTEX_PG_MAX_CONNS_API:-12}
-      ARTEX_PG_MAX_CONNS_WORKER: ${ARTEX_PG_MAX_CONNS_WORKER:-36}
+      # worker 设 0 = 退回单池。默认 32 + 160 = 192，配合上方 PG max_connections=300 支持 1000+ workers。
+      ARTEX_PG_MAX_CONNS_API: ${ARTEX_PG_MAX_CONNS_API:-32}
+      ARTEX_PG_MAX_CONNS_WORKER: ${ARTEX_PG_MAX_CONNS_WORKER:-160}
       ARTEX_GATE: ${ARTEX_GATE:-off}
       TZ: ${TZ:-Asia/Shanghai}
       SHODAN_KEY: ${SHODAN_KEY:-}
@@ -154,8 +177,12 @@ services:
       retries: 5
     restart: unless-stopped
     stop_grace_period: 30s
-    mem_limit: 2g
-    memswap_limit: 2g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    mem_limit: ${APP_MEM_LIMIT:-8g}
+    memswap_limit: ${APP_MEM_LIMIT:-8g}
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "3"}

@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -215,6 +216,38 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
 		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
 		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+	return err
+}
+
+// InsertLLMRecordBatch stores multiple LLM call records in a single multi-row
+// INSERT so 1000+ concurrent workers with recording enabled don't issue 1000
+// separate WAL-flushing transactions.
+func (d *DB) InsertLLMRecordBatch(rows []*LLMRecord) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if len(rows) == 1 {
+		return d.InsertLLMRecord(rows[0])
+	}
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response) VALUES `)
+	args := make([]any, 0, len(rows)*16)
+	for i, r := range rows {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		base := i*16 + 1
+		fmt.Fprintf(&sb, "($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+			base, base+1, base+2, base+3, base+4, base+5, base+6, base+7,
+			base+8, base+9, base+10, base+11, base+12, base+13, base+14, base+15)
+		args = append(args,
+			r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
+			r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
+			r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
+			nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse),
+		)
+	}
+	_, err := d.Exec(sb.String(), args...)
 	return err
 }
 
