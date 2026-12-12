@@ -585,69 +585,134 @@ func (m *Manager) loadTaskFindings(taskID int64) ([]recordFinding, error) {
 	return out, rows.Err()
 }
 
-// convergeOnce 跑一轮：记录 → 落盘 → 入库 →（delete 模式下）删除。
-func (m *Manager) convergeOnce(ctx context.Context) (records int, freed int64, err error) {
-	if m == nil || m.pg == nil || m.dir == "" {
-		return 0, 0, nil
+// recordSearchText 拼一份可检索文本：摘要 + fact 摘要 + 文件路径。
+// intent_recall 靠它命中，不必解压每个 json.gz。
+func recordSearchText(doc intentRecordDoc) string {
+	var b strings.Builder
+	b.WriteString(doc.Summary)
+	b.WriteString("\n")
+	for _, f := range doc.Facts {
+		b.Write(f.Payload)
+		b.WriteString("\n")
 	}
-	delay := m.cleanupDelay()
-	cands, err := m.loadConvergeCandidates(time.Now().Add(-delay))
-	if err != nil {
-		return 0, 0, err
+	for _, f := range doc.Files {
+		b.WriteString(f.Path)
+		b.WriteString("\n")
 	}
-	mode := m.cleanupMode()
-	for _, c := range cands {
-		doc, buildErr := m.buildIntentRecord(c)
-		path := recordPath(m.dir, c.taskID, c.intentID)
-		row := db.IntentRecord{
-			TaskID: c.taskID, IntentID: c.intentID, State: c.state,
-			Summary: c.summary, RecordPath: path,
-			FileCount: doc.Totals.Files, TotalBytes: doc.Totals.Bytes,
-			Degraded: doc.Degraded, CompletedAt: &c.completed,
-		}
-		if buildErr != nil {
-			row.Error = buildErr.Error()
-			_ = m.pg.SaveIntentRecord(ctx, row)
-			continue
-		}
-		size, writeErr := writeIntentRecord(path, doc)
-		if writeErr != nil {
-			// 记录写不进去就一个字节都不删 —— 删不可逆，记录可重试。
-			row.Error = "记录写入失败: " + writeErr.Error()
-			_ = m.pg.SaveIntentRecord(ctx, row)
-			log.Printf("[intent-converge] 记录写入失败 %s: %v", path, writeErr)
-			continue
-		}
-		if size <= 0 {
-			row.Error = "记录文件为空，按失败处理"
-			_ = m.pg.SaveIntentRecord(ctx, row)
-			continue
-		}
-		records++
+	for _, d := range doc.Derived {
+		b.WriteString(d.Path)
+		b.WriteString("\n")
+	}
+	s := b.String()
+	if len(s) > 8192 {
+		s = s[:8192]
+	}
+	return strings.ToValidUTF8(s, "")
+}
 
-		if mode == cleanupModeDelete {
+// convergeOnce 跑一轮：记录 → 落盘 → 入库 →（delete 模式下）删除。
+//
+// maxRecords 是本轮最多「真正生成记录」的个数。工作区已经不存在的意图不占这个
+// 名额 —— 它们只需要落一行「已跳过」把重试断掉，成本是一次 stat 加一条插入。
+// 存量回填时靠这一点才能在一轮里把上万条空工作区清干净。
+func (m *Manager) convergeOnce(ctx context.Context, maxRecords int) (records int, skipped int, freed int64, err error) {
+	if m == nil || m.pg == nil || m.dir == "" {
+		return 0, 0, 0, nil
+	}
+	if maxRecords <= 0 {
+		maxRecords = convergeBatchLimit
+	}
+	cutoff := time.Now().Add(-m.cleanupDelay())
+	mode := m.cleanupMode()
+
+	for pass := 0; pass < 64 && records < maxRecords; pass++ {
+		cands, loadErr := m.loadConvergeCandidates(cutoff)
+		if loadErr != nil {
+			return records, skipped, freed, loadErr
+		}
+		if len(cands) == 0 {
+			break
+		}
+		processed := 0
+		for _, c := range cands {
+			if records >= maxRecords {
+				break
+			}
 			dir := filepath.Join(m.dir, "tasks", strconv.FormatInt(c.taskID, 10),
 				"i"+strconv.FormatInt(c.intentID, 10))
-			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-				if workspaceHeldOpen(dir) {
-					row.Error = "仍有进程的工作目录在这里，本轮跳过删除"
-				} else {
-					sz := pathSize(dir)
-					if rmErr := os.RemoveAll(dir); rmErr != nil {
-						row.Error = "删除失败: " + rmErr.Error()
+			if _, statErr := os.Stat(dir); statErr != nil {
+				// 工作区早就没了（存量回填的绝大多数）。不生成记录，只断掉重试。
+				row := db.IntentRecord{
+					TaskID: c.taskID, IntentID: c.intentID, State: c.state,
+					Summary: c.summary, Missing: true,
+					Error: "工作区不存在，已跳过", CompletedAt: &c.completed,
+				}
+				if saveErr := m.pg.SaveIntentRecord(ctx, row); saveErr != nil {
+					return records, skipped, freed, saveErr
+				}
+				skipped++
+				processed++
+				continue
+			}
+
+			doc, buildErr := m.buildIntentRecord(c)
+			path := recordPath(m.dir, c.taskID, c.intentID)
+			row := db.IntentRecord{
+				TaskID: c.taskID, IntentID: c.intentID, State: c.state,
+				Summary: c.summary, RecordPath: path,
+				FileCount: doc.Totals.Files, TotalBytes: doc.Totals.Bytes,
+				Degraded: doc.Degraded, CompletedAt: &c.completed,
+			}
+			if buildErr != nil {
+				row.Error = buildErr.Error()
+				_ = m.pg.SaveIntentRecord(ctx, row)
+				processed++
+				continue
+			}
+			size, writeErr := writeIntentRecord(path, doc)
+			if writeErr != nil {
+				// 记录写不进去就一个字节都不删 —— 删不可逆，记录可重试。
+				row.Error = "记录写入失败: " + writeErr.Error()
+				_ = m.pg.SaveIntentRecord(ctx, row)
+				log.Printf("[intent-converge] 记录写入失败 %s: %v", path, writeErr)
+				processed++
+				continue
+			}
+			if size <= 0 {
+				row.Error = "记录文件为空，按失败处理"
+				_ = m.pg.SaveIntentRecord(ctx, row)
+				processed++
+				continue
+			}
+			records++
+			processed++
+			row.SearchText = recordSearchText(doc)
+
+			if mode == cleanupModeDelete {
+				if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+					if workspaceHeldOpen(dir) {
+						row.Error = "仍有进程的工作目录在这里，本轮跳过删除"
 					} else {
-						row.Deleted = true
-						row.FreedBytes = sz
-						freed += sz
+						sz := pathSize(dir)
+						if rmErr := os.RemoveAll(dir); rmErr != nil {
+							row.Error = "删除失败: " + rmErr.Error()
+						} else {
+							row.Deleted = true
+							row.FreedBytes = sz
+							freed += sz
+						}
 					}
 				}
 			}
+			if saveErr := m.pg.SaveIntentRecord(ctx, row); saveErr != nil {
+				log.Printf("[intent-converge] 索引写入失败 task=%d intent=%d: %v", c.taskID, c.intentID, saveErr)
+			}
 		}
-		if saveErr := m.pg.SaveIntentRecord(ctx, row); saveErr != nil {
-			log.Printf("[intent-converge] 索引写入失败 task=%d intent=%d: %v", c.taskID, c.intentID, saveErr)
+		if processed == 0 {
+			break // 一条都推进不了，别原地打转
 		}
 	}
-	return records, freed, nil
+	return records, skipped, freed, nil
 }
 
 // startIntentConvergence 启动即跑一轮，之后随例行清理同一个节奏。
@@ -655,26 +720,28 @@ func (m *Manager) startIntentConvergence() {
 	if m == nil || m.pg == nil || m.dir == "" {
 		return
 	}
-	run := func() {
+	run := func(maxRecords int) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		n, freed, err := m.convergeOnce(ctx)
+		n, skipped, freed, err := m.convergeOnce(ctx, maxRecords)
 		if err != nil {
 			log.Printf("[intent-converge] 本轮失败: %v", err)
 			return
 		}
-		if n > 0 {
-			log.Printf("[intent-converge] 已收敛 %d 个已结束意图，释放 %.1f MB（模式 %s）",
-				n, float64(freed)/1048576, m.cleanupMode())
+		if n > 0 || skipped > 0 {
+			log.Printf("[intent-converge] 收敛 %d 个、跳过 %d 个空工作区，释放 %.1f MB（模式 %s）",
+				n, skipped, float64(freed)/1048576, m.cleanupMode())
 		}
 		m.pruneIntentRecords(ctx)
 	}
-	run()
+	// 启动时给一个大额度：存量回填（工作区早没了的意图）只花一次 stat 加一条插入，
+	// 一轮就能清完；真正生成记录的仍然受 maxRecords 限制。
+	run(5000)
 	go func() {
 		t := time.NewTicker(workspaceRetentionInterval)
 		defer t.Stop()
 		for range t.C {
-			run()
+			run(convergeBatchLimit)
 		}
 	}()
 }
@@ -750,10 +817,11 @@ func (s *Server) storageConverge(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		if n, freed, err := s.m.convergeOnce(ctx); err != nil {
+		if n, skipped, freed, err := s.m.convergeOnce(ctx, 5000); err != nil {
 			log.Printf("[intent-converge] 手动触发失败: %v", err)
 		} else {
-			log.Printf("[intent-converge] 手动触发：收敛 %d 个，释放 %.1f MB", n, float64(freed)/1048576)
+			log.Printf("[intent-converge] 手动触发：收敛 %d 个、跳过 %d 个，释放 %.1f MB",
+				n, skipped, float64(freed)/1048576)
 		}
 	}()
 	writeJSON(w, 202, map[string]any{"started": true, "mode": s.m.cleanupMode()})

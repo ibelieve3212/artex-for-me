@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -196,6 +197,13 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 // AddNode writes a typed reasoning node with optional anchors to asset ids.
 // 无锚点时（planner 批量派意图、worker 写事实等最常见路径）用单条 INSERT RETURNING，
 // 省去 BEGIN + COMMIT 两次额外网络往返。
+// SearchIntentRecords 是 intent_recall 的数据源：跨任务检索历史意图记录。
+// 探索图按任务隔离，但「以前谁试过这个接口」必须能跨任务查，所以直接走
+// 全局的 intent_records 索引表，而不是本 exploration 的节点。
+func (s *ExplorationStore) SearchIntentRecords(ctx context.Context, query string, limit int) ([]IntentRecord, error) {
+	return s.db.SearchIntentRecords(ctx, query, 0, limit)
+}
+
 func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	raw, _ := json.Marshal(payload)
 	if len(anchors) == 0 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -24,20 +25,22 @@ type IntentRecord struct {
 	FreedBytes  int64
 	Deleted     bool
 	Degraded    bool
+	Missing     bool
+	SearchText  string
 	Error       string
 	CreatedAt   time.Time
 	CompletedAt *time.Time
 }
 
 const intentRecordCols = `id, task_id, intent_id, state, summary, record_path, file_count,
-	total_bytes, freed_bytes, deleted, degraded, error, created_at, completed_at`
+	total_bytes, freed_bytes, deleted, degraded, missing, search_text, error, created_at, completed_at`
 
 func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error) {
 	r := &IntentRecord{}
 	var completed sql.NullTime
 	err := row.Scan(&r.ID, &r.TaskID, &r.IntentID, &r.State, &r.Summary, &r.RecordPath,
-		&r.FileCount, &r.TotalBytes, &r.FreedBytes, &r.Deleted, &r.Degraded, &r.Error,
-		&r.CreatedAt, &completed)
+		&r.FileCount, &r.TotalBytes, &r.FreedBytes, &r.Deleted, &r.Degraded, &r.Missing,
+		&r.SearchText, &r.Error, &r.CreatedAt, &completed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -56,15 +59,18 @@ func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error
 func (d *DB) SaveIntentRecord(ctx context.Context, r IntentRecord) error {
 	_, err := d.ExecContext(ctx, `
 INSERT INTO intent_records(task_id,intent_id,state,summary,record_path,file_count,
-	total_bytes,freed_bytes,deleted,degraded,error,completed_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+	total_bytes,freed_bytes,deleted,degraded,missing,search_text,error,completed_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (task_id,intent_id) DO UPDATE SET
 	state=EXCLUDED.state, summary=EXCLUDED.summary, record_path=EXCLUDED.record_path,
 	file_count=EXCLUDED.file_count, total_bytes=EXCLUDED.total_bytes,
 	freed_bytes=EXCLUDED.freed_bytes, deleted=EXCLUDED.deleted,
-	degraded=EXCLUDED.degraded, error=EXCLUDED.error, completed_at=EXCLUDED.completed_at`,
+	degraded=EXCLUDED.degraded, missing=EXCLUDED.missing,
+	search_text=EXCLUDED.search_text, error=EXCLUDED.error,
+	completed_at=EXCLUDED.completed_at`,
 		r.TaskID, r.IntentID, r.State, r.Summary, r.RecordPath, r.FileCount,
-		r.TotalBytes, r.FreedBytes, r.Deleted, r.Degraded, r.Error, r.CompletedAt)
+		r.TotalBytes, r.FreedBytes, r.Deleted, r.Degraded, r.Missing, r.SearchText,
+		r.Error, r.CompletedAt)
 	return err
 }
 
@@ -79,10 +85,10 @@ func (d *DB) ListIntentRecords(ctx context.Context, taskID int64, limit int) ([]
 	)
 	if taskID > 0 {
 		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
-FROM intent_records WHERE task_id=$1 ORDER BY intent_id DESC LIMIT $2`, taskID, limit)
+FROM intent_records WHERE task_id=$1 AND missing=false ORDER BY intent_id DESC LIMIT $2`, taskID, limit)
 	} else {
 		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
-FROM intent_records ORDER BY id DESC LIMIT $1`, limit)
+FROM intent_records WHERE missing=false ORDER BY id DESC LIMIT $1`, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -102,6 +108,37 @@ FROM intent_records ORDER BY id DESC LIMIT $1`, limit)
 func (d *DB) GetIntentRecord(ctx context.Context, id int64) (*IntentRecord, error) {
 	return scanIntentRecord(d.QueryRowContext(ctx, `SELECT `+intentRecordCols+`
 FROM intent_records WHERE id=$1`, id))
+}
+
+// SearchIntentRecords 按关键词检索意图记录，给 agent 的 intent_recall 用。
+//
+// 命中的是 search_text（摘要 + fact 摘要 + 文件路径的拼合），不读 json.gz ——
+// 解压成百上千个文件做全文扫描不现实，而这份拼合文本已经覆盖了「哪个接口/
+// 哪个脚本/哪条结论」这类检索意图。真正要看细节再按 record_path 打开。
+func (d *DB) SearchIntentRecords(ctx context.Context, query string, taskID int64, limit int) ([]IntentRecord, error) {
+	if limit <= 0 || limit > 50 {
+		limit = 10
+	}
+	pattern := "%" + strings.TrimSpace(query) + "%"
+	rows, err := d.QueryContext(ctx, `SELECT `+intentRecordCols+`
+FROM intent_records
+WHERE missing=false
+  AND ($2 = 0 OR task_id = $2)
+  AND (summary ILIKE $1 OR search_text ILIKE $1)
+ORDER BY id DESC LIMIT $3`, pattern, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []IntentRecord{}
+	for rows.Next() {
+		r, err := scanIntentRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
 }
 
 // PruneIntentRecords 删掉过期的索引，返回对应的记录文件路径供调用方清理。

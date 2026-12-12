@@ -1251,6 +1251,13 @@ CREATE TABLE IF NOT EXISTS intent_records (
 );
 CREATE INDEX IF NOT EXISTS idx_intent_records_task ON intent_records(task_id, intent_id DESC);
 CREATE INDEX IF NOT EXISTS idx_intent_records_created ON intent_records(created_at);
+-- missing：工作区在收敛时已经不存在（多发生于存量回填）。这类行只用来「别再重试」，
+-- 不生成记录文件，页面与检索默认都不展示它们。
+ALTER TABLE intent_records ADD COLUMN IF NOT EXISTS missing BOOLEAN NOT NULL DEFAULT false;
+-- search_text：生成记录时把摘要 + fact 摘要 + 文件路径拼一份可检索文本，
+-- 让 intent_recall 不必解压每个 json.gz 就能按关键词命中。
+ALTER TABLE intent_records ADD COLUMN IF NOT EXISTS search_text TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_intent_records_missing ON intent_records(missing);
 -- 反证验证管线：finding_checks 是「验证(出生证)/复测(年检)」的统一表。
 -- 本期只开 kind='verify'（复测仍走 finding_retests，不迁移）。与 finding_retests
 -- 的关键差别是 verdict 三选一——verified 真漏洞 / false_positive 误报 /

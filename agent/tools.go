@@ -1022,6 +1022,72 @@ func compactFact(n *db.Node) map[string]any {
 	return m
 }
 
+// intentRecall 跨任务检索历史意图记录：以前谁试过什么、结论、脚本落在哪。
+func (t *ToolSet) intentRecall() actool.CoreTool {
+	return t.readExpTool("intent_recall",
+		"跨任务检索【历史意图记录】：以前某个 worker 试过什么、结论是什么、文件和脚本落在哪。按接口路径/域名/参数名/结论关键词命中。返回摘要、状态、文件数和记录文件路径（json.gz，可直接 Read）。用它复用别人干过的活，别重复劳动。",
+		obj(map[string]any{
+			"query": str("关键词：接口路径、域名、参数名、脚本名或结论关键词"),
+			"limit": map[string]any{"type": "integer", "description": "最多返回几条（默认 10，上限 50）"},
+		}, "query"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			q := strings.TrimSpace(a.Query)
+			if q == "" {
+				return actool.Errorf("query 必填"), nil
+			}
+			hits, err := t.ts.SearchIntentRecords(ctx, q, a.Limit)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			out := make([]map[string]any, 0, len(hits))
+			for _, h := range hits {
+				out = append(out, map[string]any{
+					"task_id":     h.TaskID,
+					"intent_id":   h.IntentID,
+					"state":       h.State,
+					"summary":     h.Summary,
+					"file_count":  h.FileCount,
+					"deleted":     h.Deleted,
+					"record_path": h.RecordPath,
+					"snippet":     recallSnippet(h.SearchText, q),
+				})
+			}
+			return jsonResult(map[string]any{
+				"count": len(out),
+				"hits":  out,
+				"hint":  "record_path 是工作区删除前的 JSON 清单（含可复用脚本全文）；需要细节就按路径打开。",
+			})
+		})
+}
+
+// recallSnippet 截出关键词周围的一小段，不把整份 search_text 塞进上下文。
+func recallSnippet(text, query string) string {
+	if text == "" {
+		return ""
+	}
+	idx := strings.Index(strings.ToLower(text), strings.ToLower(query))
+	if idx < 0 {
+		if len(text) > 240 {
+			text = text[:240]
+		}
+		return strings.ToValidUTF8(text, "")
+	}
+	start := idx - 100
+	if start < 0 {
+		start = 0
+	}
+	end := idx + len(query) + 100
+	if end > len(text) {
+		end = len(text)
+	}
+	return strings.ToValidUTF8(text[start:end], "")
+}
+
 func (t *ToolSet) nodeDetail() actool.CoreTool {
 	return t.readExpTool("node_detail", "按 id 取本任务或直接关联任务的【探索图节点】完整内容。继承节点带 source_task_id/inherited=true 且只读。仅限 list_facts/list_findings/graph_overview 返回的探索节点 id；资产请用 list_assets/asset_neighbors。",
 		obj(map[string]any{"id": idp("探索图节点 id(非资产 id)")}, "id"),
@@ -2228,7 +2294,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.intentRecall(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
