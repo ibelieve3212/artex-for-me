@@ -3,6 +3,8 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -397,5 +399,149 @@ func TestPurgeIdleWorkspaceCachesUsesTaskID(t *testing.T) {
 	}
 	if !exists(filepath.Join(decoy, "node_modules/x.js")) {
 		t.Error("decoy 目录被动了 —— 说明拿 exploration_id 当成了 task id")
+	}
+}
+
+// TestPruneWorkspaceDirRemovesScratchDirs 覆盖扩白名单那一条：解包/构建摊开的
+// 过程目录整片清掉，证据目录整棵保留 —— 包括名字撞上白名单的 artifacts/rootfs。
+func TestPruneWorkspaceDirRemovesScratchDirs(t *testing.T) {
+	root := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, root, old,
+		"rootfs/etc/passwd",
+		"extract/setup/app.exe",
+		"cft/chrome-linux64/chrome",
+		"patches/www.anyaigc.ai.patch",
+		"build/obj/main.o",
+		"dist/app.bin",
+		"tmp/scratch.txt",
+		"cmd-output/scan.xml",           // 产出：不能碰
+		"screenshots/login.png",         // 产出：不能碰
+		"artifacts/rootfs/evidence.txt", // 证据目录里同名目录：整棵保留
+		"releases/extract/bundle.bin",   // 同上
+		"releases/pkg.tar.gz",           // 证据目录里的压缩包：保留
+	)
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, repoCutoff); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+
+	for _, rel := range []string{"rootfs", "extract", "cft", "patches", "build", "dist", "tmp"} {
+		if exists(filepath.Join(root, rel)) {
+			t.Errorf("过程目录应被删除，却还在: %s", rel)
+		}
+	}
+	for _, rel := range []string{
+		"cmd-output/scan.xml",
+		"screenshots/login.png",
+		"artifacts/rootfs/evidence.txt",
+		"releases/extract/bundle.bin",
+		"releases/pkg.tar.gz",
+	} {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("证据/产出被误删: %s", rel)
+		}
+	}
+}
+
+// TestPruneWorkspaceDirWorkUsesLongerWindow：work/ 是干活目录，比缓存更接近产出。
+// 6 小时内刚写过的不能被清，静默满 24 小时的才动。
+func TestPruneWorkspaceDirWorkUsesLongerWindow(t *testing.T) {
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+
+	fresh := t.TempDir()
+	mkFiles(t, fresh, time.Hour, "work/new-api", "cmd-output/x.txt")
+	if _, err := pruneWorkspaceDir(fresh, cacheCutoff, repoCutoff); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if !exists(filepath.Join(fresh, "work/new-api")) {
+		t.Error("1 小时前刚写过的 work/ 被删了 —— 静默期没生效")
+	}
+
+	stale := t.TempDir()
+	mkFiles(t, stale, 48*time.Hour, "work/new-api")
+	if _, err := pruneWorkspaceDir(stale, cacheCutoff, repoCutoff); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if exists(filepath.Join(stale, "work")) {
+		t.Error("静默 48 小时的 work/ 应该被清掉")
+	}
+}
+
+// TestCoreDumpPruned：core dump 按「文件名 + 体积下限」识别，小文件和名字
+// 只是沾边的都不动。
+func TestCoreDumpPruned(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-48 * time.Hour)
+	writeSized := func(rel string, size int64) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(size); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSized("core", 20<<20)              // 真转储：删
+	writeSized("core.4123", 20<<20)         // 带 pid：删
+	writeSized("i10784/crash.core", 20<<20) // 后缀式：删
+	writeSized("small/core", 1<<20)         // 体积不够：留
+	writeSized("notes/core.txt", 20<<20)    // 名字不匹配：留
+
+	if _, err := pruneWorkspaceDir(root, time.Now().Add(-6*time.Hour), time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	for _, rel := range []string{"core", "core.4123", "i10784/crash.core"} {
+		if exists(filepath.Join(root, rel)) {
+			t.Errorf("core dump 应被删除，却还在: %s", rel)
+		}
+	}
+	for _, rel := range []string{"small/core", "notes/core.txt"} {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("非 core dump 被误删: %s", rel)
+		}
+	}
+}
+
+// TestOrphanTaskDirs：库里没有任务的目录才清；库里还有的、内存里在跑的、
+// 刚写过的、非数字命名的，一律不动。
+func TestOrphanTaskDirs(t *testing.T) {
+	tasksDir := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, tasksDir, old,
+		"1/i10/work/a.txt", // 库里还有
+		"2/i20/work/a.txt", // 孤儿
+		"3/i30/work/a.txt", // 孤儿但刚写过
+		"7/i70/work/a.txt", // 内存里在跑
+	)
+	mkFiles(t, tasksDir, time.Hour, "3/i30/work/b.txt")
+	if err := os.MkdirAll(filepath.Join(tasksDir, "tmp-upload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	live := map[string]bool{"1": true}
+	got := orphanTaskDirs(tasksDir, live, time.Now().Add(-6*time.Hour), func(id string) bool {
+		return id == "7"
+	})
+	var names []string
+	for _, p := range got {
+		names = append(names, filepath.Base(p))
+	}
+	sort.Strings(names)
+	if strings.Join(names, ",") != "2" {
+		t.Fatalf("孤儿目录判定错了：%v（期望只有 2）", names)
 	}
 }

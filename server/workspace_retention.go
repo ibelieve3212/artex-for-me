@@ -23,11 +23,16 @@ import (
 // 安全边界：
 //  1. 只动终态意图（done/blocked/exhausted/stopped）。open/running
 //     一个字节都不碰 —— 那是正在干活的工作区。
-//  2. 只删白名单目录，且只在它们能重新获取时：
-//     git 打包对象、裸仓库、源码副本、node_modules、镜像层、playwright 浏览器。
+//  2. 只删白名单目标，且只在它们能重新获取时：
+//     git 打包对象、裸仓库、源码副本、node_modules、镜像层、playwright 浏览器、
+//     下载来的压缩包、core dump，以及解包/构建摊开的过程目录（rootfs、extract、
+//     cft、patches、build、dist、work）。
+//     artifacts / releases 整棵保留 —— 那是证据，不是零件。
 //     cmd-output / screenshots / 报告 / 脚本 / 抓到的响应体一概不碰。
 //  3. 目录里在保留窗口内还有写入就整体跳过（可能 agent 又回来用了）。
 //  4. 保留小时数 = 0（默认值）时整个功能关闭。
+//  5. tasks/ 下「库里已经没有任务」的整片目录走单独一条清扫路径：上面的逻辑
+//     是 DB 驱动的，任务行没了就再没人认领这些目录（见 purgeOrphanTaskDirs）。
 //
 // 迭代目录本身永远不删，只清里面的缓存子目录 —— agent 引用过的路径依然有效。
 
@@ -94,11 +99,67 @@ var workspaceRepoNames = map[string]bool{
 // workspaceArchiveSuffixes 是「下载下来的、一条命令就能重新拿回来」的压缩包。
 // 宿主机的 gc-redownloadable.sh 一直清这一类（artifacts/ releases/ 下的除外），
 // Go 侧原先漏了 —— 补上之后两套实现的行为才一致，不用再靠宿主脚本兜底。
-var workspaceArchiveSuffixes = []string{".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".tbz2", ".zip"}
+//
+// .7z / .rar / .xz / .zst 是后来补的：攻防任务里下载的安装包、固件包、
+// 样本包大量用这几种格式，之前只认 .tar.* / .zip，等于漏了一整类。
+var workspaceArchiveSuffixes = []string{
+	".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".tbz2", ".tzst",
+	".zip", ".7z", ".rar", ".xz", ".zst",
+}
 
 // workspaceKeepDirs 下的压缩包可能是目标证据（下载到的样本、发布包），
 // 与宿主脚本的 artifacts/releases 例外保持一致，一律保留。
+// 注意这条保护对目录同样生效：artifacts/rootfs 这种同名目录也不动。
 var workspaceKeepDirs = map[string]bool{"artifacts": true, "releases": true}
+
+// workspaceScratchNames 是干活时摊开一地的「零件」目录：解包出来的 rootfs、
+// 拆开的安装包、补丁工作区、构建产物、临时目录。
+//
+// 它们不是产出（产出在 artifacts / releases），留着只是占盘，而且原包还在、
+// 一条命令就能重新解一遍。命中即整片删除，但走的是同一个静默期。
+var workspaceScratchNames = map[string]bool{
+	"rootfs":  true,
+	"extract": true,
+	"cft":     true,
+	"patches": true,
+	"build":   true,
+	"dist":    true,
+	"_build":  true,
+	"tmp":     true,
+	".tmp":    true,
+}
+
+// workspaceWorkNames 是 agent 的干活目录。它比纯缓存更接近产出 ——
+// 有人会把报告、脚本直接写在 work/ 里 —— 所以按源码副本的 24 小时窗口处理，
+// 不跟缓存一起 6 小时就抹掉。
+var workspaceWorkNames = map[string]bool{"work": true}
+
+// coreDumpMinBytes 是认 core dump 的体积下限。真正的崩溃转储是整个进程
+// 地址空间，动辄几百 MB；16 MB 以下更可能是某个工具的配置或样本，名字
+// 碰巧叫 core，不该按转储删掉。
+const coreDumpMinBytes = 16 << 20
+
+// isCoreDump 认三种写法：core、core.<pid>、<name>.core。
+// 只按文件名 + 体积判断，不看内容 —— 这里只做保守的启发式。
+func isCoreDump(name string, info fs.FileInfo) bool {
+	if info == nil || info.IsDir() || info.Size() < coreDumpMinBytes {
+		return false
+	}
+	lower := strings.ToLower(name)
+	if lower == "core" || strings.HasSuffix(lower, ".core") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(lower, "core.")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // isWorkspaceArchive 判断文件名是否是压缩包（大小写不敏感）。
 func isWorkspaceArchive(name string) bool {
@@ -314,6 +375,13 @@ func (m *Manager) startWorkspaceRetention() {
 			log.Printf("[workspace-retention] 已清理 %d 个外部缓存目录，释放 %.1f MB",
 				cn, float64(cfreed)/1048576)
 		}
+		// tasks/ 下库里已经没有任务的整片目录。DB 驱动的路径永远碰不到它们。
+		if on, ofreed, err := m.purgeOrphanTaskDirs(window); err != nil {
+			log.Printf("[workspace-retention] 清理孤儿任务目录失败: %v", err)
+		} else if on > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 个孤儿任务目录，释放 %.1f MB",
+				on, float64(ofreed)/1048576)
+		}
 	}
 	clean()
 	go func() {
@@ -418,11 +486,12 @@ func (m *Manager) purgeIdleWorkspaceCaches(window time.Duration) (int, int64, er
 // pruneWorkspaceDir 删一个意图目录下可再获取的缓存，返回释放的字节数。
 //
 // 迭代目录本身保留。cmd-output / screenshots 等产出目录不在白名单里，
-// 不会被碰到。
+// 不会被碰到；artifacts / releases 整棵跳过。
 func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, error) {
 	var (
 		freed    int64
 		delDirs  []string
+		delSlow  []string
 		delFiles []string
 	)
 
@@ -433,14 +502,25 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 			return nil // 单个条目读不到就跳过，不中断整轮
 		}
 		if !d.IsDir() {
-			// 压缩包：artifacts/ releases/ 下的是证据，保留。
-			if isWorkspaceArchive(d.Name()) && !pathHasDir(root, p, workspaceKeepDirs) {
+			// artifacts/ releases/ 里的是证据，压缩包和 core 都保留。
+			if pathHasDir(root, p, workspaceKeepDirs) {
+				return nil
+			}
+			if isWorkspaceArchive(d.Name()) {
+				delFiles = append(delFiles, p)
+				return nil
+			}
+			if info, ierr := d.Info(); ierr == nil && isCoreDump(d.Name(), info) {
 				delFiles = append(delFiles, p)
 			}
 			return nil
 		}
 		if p == root {
 			return nil
+		}
+		// 证据目录整棵保留：artifacts/rootfs 这种同名目录也不能删。
+		if pathHasDir(root, p, workspaceKeepDirs) {
+			return fs.SkipDir
 		}
 		name := d.Name()
 		base := filepath.Base(p)
@@ -459,12 +539,17 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 		case workspaceCacheNames[name] || strings.HasSuffix(name, "_layers"):
 			delDirs = append(delDirs, p)
 			return fs.SkipDir
+		case workspaceScratchNames[name]:
+			// 解包/构建摊开的过程目录
+			delDirs = append(delDirs, p)
+			return fs.SkipDir
+		case workspaceWorkNames[name]:
+			// 干活目录：比缓存更接近产出，走 24 小时窗口
+			delSlow = append(delSlow, p)
+			return fs.SkipDir
 		case workspaceRepoNames[name]:
 			// 源码副本：需要过更长的静默期
-			if !dirIdleSince(p, repoCutoff) {
-				return fs.SkipDir
-			}
-			delDirs = append(delDirs, p)
+			delSlow = append(delSlow, p)
 			return fs.SkipDir
 		}
 		return nil
@@ -473,22 +558,8 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 		return 0, err
 	}
 
-	for _, p := range delDirs {
-		// 目录在本次扫描前可能已被任务自己删掉
-		if _, err := os.Stat(p); err != nil {
-			continue
-		}
-		// 缓存类目标也要过静默期：刚写完还在用的不能动
-		if !dirIdleSince(p, cacheCutoff) {
-			continue
-		}
-		sz := pathSize(p)
-		if err := os.RemoveAll(p); err != nil {
-			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
-			continue
-		}
-		freed += sz
-	}
+	freed += removeIdleDirs(delDirs, cacheCutoff)
+	freed += removeIdleDirs(delSlow, repoCutoff)
 
 	for _, p := range delFiles {
 		info, err := os.Lstat(p)
@@ -507,6 +578,150 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 		freed += sz
 	}
 	return freed, nil
+}
+
+// removeIdleDirs 删掉一批已经过了静默期的目录，返回释放的字节数。
+func removeIdleDirs(paths []string, cutoff time.Time) int64 {
+	var freed int64
+	for _, p := range paths {
+		// 目录在本次扫描前可能已被任务自己删掉
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		// 缓存类目标也要过静默期：刚写完还在用的不能动
+		if !dirIdleSince(p, cutoff) {
+			continue
+		}
+		sz := pathSize(p)
+		if err := os.RemoveAll(p); err != nil {
+			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
+			continue
+		}
+		freed += sz
+	}
+	return freed
+}
+
+// orphanTaskDirs 找出 tasks/ 下「库里已经没有对应任务」的目录。
+//
+// 上面那条清理路径是 DB 驱动的：先查终态意图，再定位 tasks/<task.id>/i<intent.id>。
+// 任务行一旦没了（删任务时文件没删干净、库从备份恢复过、软删除行被硬删），
+// 这些目录就再也不会被任何人认领，成了盘上的死重量。这一条补的就是那个缺口。
+//
+// live 是库里 deleted_at IS NULL 的任务 ID 集合。只返回数字命名、且过了静默期
+// 的目录；非数字条目一律不碰 —— 宁可漏，也不误删一个还没登记进来的新任务。
+func orphanTaskDirs(tasksDir string, live map[string]bool, cutoff time.Time, running func(string) bool) []string {
+	entries, err := os.ReadDir(tasksDir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !isAllDigits(name) || live[name] {
+			continue
+		}
+		// 内存里正在跑的任务一定还在库里；这里只是防御 —— 万一查询赶上
+		// 一次读不到的中间态，也不能把正在干活的工作区删了。
+		if running != nil && running(name) {
+			continue
+		}
+		p := filepath.Join(tasksDir, name)
+		if !dirIdleSince(p, cutoff) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// stageForDelete 把目录原子改名到 .delete-staging 下，返回隔离后的路径。
+//
+// 先改名再删的理由和删任务时一样：RemoveAll 一个 4 GB 的目录要几十秒，
+// 中途崩了会留下半棵树。改名是同一文件系统内的瞬时操作，之后就算失败，
+// 残留也集中在一个明确标记的地方，不会被当成活任务目录。
+func stageForDelete(dataDir, dir string) (string, error) {
+	parent := filepath.Join(dataDir, ".delete-staging")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
+	}
+	staged, err := os.MkdirTemp(parent, "orphan-")
+	if err != nil {
+		return "", err
+	}
+	// MkdirTemp 建出来的目录占了名字，rename 的目标必须不存在，先摘掉。
+	if err := os.Remove(staged); err != nil {
+		return "", err
+	}
+	if err := os.Rename(dir, staged); err != nil {
+		return "", err
+	}
+	return staged, nil
+}
+
+// purgeOrphanTaskDirs 删掉库里已经没有任务的整片工作区。
+func (m *Manager) purgeOrphanTaskDirs(window time.Duration) (int, int64, error) {
+	if window <= 0 || m == nil || m.pg == nil || m.dir == "" {
+		return 0, 0, nil
+	}
+	rows, err := m.pg.Query(`SELECT id FROM tasks WHERE deleted_at IS NULL`)
+	if err != nil {
+		return 0, 0, err
+	}
+	live := make(map[string]bool, 256)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		live[strconv.FormatInt(id, 10)] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		// 查不全就一个都不删：把「读失败」当成「都过期了」是这套清理最忌讳的事。
+		return 0, 0, err
+	}
+
+	cutoff := time.Now().Add(-window)
+	dirs := orphanTaskDirs(filepath.Join(m.dir, "tasks"), live, cutoff, func(id string) bool {
+		_, ok := m.Task(id)
+		return ok
+	})
+	var (
+		n     int
+		freed int64
+	)
+	for _, dir := range dirs {
+		sz := pathSize(dir)
+		staged, err := stageForDelete(m.dir, dir)
+		if err != nil {
+			log.Printf("[workspace-retention] 隔离孤儿任务目录 %s 失败: %v", dir, err)
+			continue
+		}
+		if err := os.RemoveAll(staged); err != nil {
+			log.Printf("[workspace-retention] 删孤儿任务目录 %s 失败: %v", dir, err)
+			continue
+		}
+		n++
+		freed += sz
+		log.Printf("[workspace-retention] 孤儿任务目录 %s: 释放 %.1f MB", dir, float64(sz)/1048576)
+	}
+	return n, freed, nil
 }
 
 // dirIdleSince 判断目录里的**文件**在 cutoff 之后有没有被写过。
