@@ -1257,6 +1257,9 @@ ALTER TABLE intent_records ADD COLUMN IF NOT EXISTS missing BOOLEAN NOT NULL DEF
 -- search_text：生成记录时把摘要 + fact 摘要 + 文件路径拼一份可检索文本，
 -- 让 intent_recall 不必解压每个 json.gz 就能按关键词命中。
 ALTER TABLE intent_records ADD COLUMN IF NOT EXISTS search_text TEXT NOT NULL DEFAULT '';
+-- kind：这条记录描述的是谁。'intent' = 某个 worker 的意图工作区（intent_id = 意图 id）；
+-- 'task_root' = 任务根目录下 planner 自己摊开的工作区（intent_id 固定为 0）。
+ALTER TABLE intent_records ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'intent';
 CREATE INDEX IF NOT EXISTS idx_intent_records_missing ON intent_records(missing);
 -- 反证验证管线：finding_checks 是「验证(出生证)/复测(年检)」的统一表。
 -- 本期只开 kind='verify'（复测仍走 finding_retests，不迁移）。与 finding_retests

@@ -36,20 +36,28 @@ import (
 // 要删的、而且一条命令就能重建。这样一份记录通常只有几十 KB。
 
 const (
-	settingCleanupMode               = "tasks.cleanup_mode"
-	settingCleanupDelay              = "tasks.cleanup_delay_seconds"
-	settingRecordRetentionDays       = "tasks.record_retention_days"
-	defaultCleanupMode               = "record" // 默认只记录、不删除；观察够了再切 delete
-	defaultCleanupDelaySeconds       = 120
-	defaultRecordRetentionDays       = 30
-	cleanupModeRecord                = "record"
-	cleanupModeDelete                = "delete"
-	convergeBatchLimit               = 100
-	recordScriptMaxBytes       int64 = 2 << 20
-	recordTextFullMax          int64 = 512 << 10
-	recordTextHeadBytes              = 4 << 10
-	recordHashMaxBytes         int64 = 1 << 20
-	recordDetailLimit                = 2000
+	settingCleanupMode         = "tasks.cleanup_mode"
+	settingCleanupDelay        = "tasks.cleanup_delay_seconds"
+	settingRecordRetentionDays = "tasks.record_retention_days"
+	defaultCleanupMode         = "record" // 默认只记录、不删除；观察够了再切 delete
+	defaultCleanupDelaySeconds = 120
+	defaultRecordRetentionDays = 30
+	cleanupModeRecord          = "record"
+	cleanupModeDelete          = "delete"
+	convergeBatchLimit         = 100
+	// 任务根目录收敛更贵（要数整棵 planner 工作区），每轮少做一点。
+	convergeTaskRootBatch       = 20
+	recordScriptMaxBytes  int64 = 2 << 20
+	recordTextFullMax     int64 = 512 << 10
+	recordTextHeadBytes         = 4 << 10
+	recordHashMaxBytes    int64 = 1 << 20
+	recordDetailLimit           = 2000
+	// recordContentBudget 是一份记录里所有内嵌内容（脚本全文 + 文本全文）的总预算。
+	// 单文件各自有限额，但 2000 个 512 KB 的文本拼起来就是 1 GB —— 记录本身
+	// 会变成新的磁盘炸弹。超预算后只留清单，不再带内容。
+	recordContentBudget int64 = 8 << 20
+	recordKindIntent          = "intent"
+	recordKindTaskRoot        = "task_root"
 )
 
 // cleanupMode 返回 record / delete。非法值一律回落 record ——
@@ -162,6 +170,7 @@ type recordTotals struct {
 
 type intentRecordDoc struct {
 	Version       int             `json:"version"`
+	Kind          string          `json:"kind,omitempty"` // intent | task_root
 	TaskID        int64           `json:"task_id"`
 	IntentID      int64           `json:"intent_id"`
 	State         string          `json:"state"`
@@ -221,6 +230,7 @@ func isTextBytes(b []byte) bool {
 func (m *Manager) buildIntentRecord(cand convergeCandidate) (intentRecordDoc, error) {
 	doc := intentRecordDoc{
 		Version:       recordSchemaVersion,
+		Kind:          recordKindIntent,
 		TaskID:        cand.taskID,
 		IntentID:      cand.intentID,
 		State:         cand.state,
@@ -333,6 +343,10 @@ func collectRecordFiles(base, root string, doc *intentRecordDoc) {
 	if len(doc.Files) >= recordDetailLimit {
 		return
 	}
+	budget := recordContentBudget
+	for _, f := range doc.Files {
+		budget -= int64(len(f.Content))
+	}
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -346,6 +360,14 @@ func collectRecordFiles(base, root string, doc *intentRecordDoc) {
 		}
 		// 记录是要给别的程序和模型读的，路径统一用 /，不跟随宿主平台。
 		if f, ok := describeRecordFile(p, filepath.ToSlash(rel)); ok {
+			// 内容预算用完之后只留清单：清单是「有什么」，内容是「长什么样」，
+			// 预算不够时保清单。
+			if budget <= 0 {
+				f.Content = ""
+				f.Truncated = true
+			} else {
+				budget -= int64(len(f.Content))
+			}
 			doc.Files = append(doc.Files, f)
 		}
 		return nil
@@ -715,6 +737,210 @@ func (m *Manager) convergeOnce(ctx context.Context, maxRecords int) (records int
 	return records, skipped, freed, nil
 }
 
+// ── 任务根目录（planner 工作区）收敛 ───────────────────────────────────────
+//
+// 意图收敛只管 tasks/<task>/i<intent>。planner 自己在任务根目录摊开的东西
+// （osint 语料、源码审计目录之类）不在任何一条清理链路里：自动清理按意图
+// 定位，快速清理只扫意图目录。生产上这块攒了 2 GB 以上，只增不减。
+//
+// 前置条件三条，缺一不做：
+//   - 任务下至少有一个意图，且没有 open/running 的；
+//   - 每个意图都已经有记录行（含「工作区已不存在」那种）；
+//   - 这个任务还没有根目录记录行。
+//
+// 删除只针对「非意图目录」的直接子项。意图目录归上一段管，整片删任务根会把
+// 还没收敛的意图工作区一起带走。
+
+func isIntentDirName(name string) bool {
+	return len(name) > 1 && name[0] == 'i' && isAllDigits(name[1:])
+}
+
+func taskRootRecordPath(dataDir string, taskID int64) string {
+	return filepath.Join(recordRoot(dataDir), strconv.FormatInt(taskID, 10), "_task_root.json.gz")
+}
+
+// loadTaskRootCandidates 选出「意图全部收工且都已记录」的任务。
+func (m *Manager) loadTaskRootCandidates(ctx context.Context, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := m.pg.QueryContext(ctx, `
+		SELECT t.id
+		FROM tasks t
+		WHERE t.deleted_at IS NULL
+		  AND EXISTS (SELECT 1 FROM exploration_nodes n
+		              WHERE n.exploration_id = t.exploration_id AND n.kind = 'intent')
+		  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n
+		                  WHERE n.exploration_id = t.exploration_id AND n.kind = 'intent'
+		                    AND n.state IN ('open','running'))
+		  AND NOT EXISTS (SELECT 1 FROM exploration_nodes n
+		                  WHERE n.exploration_id = t.exploration_id AND n.kind = 'intent'
+		                    AND NOT EXISTS (SELECT 1 FROM intent_records r
+		                                    WHERE r.task_id = t.id AND r.intent_id = n.id))
+		  AND NOT EXISTS (SELECT 1 FROM intent_records r
+		                  WHERE r.task_id = t.id AND r.intent_id = 0)
+		ORDER BY t.id
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// plannerEntries 返回任务根目录下不属于意图的直接子项。
+func plannerEntries(taskDir string) ([]string, error) {
+	entries, err := os.ReadDir(taskDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if isIntentDirName(e.Name()) {
+			continue
+		}
+		out = append(out, filepath.Join(taskDir, e.Name()))
+	}
+	return out, nil
+}
+
+func (m *Manager) buildTaskRootRecord(taskID int64, taskDir string, entries []string) (intentRecordDoc, error) {
+	doc := intentRecordDoc{
+		Version:     recordSchemaVersion,
+		Kind:        recordKindTaskRoot,
+		TaskID:      taskID,
+		State:       "task_root",
+		Summary:     "任务根目录下的 planner 工作区",
+		CompletedAt: time.Now(),
+		GeneratedAt: time.Now(),
+	}
+	for _, p := range entries {
+		info, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		name := filepath.Base(p)
+		if !info.IsDir() {
+			doc.Totals.Files++
+			doc.Totals.Bytes += info.Size()
+			if f, ok := describeRecordFile(p, name); ok {
+				doc.Files = append(doc.Files, f)
+			}
+			continue
+		}
+		files := countFiles(p)
+		size := pathSize(p)
+		doc.Totals.Files += files
+		doc.Totals.Bytes += size
+		if cat := derivedCategory(name); cat != "" {
+			// 派生目录本来就要删，逐文件登记是噪音。
+			doc.Derived = append(doc.Derived, recordDerived{
+				Path: name, Category: cat, Size: size, Files: files,
+			})
+			doc.Totals.Derived += size
+			continue
+		}
+		collectRecordFiles(taskDir, p, &doc)
+	}
+	return doc, nil
+}
+
+// convergeTaskRootsOnce 记录并（按模式）删除已完成任务的 planner 工作区。
+func (m *Manager) convergeTaskRootsOnce(ctx context.Context, limit int) (records int, freed int64, err error) {
+	if m == nil || m.pg == nil || m.dir == "" {
+		return 0, 0, nil
+	}
+	mode := m.cleanupMode()
+	cands, loadErr := m.loadTaskRootCandidates(ctx, limit)
+	if loadErr != nil {
+		return 0, 0, loadErr
+	}
+	for _, taskID := range cands {
+		taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(taskID, 10))
+		if info, statErr := os.Stat(taskDir); statErr != nil || !info.IsDir() {
+			_ = m.pg.SaveIntentRecord(ctx, db.IntentRecord{
+				TaskID: taskID, IntentID: 0, Kind: recordKindTaskRoot,
+				State: "task_root", Missing: true, Error: "任务目录不存在，已跳过",
+			})
+			continue
+		}
+		entries, readErr := plannerEntries(taskDir)
+		if readErr != nil {
+			continue
+		}
+		if len(entries) == 0 {
+			// 只剩意图目录，没有 planner 摊开的东西。记一行断掉重试。
+			if saveErr := m.pg.SaveIntentRecord(ctx, db.IntentRecord{
+				TaskID: taskID, IntentID: 0, Kind: recordKindTaskRoot,
+				State: "task_root", Summary: "任务根目录没有 planner 工作区",
+			}); saveErr != nil {
+				return records, freed, saveErr
+			}
+			continue
+		}
+
+		doc, buildErr := m.buildTaskRootRecord(taskID, taskDir, entries)
+		path := taskRootRecordPath(m.dir, taskID)
+		row := db.IntentRecord{
+			TaskID: taskID, IntentID: 0, Kind: recordKindTaskRoot, State: "task_root",
+			Summary: doc.Summary, RecordPath: path,
+			FileCount: doc.Totals.Files, TotalBytes: doc.Totals.Bytes,
+		}
+		if buildErr != nil {
+			row.Error = buildErr.Error()
+			_ = m.pg.SaveIntentRecord(ctx, row)
+			continue
+		}
+		size, writeErr := writeIntentRecord(path, doc)
+		if writeErr != nil || size <= 0 {
+			row.Error = "记录写入失败"
+			if writeErr != nil {
+				row.Error += ": " + writeErr.Error()
+			}
+			// 记录没落盘就不删，和意图收敛同一条规矩。
+			_ = m.pg.SaveIntentRecord(ctx, row)
+			continue
+		}
+		records++
+		row.SearchText = recordSearchText(doc)
+
+		if mode == cleanupModeDelete {
+			var planned int64
+			for _, p := range entries {
+				planned += pathSize(p)
+			}
+			if workspaceHeldOpen(taskDir) {
+				row.Error = "仍有进程的工作目录在这里，本轮跳过删除"
+			} else {
+				ok := true
+				for _, p := range entries {
+					if rmErr := os.RemoveAll(p); rmErr != nil {
+						ok = false
+						row.Error = "部分删除失败: " + rmErr.Error()
+					}
+				}
+				if ok {
+					row.Deleted = true
+					row.FreedBytes = planned
+					freed += planned
+				}
+			}
+		}
+		if saveErr := m.pg.SaveIntentRecord(ctx, row); saveErr != nil {
+			log.Printf("[intent-converge] 任务工作区索引写入失败 task=%d: %v", taskID, saveErr)
+		}
+	}
+	return records, freed, nil
+}
+
 // startIntentConvergence 启动即跑一轮，之后随例行清理同一个节奏。
 func (m *Manager) startIntentConvergence() {
 	if m == nil || m.pg == nil || m.dir == "" {
@@ -731,6 +957,14 @@ func (m *Manager) startIntentConvergence() {
 		if n > 0 || skipped > 0 {
 			log.Printf("[intent-converge] 收敛 %d 个、跳过 %d 个空工作区，释放 %.1f MB（模式 %s）",
 				n, skipped, float64(freed)/1048576, m.cleanupMode())
+		}
+		// 意图全部收工的任务，根目录下的 planner 工作区也一并收敛。
+		tr, tfreed, terr := m.convergeTaskRootsOnce(ctx, convergeTaskRootBatch)
+		if terr != nil {
+			log.Printf("[intent-converge] 任务工作区收敛失败: %v", terr)
+		} else if tr > 0 {
+			log.Printf("[intent-converge] 任务工作区收敛 %d 个，释放 %.1f MB（模式 %s）",
+				tr, float64(tfreed)/1048576, m.cleanupMode())
 		}
 		m.pruneIntentRecords(ctx)
 	}

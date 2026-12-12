@@ -380,6 +380,8 @@ export interface IntentRecord {
   ID: number;
   TaskID: number;
   IntentID: number;
+  /** intent = 某个 worker 的意图工作区；task_root = 任务根目录下的 planner 工作区 */
+  Kind: string;
   State: string;
   Summary: string;
   RecordPath: string;

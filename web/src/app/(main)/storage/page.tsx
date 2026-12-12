@@ -618,7 +618,9 @@ export default function StoragePage() {
                 records.map((r) => (
                   <TableRow key={r.ID}>
                     <TableCell className="font-mono text-xs">#{r.TaskID}</TableCell>
-                    <TableCell className="font-mono text-xs">i{r.IntentID}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {r.Kind === "task_root" ? "任务工作区" : `i${r.IntentID}`}
+                    </TableCell>
                     <TableCell>
                       <Badge variant="secondary">{STATUS_LABELS[r.State] ?? r.State}</Badge>
                     </TableCell>

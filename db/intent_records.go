@@ -17,6 +17,7 @@ type IntentRecord struct {
 	ID          int64
 	TaskID      int64
 	IntentID    int64
+	Kind        string // intent | task_root
 	State       string
 	Summary     string
 	RecordPath  string
@@ -32,13 +33,13 @@ type IntentRecord struct {
 	CompletedAt *time.Time
 }
 
-const intentRecordCols = `id, task_id, intent_id, state, summary, record_path, file_count,
+const intentRecordCols = `id, task_id, intent_id, kind, state, summary, record_path, file_count,
 	total_bytes, freed_bytes, deleted, degraded, missing, search_text, error, created_at, completed_at`
 
 func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error) {
 	r := &IntentRecord{}
 	var completed sql.NullTime
-	err := row.Scan(&r.ID, &r.TaskID, &r.IntentID, &r.State, &r.Summary, &r.RecordPath,
+	err := row.Scan(&r.ID, &r.TaskID, &r.IntentID, &r.Kind, &r.State, &r.Summary, &r.RecordPath,
 		&r.FileCount, &r.TotalBytes, &r.FreedBytes, &r.Deleted, &r.Degraded, &r.Missing,
 		&r.SearchText, &r.Error, &r.CreatedAt, &completed)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -58,17 +59,18 @@ func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error
 // 收敛失败重试时更新 error，成功时补上路径与体积。
 func (d *DB) SaveIntentRecord(ctx context.Context, r IntentRecord) error {
 	_, err := d.ExecContext(ctx, `
-INSERT INTO intent_records(task_id,intent_id,state,summary,record_path,file_count,
+INSERT INTO intent_records(task_id,intent_id,kind,state,summary,record_path,file_count,
 	total_bytes,freed_bytes,deleted,degraded,missing,search_text,error,completed_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 ON CONFLICT (task_id,intent_id) DO UPDATE SET
+	kind=EXCLUDED.kind,
 	state=EXCLUDED.state, summary=EXCLUDED.summary, record_path=EXCLUDED.record_path,
 	file_count=EXCLUDED.file_count, total_bytes=EXCLUDED.total_bytes,
 	freed_bytes=EXCLUDED.freed_bytes, deleted=EXCLUDED.deleted,
 	degraded=EXCLUDED.degraded, missing=EXCLUDED.missing,
 	search_text=EXCLUDED.search_text, error=EXCLUDED.error,
 	completed_at=EXCLUDED.completed_at`,
-		r.TaskID, r.IntentID, r.State, r.Summary, r.RecordPath, r.FileCount,
+		r.TaskID, r.IntentID, r.Kind, r.State, r.Summary, r.RecordPath, r.FileCount,
 		r.TotalBytes, r.FreedBytes, r.Deleted, r.Degraded, r.Missing, r.SearchText,
 		r.Error, r.CompletedAt)
 	return err
