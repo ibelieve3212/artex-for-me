@@ -516,8 +516,66 @@ func TestCoreDumpPruned(t *testing.T) {
 	}
 }
 
-// TestOrphanTaskDirs：库里没有任务的目录才清；库里还有的、内存里在跑的、
-// 刚写过的、非数字命名的，一律不动。
+// TestScanWorkspaceDirMatchesPrune 钉住「预览」与「执行」同源：
+// 扫描清单里列的字节，必须等于真删之后释放的字节。页面上的可回收数字就是
+// 这份清单加起来的，两者一旦分叉，用户会看到「说好 3.2G 只删掉 800M」。
+func TestScanWorkspaceDirMatchesPrune(t *testing.T) {
+	root := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, root, old,
+		"repos/some-project/src/main.go",      // source（24h 窗口）
+		"clone/.git/objects/pack/pack-a.pack", // source（6h 窗口）
+		"node_modules/left-pad/index.js",      // cache
+		"work/build/out.bin",                  // scratch（24h 窗口）
+		"rootfs/etc/passwd",                   // scratch（6h 窗口）
+		"pkg/app.tar.gz",                      // archive
+		"cmd-output/scan.xml",                 // 产出：不计入、不删除
+		"artifacts/repos/keep.bin",            // 证据：不计入、不删除
+	)
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	repoCutoff := time.Now().Add(-24 * time.Hour)
+	sc := scanWorkspaceDir(root, cacheCutoff, repoCutoff)
+	byCat := sc.BytesByCategory()
+
+	var planned int64
+	for _, b := range byCat {
+		planned += b
+	}
+	if planned <= 0 {
+		t.Fatal("扫描没算出任何可回收内容")
+	}
+	if byCat[reclaimSource] <= 0 || byCat[reclaimCache] <= 0 ||
+		byCat[reclaimScratch] <= 0 || byCat[reclaimArchive] <= 0 {
+		t.Fatalf("类别覆盖不全: %+v", byCat)
+	}
+
+	freed, err := pruneWorkspaceDir(root, cacheCutoff, repoCutoff)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if freed != planned {
+		t.Fatalf("扫描清单 %d 字节，实际释放 %d 字节 —— 预览与执行分叉了", planned, freed)
+	}
+	for _, rel := range []string{"cmd-output/scan.xml", "artifacts/repos/keep.bin"} {
+		if !exists(filepath.Join(root, rel)) {
+			t.Errorf("产出/证据被误删: %s", rel)
+		}
+	}
+}
+
+// TestScanWorkspaceDirSkipsFreshContent：静默期内的内容既不进清单，也不会被删。
+func TestScanWorkspaceDirSkipsFreshContent(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, time.Hour, "repos/fresh/src/main.go", "node_modules/x/y.js")
+	sc := scanWorkspaceDir(root, time.Now().Add(-6*time.Hour), time.Now().Add(-24*time.Hour))
+	if len(sc.Items) != 0 {
+		t.Fatalf("1 小时前写过的东西不该进可回收清单: %+v", sc.Items)
+	}
+	if sc.Total <= 0 {
+		t.Fatal("总量应该照样统计出来")
+	}
+}
 func TestOrphanTaskDirs(t *testing.T) {
 	tasksDir := t.TempDir()
 	old := 48 * time.Hour

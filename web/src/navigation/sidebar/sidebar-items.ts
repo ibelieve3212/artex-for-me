@@ -8,6 +8,7 @@ import {
   ClipboardList,
   FolderOpen,
   FolderSync,
+  HardDrive,
   LayoutDashboard,
   type LucideIcon,
   MessageSquare,
@@ -111,6 +112,9 @@ export const sidebarItems: NavGroup[] = [
       { id: "asset-intercept", title: "资产拦截", url: "/system/intercept/assets", icon: Ban },
       { id: "approvals", title: "审批记录", url: "/system/intercept/approvals", icon: ClipboardList },
       { id: "logs", title: "日志", url: "/system/logs", icon: ScrollText },
+      // 空间清理：工作区回收的人工入口。判定与自动清理共用同一套白名单，
+      // 放在系统组里是因为它动的是磁盘，不是任务数据。
+      { id: "storage", title: "空间清理", url: "/storage", icon: HardDrive },
       { id: "settings", title: "系统配置", url: "/system/settings", icon: Settings2 },
     ],
   },

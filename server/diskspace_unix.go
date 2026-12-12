@@ -20,3 +20,17 @@ func diskFreeBytes(path string) (int64, error) {
 	}
 	return int64(st.Bavail) * bsize, nil
 }
+
+// diskUsage 返回 path 所在文件系统的 (可用字节, 总字节)。
+// 空间清理页要用「已用百分比」，比单看剩余空间直觉得多。
+func diskUsage(path string) (free, total int64, err error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return 0, 0, err
+	}
+	bsize := int64(st.Bsize)
+	if bsize <= 0 {
+		return 0, 0, nil
+	}
+	return int64(st.Bavail) * bsize, int64(st.Blocks) * bsize, nil
+}

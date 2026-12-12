@@ -310,9 +310,70 @@ export interface SystemResources {
   at: number;
 }
 
+// ---- 空间清理 ----
+// 类别键的真源在 Go（server/workspace_retention.go 的 reclaim* 常量），
+// 这里只声明形状，标签由后端随 overview 一起下发，避免两边各写一份中文。
+export type StorageCategory = "source" | "archive" | "cache" | "scratch" | "coredump";
+
+export interface StorageTaskRow {
+  task_id: string;
+  name: string;
+  status: string;
+  running: boolean;
+  total_bytes: number;
+  reclaimable: Record<string, number>;
+  reclaim_bytes: number;
+  last_write: string;
+}
+
+export interface StorageOverview {
+  scanned_at: string;
+  scanning: boolean;
+  free_bytes: number;
+  disk_bytes: number;
+  tasks_bytes: number;
+  window_hours: number;
+  repo_window_hours: number;
+  categories: string[];
+  labels: Record<string, string>;
+  tasks: StorageTaskRow[];
+  error?: string;
+}
+
+export interface StorageReclaimRequest {
+  task_ids: string[];
+  categories?: string[];
+  dry_run?: boolean;
+}
+
+export interface StorageReclaimTaskReport {
+  task_id: string;
+  freed: number;
+  items: number;
+  by_category: Record<string, number>;
+  paths?: string[];
+  skipped?: string;
+  error?: string;
+}
+
+export interface StorageReclaimReport {
+  dry_run: boolean;
+  freed: number;
+  items: number;
+  tasks: StorageReclaimTaskReport[];
+}
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+
+  // ---- 空间清理（工作区回收，见 server/storage.go）----
+  // 判定真源在 Go 侧：这一页只搬运 scanWorkspaceDir 的结果，
+  // 不在这里做任何本地估算，否则「显示可回收」和「实际删掉」会分叉。
+  storageOverview: (refresh = false) =>
+    get<StorageOverview>(`/storage/overview${refresh ? "?refresh=1" : ""}`),
+  storageReclaim: (body: StorageReclaimRequest) =>
+    post<StorageReclaimReport>("/storage/reclaim", body),
 
   // ---- 破甲（模型拒答处理） ----
   // 三层防线：词表改写 → 拒答嗅探+梯度重试 → 兜底模型。

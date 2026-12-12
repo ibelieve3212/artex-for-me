@@ -483,35 +483,147 @@ func (m *Manager) purgeIdleWorkspaceCaches(window time.Duration) (int, int64, er
 	return touched, freed, nil
 }
 
-// pruneWorkspaceDir 删一个意图目录下可再获取的缓存，返回释放的字节数。
+// ── 可回收清单 ────────────────────────────────────────────────────────────────
 //
-// 迭代目录本身保留。cmd-output / screenshots 等产出目录不在白名单里，
-// 不会被碰到；artifacts / releases 整棵跳过。
-func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, error) {
-	var (
-		freed    int64
-		delDirs  []string
-		delSlow  []string
-		delFiles []string
-	)
+// 自动清理和「空间清理」页共用同一套判定：先把一个目录扫成「可回收清单」，
+// 再由调用方决定是只统计（预览）还是真删。这样页面上看到的数字和实际会删的
+// 东西必然一致 —— 两套判定分叉是最容易出事故的地方。
 
-	// 先收集要删的目标。用 WalkDir 而不是递归 RemoveAll，
-	// 是为了在删父目录时不再走进去（外层已整片消失）。
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+// 可回收类别。页面上按这几个维度分组，reclaim 接口也用它做筛选键。
+const (
+	reclaimSource   = "source"   // 整份源码副本 / git 对象
+	reclaimArchive  = "archive"  // 下载来的压缩包
+	reclaimCache    = "cache"    // node_modules / 镜像层 / 浏览器
+	reclaimScratch  = "scratch"  // 解包、构建、干活目录
+	reclaimCoreDump = "coredump" // 崩溃转储
+)
+
+// reclaimCategoryLabels 是给人看的名字。
+var reclaimCategoryLabels = map[string]string{
+	reclaimSource:   "源码副本",
+	reclaimArchive:  "压缩包",
+	reclaimCache:    "构建缓存",
+	reclaimScratch:  "过程目录",
+	reclaimCoreDump: "core dump",
+}
+
+// reclaimCategoryOrder 固定顺序，页面每次刷新不会跳位置。
+var reclaimCategoryOrder = []string{
+	reclaimSource, reclaimCache, reclaimScratch, reclaimArchive, reclaimCoreDump,
+}
+
+// workspaceReclaimItem 是「一次可回收动作」的最小单位。
+type workspaceReclaimItem struct {
+	Path     string `json:"path"`
+	Category string `json:"category"`
+	Bytes    int64  `json:"bytes"`
+	File     bool   `json:"file"`
+}
+
+// workspaceScan 是一次目录扫描的结果：总量、最后写入时间、可回收清单。
+type workspaceScan struct {
+	Total     int64
+	LastWrite time.Time
+	Items     []workspaceReclaimItem
+}
+
+// BytesByCategory 把可回收清单汇总成 类别 → 字节。
+func (s workspaceScan) BytesByCategory() map[string]int64 {
+	out := make(map[string]int64, len(reclaimCategoryOrder))
+	for _, it := range s.Items {
+		out[it.Category] += it.Bytes
+	}
+	return out
+}
+
+// classifyWorkspaceDir 返回目录的可回收类别，以及它是否该走更长的静默期。
+//
+// slow 的判定沿用原来的口径：整份源码副本（repos/clones/mirrors）和干活目录
+// work/ 重新拿回来的代价高，等 24 小时；git 对象、node_modules、解包目录这类
+// 一条命令就能重建，6 小时就够。
+func classifyWorkspaceDir(name string, isGitPack bool) (category string, slow bool) {
+	switch {
+	case isGitPack, strings.HasSuffix(name, ".git"):
+		return reclaimSource, false
+	case workspaceRepoNames[name]:
+		return reclaimSource, true
+	case workspaceCacheNames[name], strings.HasSuffix(name, "_layers"):
+		return reclaimCache, false
+	case workspaceWorkNames[name]:
+		return reclaimScratch, true
+	case workspaceScratchNames[name]:
+		return reclaimScratch, false
+	}
+	return "", false
+}
+
+// dirIdleAndSize 一次遍历同时回答三件事：这棵子树在 cutoff 之后有没有写过、
+// 一共多少字节、最后写入时间。
+//
+// 拆成 dirIdleSince + pathSize 两次 walk 会把 IO 翻倍，而这三件事看的是同一批
+// stat。自动清理每 10 分钟跑一轮，这个差别在 24 GB 的盘上很实在。
+func dirIdleAndSize(root string, cutoff time.Time) (idle bool, size int64, last time.Time) {
+	idle = true
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		size += info.Size()
+		if info.ModTime().After(last) {
+			last = info.ModTime()
+		}
+		if info.ModTime().After(cutoff) {
+			idle = false
+		}
+		return nil
+	})
+	return idle, size, last
+}
+
+// scanWorkspaceDir 把一个目录扫成可回收清单。只读，不删任何东西。
+//
+// 判定与 pruneWorkspaceDir 历史行为逐条对齐：
+//   - artifacts / releases 整棵跳过（证据）；
+//   - 类别目录命中即整片计入，并跳过其子树（外层已整片算过）；
+//   - 类别目录要过静默期才算可回收，未过的不进清单（不是「以后再说」，是压根不列）；
+//   - 压缩包和 core dump 按文件自身的 mtime 判。
+func scanWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) workspaceScan {
+	var scan workspaceScan
+	if root == "" {
+		return scan
+	}
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // 单个条目读不到就跳过，不中断整轮
 		}
 		if !d.IsDir() {
-			// artifacts/ releases/ 里的是证据，压缩包和 core 都保留。
+			info, ierr := d.Info()
+			if ierr != nil {
+				return nil
+			}
+			scan.Total += info.Size()
+			if info.ModTime().After(scan.LastWrite) {
+				scan.LastWrite = info.ModTime()
+			}
 			if pathHasDir(root, p, workspaceKeepDirs) {
 				return nil
 			}
-			if isWorkspaceArchive(d.Name()) {
-				delFiles = append(delFiles, p)
+			if info.ModTime().After(cacheCutoff) {
 				return nil
 			}
-			if info, ierr := d.Info(); ierr == nil && isCoreDump(d.Name(), info) {
-				delFiles = append(delFiles, p)
+			switch {
+			case isWorkspaceArchive(d.Name()):
+				scan.Items = append(scan.Items, workspaceReclaimItem{
+					Path: p, Category: reclaimArchive, Bytes: info.Size(), File: true,
+				})
+			case isCoreDump(d.Name(), info):
+				scan.Items = append(scan.Items, workspaceReclaimItem{
+					Path: p, Category: reclaimCoreDump, Bytes: info.Size(), File: true,
+				})
 			}
 			return nil
 		}
@@ -524,82 +636,66 @@ func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, e
 		}
 		name := d.Name()
 		base := filepath.Base(p)
-
 		// git 打包对象：任意父目录名下都算（repos/vllm.git/objects/pack 这类）
 		isGitPack := base == "pack" && filepath.Base(filepath.Dir(p)) == "objects"
 
-		switch {
-		case isGitPack:
-			delDirs = append(delDirs, p)
-			return fs.SkipDir
-		case strings.HasSuffix(name, ".git"):
-			// 裸仓库整目录
-			delDirs = append(delDirs, p)
-			return fs.SkipDir
-		case workspaceCacheNames[name] || strings.HasSuffix(name, "_layers"):
-			delDirs = append(delDirs, p)
-			return fs.SkipDir
-		case workspaceScratchNames[name]:
-			// 解包/构建摊开的过程目录
-			delDirs = append(delDirs, p)
-			return fs.SkipDir
-		case workspaceWorkNames[name]:
-			// 干活目录：比缓存更接近产出，走 24 小时窗口
-			delSlow = append(delSlow, p)
-			return fs.SkipDir
-		case workspaceRepoNames[name]:
-			// 源码副本：需要过更长的静默期
-			delSlow = append(delSlow, p)
-			return fs.SkipDir
+		category, slow := classifyWorkspaceDir(name, isGitPack)
+		if category == "" {
+			return nil
 		}
-		return nil
+		cutoff := cacheCutoff
+		if slow {
+			cutoff = repoCutoff
+		}
+		idle, size, last := dirIdleAndSize(p, cutoff)
+		scan.Total += size
+		if last.After(scan.LastWrite) {
+			scan.LastWrite = last
+		}
+		if idle {
+			scan.Items = append(scan.Items, workspaceReclaimItem{
+				Path: p, Category: category, Bytes: size,
+			})
+		}
+		return fs.SkipDir
 	})
-	if err != nil {
-		return 0, err
-	}
+	return scan
+}
 
-	freed += removeIdleDirs(delDirs, cacheCutoff)
-	freed += removeIdleDirs(delSlow, repoCutoff)
-
-	for _, p := range delFiles {
-		info, err := os.Lstat(p)
-		if err != nil || info.IsDir() {
+// applyWorkspaceReclaim 执行一份可回收清单，返回释放的字节数。
+func applyWorkspaceReclaim(items []workspaceReclaimItem) (int64, error) {
+	var freed int64
+	for _, it := range items {
+		if it.File {
+			info, err := os.Lstat(it.Path)
+			if err != nil || info.IsDir() {
+				continue // 扫描到删除之间已被任务自己删掉
+			}
+			if err := os.Remove(it.Path); err != nil {
+				log.Printf("[workspace-retention] 删 %s 失败: %v", it.Path, err)
+				continue
+			}
+			freed += it.Bytes
 			continue
 		}
-		// 文件没有「子项」可判活跃，直接看自己的 mtime。
-		if info.ModTime().After(cacheCutoff) {
+		if _, err := os.Stat(it.Path); err != nil {
 			continue
 		}
-		sz := info.Size()
-		if err := os.Remove(p); err != nil {
-			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
+		if err := os.RemoveAll(it.Path); err != nil {
+			log.Printf("[workspace-retention] 删 %s 失败: %v", it.Path, err)
 			continue
 		}
-		freed += sz
+		freed += it.Bytes
 	}
 	return freed, nil
 }
 
-// removeIdleDirs 删掉一批已经过了静默期的目录，返回释放的字节数。
-func removeIdleDirs(paths []string, cutoff time.Time) int64 {
-	var freed int64
-	for _, p := range paths {
-		// 目录在本次扫描前可能已被任务自己删掉
-		if _, err := os.Stat(p); err != nil {
-			continue
-		}
-		// 缓存类目标也要过静默期：刚写完还在用的不能动
-		if !dirIdleSince(p, cutoff) {
-			continue
-		}
-		sz := pathSize(p)
-		if err := os.RemoveAll(p); err != nil {
-			log.Printf("[workspace-retention] 删 %s 失败: %v", p, err)
-			continue
-		}
-		freed += sz
-	}
-	return freed
+// pruneWorkspaceDir 删一个意图目录下可再获取的缓存，返回释放的字节数。
+//
+// 迭代目录本身保留。cmd-output / screenshots 等产出目录不在白名单里，
+// 不会被碰到；artifacts / releases 整棵跳过。
+func pruneWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) (int64, error) {
+	return applyWorkspaceReclaim(scanWorkspaceDir(root, cacheCutoff, repoCutoff).Items)
 }
 
 // orphanTaskDirs 找出 tasks/ 下「库里已经没有对应任务」的目录。

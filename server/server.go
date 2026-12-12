@@ -54,6 +54,9 @@ type Server struct {
 	// kb 是跨靶标知识库客户端（nil = 未配置/已关闭）。为 nil 时 /api/kb/* 与
 	// /api/cve/* 返回明确提示、agent 的 kb_* 工具降级为空，不会把一次运行搞挂。
 	kb *kb.Client
+	// storage 是「空间清理」页的扫描缓存（见 server/storage.go）。全量 walk
+	// 几十秒，结果在进程内缓存，页面打开时直接读。
+	storage storageScanState
 	// kbCuratorMu / kbCuratorFired 是「已验漏洞只派一次入库员」的去重集合。
 	// 权威副本在 settings.kb_curator_fired_findings（跨重启），这里只是进程内
 	// 缓存，免得每次派发都读一遍库。
@@ -777,6 +780,10 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
+	// 空间清理页：只读扫描 + 人工回收（见 server/storage.go）。
+	// 走默认 JWT 鉴权，不需要额外白名单。
+	mux.HandleFunc("GET /api/storage/overview", s.storageGetOverview)
+	mux.HandleFunc("POST /api/storage/reclaim", s.storageReclaim)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)

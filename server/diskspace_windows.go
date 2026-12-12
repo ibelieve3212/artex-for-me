@@ -15,3 +15,8 @@ import "errors"
 func diskFreeBytes(string) (int64, error) {
 	return 0, errors.New("磁盘剩余空间查询在 Windows 上未实现")
 }
+
+// diskUsage 同样只在 Linux 上提供；调用方必须容忍 (0,0) 并降级显示。
+func diskUsage(string) (free, total int64, err error) {
+	return 0, 0, errors.New("磁盘用量查询在 Windows 上未实现")
+}

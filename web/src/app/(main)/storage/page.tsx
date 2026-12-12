@@ -1,0 +1,474 @@
+"use client";
+
+// 空间清理页。
+//
+// 判定真源全在 Go（server/workspace_retention.go 的 scanWorkspaceDir）：这一页
+// 只负责把「谁占了盘、能回收多少、删了什么」摆出来。不做任何本地估算 ——
+// 页面上显示的可回收字节和点下去真删掉的东西必须是同一份清单。
+
+import * as React from "react";
+import { toast } from "sonner";
+import {
+  ArchiveIcon,
+  BoxesIcon,
+  FileWarningIcon,
+  HardDriveIcon,
+  Loader2Icon,
+  PackageIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  WrenchIcon,
+} from "lucide-react";
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Separator } from "@/components/ui/separator";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import { api } from "@/lib/api";
+import type { StorageOverview, StorageReclaimReport, StorageTaskRow } from "@/lib/api";
+
+const CATEGORY_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  source: PackageIcon,
+  cache: BoxesIcon,
+  scratch: WrenchIcon,
+  archive: ArchiveIcon,
+  coredump: FileWarningIcon,
+};
+
+function fmtBytes(n: number): string {
+  if (!n) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+function fmtTime(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString();
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  pending: "待开始",
+  running: "运行中",
+  done: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+};
+
+export default function StoragePage() {
+  const [ov, setOv] = React.useState<StorageOverview | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [selected, setSelected] = React.useState<Set<string>>(new Set());
+  const [categories, setCategories] = React.useState<Set<string>>(new Set());
+  const [confirmOpen, setConfirmOpen] = React.useState(false);
+  const [busy, setBusy] = React.useState(false);
+  const [report, setReport] = React.useState<StorageReclaimReport | null>(null);
+
+  const load = React.useCallback(
+    async (refresh: boolean) => {
+      try {
+        const next = await api.storageOverview(refresh);
+        setOv(next);
+      } catch (e) {
+        toast.error(e instanceof Error ? e.message : "扫描失败");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [],
+  );
+
+  React.useEffect(() => {
+    void load(false);
+  }, [load]);
+
+  // 扫描是后台跑的：还在扫的时候隔两秒问一次，扫完停下。
+  React.useEffect(() => {
+    if (!ov?.scanning) return;
+    const t = window.setTimeout(() => void load(false), 2000);
+    return () => window.clearTimeout(t);
+  }, [ov?.scanning, load]);
+
+  const rows = React.useMemo<StorageTaskRow[]>(() => ov?.tasks ?? [], [ov]);
+  const labels = ov?.labels ?? {};
+
+  const selectedRows = React.useMemo(
+    () => rows.filter((r) => selected.has(r.task_id)),
+    [rows, selected],
+  );
+  const selectedBytes = selectedRows.reduce((sum, r) => sum + r.reclaim_bytes, 0);
+
+  const toggle = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllIdle = () => {
+    const idle = rows.filter((r) => !r.running && r.reclaim_bytes > 0);
+    if (idle.every((r) => selected.has(r.task_id)) && idle.length > 0) {
+      setSelected(new Set());
+    } else {
+      setSelected(new Set(idle.map((r) => r.task_id)));
+    }
+  };
+
+  const runReclaim = async (dryRun: boolean) => {
+    if (selectedRows.length === 0) return;
+    setBusy(true);
+    try {
+      const body = {
+        task_ids: selectedRows.map((r) => r.task_id),
+        categories: Array.from(categories),
+        dry_run: dryRun,
+      };
+      const res = await api.storageReclaim(body);
+      setReport(res);
+      if (dryRun) {
+        toast.success(`预览：可释放 ${fmtBytes(res.freed)}（未删除任何文件）`);
+      } else {
+        toast.success(`已释放 ${fmtBytes(res.freed)}`);
+        setSelected(new Set());
+        void load(true);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "清理失败");
+    } finally {
+      setBusy(false);
+      setConfirmOpen(false);
+    }
+  };
+
+  const diskPercent =
+    ov && ov.disk_bytes > 0
+      ? Math.min(100, Math.round(((ov.disk_bytes - ov.free_bytes) / ov.disk_bytes) * 100))
+      : 0;
+  const lowDisk = ov && ov.free_bytes > 0 && ov.free_bytes < 3 * 1024 * 1024 * 1024;
+
+  return (
+    <div className="flex h-full flex-col gap-4 overflow-y-auto p-4">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2 text-lg font-semibold">
+            <HardDriveIcon className="size-5" />
+            空间清理
+          </h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            只删「一条命令就能重建」的东西：源码副本、构建缓存、解包目录、下载的压缩包、core dump。
+            产出目录（artifacts / releases、cmd-output、screenshots）与数据库记录一律不动。
+          </p>
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={loading || busy || ov?.scanning}
+          onClick={() => void load(true)}
+        >
+          {ov?.scanning ? (
+            <Loader2Icon className="mr-1 size-4 animate-spin" />
+          ) : (
+            <RefreshCwIcon className="mr-1 size-4" />
+          )}
+          {ov?.scanning ? "扫描中" : "重新扫描"}
+        </Button>
+      </div>
+
+      {/* 磁盘概况 */}
+      <Card>
+        <CardContent className="flex flex-col gap-3 pt-6">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <span className="font-medium">
+              磁盘已用 {diskPercent}%
+              <span className="ml-2 font-normal text-muted-foreground">
+                {fmtBytes((ov?.disk_bytes ?? 0) - (ov?.free_bytes ?? 0))} / {fmtBytes(ov?.disk_bytes ?? 0)}
+                ，可用 {fmtBytes(ov?.free_bytes ?? 0)}
+              </span>
+            </span>
+            <span className="text-muted-foreground">
+              任务工作区 {fmtBytes(ov?.tasks_bytes ?? 0)}，其中可回收{" "}
+              <span className="font-medium text-foreground">
+                {fmtBytes(rows.reduce((s, r) => s + r.reclaim_bytes, 0))}
+              </span>
+            </span>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+            <div
+              className={lowDisk ? "h-full bg-destructive" : "h-full bg-primary"}
+              style={{ width: `${diskPercent}%` }}
+            />
+          </div>
+          <div className="text-xs text-muted-foreground">
+            回收窗口：缓存类 {ov?.window_hours ?? 0} 小时静默，源码副本与 work/ 目录{" "}
+            {ov?.repo_window_hours ?? 0} 小时静默。
+            {ov?.scanned_at ? ` 上次扫描 ${fmtTime(ov.scanned_at)}。` : ""}
+            {ov?.error ? ` 扫描告警：${ov.error}` : ""}
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* 类别筛选 */}
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-sm text-muted-foreground">只清理：</span>
+        {(ov?.categories ?? []).map((c) => {
+          const Icon = CATEGORY_ICONS[c] ?? PackageIcon;
+          const on = categories.has(c);
+          return (
+            <button
+              key={c}
+              type="button"
+              onClick={() => {
+                setCategories((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(c)) next.delete(c);
+                  else next.add(c);
+                  return next;
+                });
+              }}
+              className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors ${
+                on ? "border-primary bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted"
+              }`}
+            >
+              <Icon className="size-3.5" />
+              {labels[c] ?? c}
+            </button>
+          );
+        })}
+        <span className="text-xs text-muted-foreground">
+          {categories.size === 0 ? "（不选 = 全部类别）" : ""}
+        </span>
+      </div>
+
+      {/* 任务表 */}
+      <Card className="flex-1">
+        <CardHeader className="flex flex-row items-center justify-between gap-2 pb-3">
+          <CardTitle className="text-sm">
+            任务工作区（{rows.length} 个，按占用降序）
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" onClick={toggleAllIdle}>
+              选择可清理的已结束任务
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy || selectedRows.length === 0}
+              onClick={() => void runReclaim(true)}
+            >
+              预览
+            </Button>
+            <Button
+              size="sm"
+              disabled={busy || selectedRows.length === 0}
+              onClick={() => setConfirmOpen(true)}
+            >
+              <Trash2Icon className="mr-1 size-4" />
+              清理所选（{fmtBytes(selectedBytes)}）
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-10" />
+                <TableHead className="w-16">任务</TableHead>
+                <TableHead>名称</TableHead>
+                <TableHead className="w-24">状态</TableHead>
+                <TableHead className="w-28 text-right">占用</TableHead>
+                <TableHead className="w-28 text-right">可回收</TableHead>
+                <TableHead>分类</TableHead>
+                <TableHead className="w-40">最后写入</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {loading && rows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={8} className="py-10 text-center text-sm text-muted-foreground">
+                    <Loader2Icon className="mr-2 inline size-4 animate-spin" />
+                    正在扫描工作区…
+                  </TableCell>
+                </TableRow>
+              ) : rows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={8} className="py-10 text-center text-sm text-muted-foreground">
+                    没有任务工作区
+                  </TableCell>
+                </TableRow>
+              ) : (
+                rows.map((r) => {
+                  const disabled = r.running || r.reclaim_bytes <= 0;
+                  return (
+                    <TableRow key={r.task_id} className={disabled ? "opacity-60" : undefined}>
+                      <TableCell>
+                        <Checkbox
+                          checked={selected.has(r.task_id)}
+                          disabled={disabled}
+                          onCheckedChange={() => toggle(r.task_id)}
+                        />
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">#{r.task_id}</TableCell>
+                      <TableCell className="max-w-[22rem] truncate" title={r.name}>
+                        {r.name || "—"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={r.running ? "default" : "secondary"}>
+                          {r.running ? "运行中" : (STATUS_LABELS[r.status] ?? (r.status || "—"))}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs">
+                        {fmtBytes(r.total_bytes)}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-xs">
+                        {r.reclaim_bytes > 0 ? (
+                          <span className="text-primary">{fmtBytes(r.reclaim_bytes)}</span>
+                        ) : (
+                          <span className="text-muted-foreground">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap gap-1">
+                          {(ov?.categories ?? [])
+                            .filter((c) => (r.reclaimable?.[c] ?? 0) > 0)
+                            .map((c) => {
+                              const Icon = CATEGORY_ICONS[c] ?? PackageIcon;
+                              return (
+                                <span
+                                  key={c}
+                                  className="flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                                  title={`${labels[c] ?? c}：${fmtBytes(r.reclaimable[c])}`}
+                                >
+                                  <Icon className="size-3" />
+                                  {labels[c] ?? c} {fmtBytes(r.reclaimable[c])}
+                                </span>
+                              );
+                            })}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {fmtTime(r.last_write)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      {/* 报告 */}
+      {report ? (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-sm">
+              {report.dry_run ? "预览报告" : "清理报告"} · 合计释放 {fmtBytes(report.freed)} ·{" "}
+              {report.items} 项
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            {report.tasks.length === 0 ? (
+              <p className="text-sm text-muted-foreground">没有需要处理的任务。</p>
+            ) : (
+              report.tasks.map((t) => (
+                <div key={t.task_id} className="rounded-md border p-3 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-medium">任务 #{t.task_id}</span>
+                    <span className="font-mono text-xs">
+                      {fmtBytes(t.freed)} · {t.items} 项
+                    </span>
+                  </div>
+                  {t.skipped ? (
+                    <p className="mt-1 text-xs text-muted-foreground">跳过：{t.skipped}</p>
+                  ) : null}
+                  {Object.keys(t.by_category ?? {}).length > 0 ? (
+                    <div className="mt-2 flex flex-wrap gap-2">
+                      {Object.entries(t.by_category).map(([c, b]) => (
+                        <span key={c} className="rounded bg-muted px-1.5 py-0.5 text-xs">
+                          {labels[c] ?? c} {fmtBytes(b)}
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  {t.paths && t.paths.length > 0 ? (
+                    <>
+                      <Separator className="my-2" />
+                      <details>
+                        <summary className="cursor-pointer text-xs text-muted-foreground">
+                          删除路径（前 {t.paths.length} 条）
+                        </summary>
+                        <ul className="mt-1 space-y-0.5">
+                          {t.paths.map((p) => (
+                            <li key={p} className="break-all font-mono text-[11px] text-muted-foreground">
+                              {p}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    </>
+                  ) : null}
+                </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
+
+      <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认清理 {selectedRows.length} 个任务的工作区？</AlertDialogTitle>
+            <AlertDialogDescription>
+              预计释放 <span className="font-medium text-foreground">{fmtBytes(selectedBytes)}</span>
+              。这一步不可撤销：源码副本、构建缓存、解包目录、下载的压缩包会被真实删除。
+              产出目录（artifacts / releases、cmd-output、screenshots）和数据库里的任务、漏洞、
+              会话记录都不会动。
+              {categories.size > 0 ? ` 本次只清理：${Array.from(categories).map((c) => labels[c] ?? c).join("、")}。` : ""}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={busy}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={busy}
+              onClick={(e) => {
+                e.preventDefault();
+                void runReclaim(false);
+              }}
+            >
+              {busy ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
+              确认清理
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}
