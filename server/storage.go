@@ -20,12 +20,17 @@ import (
 //
 // 判定逻辑一行都没有重写：扫描用的是 workspace_retention.go 里那套
 // scanWorkspaceDir —— 和自动清理同一个 walker、同一份白名单、同一个静默期。
-// 页面上看到的「可回收 3.2 GB」和点下去真删掉的东西必然对得上，这一点比
-// 多省几百 MB 重要得多。
+// 页面上看到的「可回收 3.2 GB」和点下去真删掉的东西必然对得上。
 //
-// 与自动清理的唯一差别是触发者和粒度：
-//   - 自动清理自己按意图（intent）走 DB，只碰终态意图；
-//   - 这一页按任务（task）走，人工指定，所以必须挡住正在跑的任务。
+// 两个关键口径，和自动清理严格对齐：
+//
+//  1. 只清**已结束意图**（done/blocked/exhausted/stopped）的目录。
+//     任务根目录（planner 的工作区）和 open/running 意图一律不碰 —— 那是
+//     正在被写的地方。所以「任务在跑」不等于「它的工作区不能动」：一个跑了
+//     三天、结束了几十个意图的任务，照样有大量可回收内容。
+//  2. running 的判定看数据库里的意图状态，不看内存里有没有 Task。
+//     Manager.tasks 在启动时把**所有**任务都装了进去（LoadExisting），
+//     拿它当「在跑」会让每个任务都显示运行中 —— 这是这里踩过的坑。
 
 const (
 	// storageScanInterval 是扫描结果的新鲜期。全量 walk 24 GB 要几十秒，
@@ -39,14 +44,16 @@ const (
 
 // storageTaskRow 是页面表格的一行。
 type storageTaskRow struct {
-	TaskID       string           `json:"task_id"`
-	Name         string           `json:"name"`
-	Status       string           `json:"status"`
-	Running      bool             `json:"running"`
-	TotalBytes   int64            `json:"total_bytes"`
-	Reclaimable  map[string]int64 `json:"reclaimable"`
-	ReclaimBytes int64            `json:"reclaim_bytes"`
-	LastWrite    time.Time        `json:"last_write"`
+	TaskID        string           `json:"task_id"`
+	Name          string           `json:"name"`
+	Status        string           `json:"status"`
+	Running       bool             `json:"running"`        // 有 open/running 意图
+	ActiveIntents int              `json:"active_intents"` // 正在跑的意图数
+	DoneIntents   int              `json:"done_intents"`   // 已结束、可回收的意图数
+	TotalBytes    int64            `json:"total_bytes"`
+	Reclaimable   map[string]int64 `json:"reclaimable"`
+	ReclaimBytes  int64            `json:"reclaim_bytes"`
+	LastWrite     time.Time        `json:"last_write"`
 }
 
 // storageOverview 是 GET /api/storage/overview 的响应。
@@ -133,6 +140,110 @@ func (s *Server) storageTriggerScan() {
 	}()
 }
 
+// storageWindow 返回本轮用的两个静默期。ignoreIdle 时都归零 ——
+// 只对已结束意图生效，所以「忽略静默期」不会碰到正在写的东西。
+func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours int, cacheCutoff, repoCutoff time.Time) {
+	hours = s.m.workspaceCacheHours()
+	if hours <= 0 {
+		// 自动清理关掉时这一页仍然要能看能清 —— 人工触发是显式动作，
+		// 用默认窗口即可，不该因为自动清理关闭就整页失效。
+		hours = defaultWorkspaceCacheHours
+	}
+	repoHours = hours
+	if repoHours < workspaceRepoMinHours {
+		repoHours = workspaceRepoMinHours
+	}
+	if ignoreIdle {
+		now := time.Now()
+		return hours, repoHours, now, now
+	}
+	now := time.Now()
+	return hours, repoHours,
+		now.Add(-time.Duration(hours) * time.Hour),
+		now.Add(-time.Duration(repoHours) * time.Hour)
+}
+
+// storageIntentSets 读出每个任务的「已结束意图」与「在跑意图」。
+//
+// 已结束意图是这一页唯一允许动的范围；在跑意图只用来算 running 标记，
+// 以及告诉用户「这个任务在跑，但它有 N 个已结束的意图可以清」。
+func (s *Server) storageIntentSets() (terminal map[int64]map[string]bool, active map[int64]int, err error) {
+	terminal = map[int64]map[string]bool{}
+	active = map[int64]int{}
+
+	rows, err := s.m.pg.Query(`
+		SELECT t.id, n.id
+		FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.deleted_at IS NULL AND n.kind='intent'
+		  AND n.state IN ('done','blocked','exhausted','stopped')`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for rows.Next() {
+		var taskID, intentID int64
+		if err := rows.Scan(&taskID, &intentID); err != nil {
+			continue
+		}
+		set := terminal[taskID]
+		if set == nil {
+			set = map[string]bool{}
+			terminal[taskID] = set
+		}
+		set["i"+strconv.FormatInt(intentID, 10)] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		// 查不全就一个都不允许清：把「读失败」当成「都能回收」会删错东西。
+		return nil, nil, err
+	}
+
+	actRows, err := s.m.pg.Query(`
+		SELECT t.id, count(*)
+		FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.deleted_at IS NULL AND n.kind='intent' AND n.state IN ('open','running')
+		GROUP BY t.id`)
+	if err != nil {
+		return nil, nil, err
+	}
+	for actRows.Next() {
+		var taskID int64
+		var n int
+		if err := actRows.Scan(&taskID, &n); err != nil {
+			continue
+		}
+		active[taskID] = n
+	}
+	actRows.Close()
+	if err := actRows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return terminal, active, nil
+}
+
+// filterTerminalItems 只保留落在已结束意图目录下的可回收项。
+//
+// 任务根目录（planner 的工作区）与 open/running 意图一律剔除 —— 自动清理从来
+// 不碰它们，这一页也不能碰。路径形如 tasks/<task>/i<intent>/...，取第一段比对。
+func filterTerminalItems(root string, items []workspaceReclaimItem, terminal map[string]bool) []workspaceReclaimItem {
+	if len(terminal) == 0 {
+		return nil
+	}
+	out := make([]workspaceReclaimItem, 0, len(items))
+	for _, it := range items {
+		rel, err := filepath.Rel(root, it.Path)
+		if err != nil {
+			continue
+		}
+		first := strings.Split(rel, string(os.PathSeparator))[0]
+		if terminal[first] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // scanStorage 是全量扫描本体：枚举任务 → 逐个目录出可回收清单。
 func (s *Server) scanStorage() (storageOverview, error) {
 	ov := storageOverview{
@@ -147,25 +258,18 @@ func (s *Server) scanStorage() (storageOverview, error) {
 	if free, total, err := diskUsage(s.m.dir); err == nil {
 		ov.FreeBytes, ov.DiskBytes = free, total
 	}
-
-	// 自动清理关掉时（hours = 0）这一页仍然要能看能清 —— 人工触发是显式动作，
-	// 用默认窗口即可，不该因为自动清理关闭就整页失效。
-	hours := s.m.workspaceCacheHours()
-	if hours <= 0 {
-		hours = defaultWorkspaceCacheHours
-	}
-	repoHours := hours
-	if repoHours < workspaceRepoMinHours {
-		repoHours = workspaceRepoMinHours
-	}
-	ov.WindowHours, ov.RepoWindowHours = hours, repoHours
-	now := time.Now()
-	cacheCutoff := now.Add(-time.Duration(hours) * time.Hour)
-	repoCutoff := now.Add(-time.Duration(repoHours) * time.Hour)
-
 	if s.m.pg == nil {
 		return ov, errStorageNoDB
 	}
+
+	hours, repoHours, cacheCutoff, repoCutoff := s.storageWindow(false)
+	ov.WindowHours, ov.RepoWindowHours = hours, repoHours
+
+	terminal, active, err := s.storageIntentSets()
+	if err != nil {
+		return ov, err
+	}
+
 	rows, err := s.m.pg.Query(`
 		SELECT id, COALESCE(NULLIF(name,''), NULLIF(goal,''), ''), status
 		FROM tasks WHERE deleted_at IS NULL ORDER BY id`)
@@ -184,26 +288,29 @@ func (s *Server) scanStorage() (storageOverview, error) {
 			continue
 		}
 		taskID := strconv.FormatInt(id, 10)
+		term := terminal[id]
 		row := storageTaskRow{
-			TaskID: taskID,
-			Name:   name,
-			Status: status,
+			TaskID:        taskID,
+			Name:          name,
+			Status:        status,
+			ActiveIntents: active[id],
+			DoneIntents:   len(term),
+			Running:       active[id] > 0,
 			Reclaimable: map[string]int64{
 				reclaimSource: 0, reclaimArchive: 0, reclaimCache: 0,
 				reclaimScratch: 0, reclaimCoreDump: 0,
 			},
 		}
-		if _, running := s.m.Task(taskID); running {
-			row.Running = true
-		}
 		dir := filepath.Join(s.m.dir, "tasks", taskID)
 		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			// 整个任务目录扫一遍拿到总占用与最后写入（页面要展示），
+			// 但可回收只取已结束意图那一部分 —— 见 filterTerminalItems。
 			sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
 			row.TotalBytes = sc.Total
 			row.LastWrite = sc.LastWrite
-			for cat, bytes := range sc.BytesByCategory() {
-				row.Reclaimable[cat] = bytes
-				row.ReclaimBytes += bytes
+			for _, it := range filterTerminalItems(dir, sc.Items, term) {
+				row.Reclaimable[it.Category] += it.Bytes
+				row.ReclaimBytes += it.Bytes
 			}
 		}
 		ov.TasksBytes += row.TotalBytes
@@ -225,7 +332,10 @@ func (s *Server) scanStorage() (storageOverview, error) {
 type storageReclaimRequest struct {
 	TaskIDs    []string `json:"task_ids"`
 	Categories []string `json:"categories"`
-	DryRun     bool     `json:"dry_run"`
+	// IgnoreIdle 忽略静默期：已结束意图里刚写完不久的东西也一并清掉。
+	// 只作用于已结束意图（不会再有人写），所以不会踩到正在跑的工作区。
+	IgnoreIdle bool `json:"ignore_idle"`
+	DryRun     bool `json:"dry_run"`
 }
 
 type storageReclaimTaskReport struct {
@@ -245,10 +355,11 @@ type storageReclaimReport struct {
 	Tasks  []storageReclaimTaskReport `json:"tasks"`
 }
 
-// storageReclaim 按任务删掉可回收内容，返回逐任务的释放报告。
+// storageReclaim 按任务删掉已结束意图里的可回收内容，返回逐任务报告。
 //
-// 正在跑的任务一律拒绝 —— 前端会置灰，但这里必须再挡一次：页面上的勾选状态
-// 是客户端说了算的，删掉正在跑的祖先目录会直接把一次任务做废。
+// 安全边界不靠「任务是不是在跑」这种粗判断，而是靠范围本身：只有
+// i<intent> 且该意图已结束才在清单里。因此一个正在跑的任务也可以清理 ——
+// 它跑了几十个意图，绝大部分早就结束了，它们的工作区不会再被写。
 func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 	var body storageReclaimRequest
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -273,17 +384,12 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 		want[c] = true
 	}
 
-	hours := s.m.workspaceCacheHours()
-	if hours <= 0 {
-		hours = defaultWorkspaceCacheHours
+	_, _, cacheCutoff, repoCutoff := s.storageWindow(body.IgnoreIdle)
+	terminal, _, err := s.storageIntentSets()
+	if err != nil {
+		writeErr(w, 500, "读取意图状态失败: "+err.Error())
+		return
 	}
-	repoHours := hours
-	if repoHours < workspaceRepoMinHours {
-		repoHours = workspaceRepoMinHours
-	}
-	now := time.Now()
-	cacheCutoff := now.Add(-time.Duration(hours) * time.Hour)
-	repoCutoff := now.Add(-time.Duration(repoHours) * time.Hour)
 
 	report := storageReclaimReport{DryRun: body.DryRun, Tasks: []storageReclaimTaskReport{}}
 	for _, taskID := range body.TaskIDs {
@@ -298,13 +404,15 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 			report.Tasks = append(report.Tasks, entry)
 			continue
 		}
-		if _, running := s.m.Task(taskID); running {
-			entry.Skipped = "任务正在运行"
+		id, _ := strconv.ParseInt(taskID, 10, 64)
+		term := terminal[id]
+		if len(term) == 0 {
+			entry.Skipped = "没有已结束的意图（正在跑的意图一律不动）"
 			report.Tasks = append(report.Tasks, entry)
 			continue
 		}
 		dir := filepath.Join(s.m.dir, "tasks", taskID)
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
 			entry.Skipped = "工作区不存在"
 			report.Tasks = append(report.Tasks, entry)
 			continue
@@ -312,7 +420,7 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 
 		sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
 		var items []workspaceReclaimItem
-		for _, it := range sc.Items {
+		for _, it := range filterTerminalItems(dir, sc.Items, term) {
 			if len(want) > 0 && !want[it.Category] {
 				continue
 			}
@@ -324,21 +432,19 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		var freed int64
-		if body.DryRun {
-			for _, it := range items {
-				entry.ByCategory[it.Category] += it.Bytes
-				freed += it.Bytes
-			}
-		} else {
-			freed, _ = applyWorkspaceReclaim(items)
-			// 报告按实际删除结果重新算：apply 会因为个别条目失败而少释放。
-			entry.ByCategory = map[string]int64{}
-			for _, it := range items {
-				entry.ByCategory[it.Category] += it.Bytes
-			}
+		var planned int64
+		for _, it := range items {
+			entry.ByCategory[it.Category] += it.Bytes
+			planned += it.Bytes
 		}
-		entry.Freed = freed
+		if body.DryRun {
+			entry.Freed = planned
+		} else {
+			freed, _ := applyWorkspaceReclaim(items)
+			entry.Freed = freed
+			log.Printf("[storage] 人工清理任务 #%s：%d 项，释放 %.1f MB（ignore_idle=%v）",
+				taskID, len(items), float64(freed)/1048576, body.IgnoreIdle)
+		}
 		entry.Items = len(items)
 		for _, it := range items {
 			if len(entry.Paths) >= storageReclaimPathLimit {
@@ -346,14 +452,9 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 			}
 			entry.Paths = append(entry.Paths, it.Path)
 		}
-		report.Freed += freed
+		report.Freed += entry.Freed
 		report.Items += len(items)
 		report.Tasks = append(report.Tasks, entry)
-
-		if !body.DryRun {
-			log.Printf("[storage] 人工清理任务 #%s：%d 项，释放 %.1f MB（窗口 %dh / %dh）",
-				taskID, len(items), float64(freed)/1048576, hours, repoHours)
-		}
 	}
 
 	if !body.DryRun {

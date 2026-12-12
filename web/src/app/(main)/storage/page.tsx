@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import {
   Table,
   TableBody,
@@ -87,6 +88,7 @@ export default function StoragePage() {
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [categories, setCategories] = React.useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = React.useState(false);
+  const [ignoreIdle, setIgnoreIdle] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [report, setReport] = React.useState<StorageReclaimReport | null>(null);
 
@@ -134,8 +136,9 @@ export default function StoragePage() {
   };
 
   const toggleAllIdle = () => {
-    const idle = rows.filter((r) => !r.running && r.reclaim_bytes > 0);
-    if (idle.every((r) => selected.has(r.task_id)) && idle.length > 0) {
+    // 「在跑」不再是排除条件：一个跑了三天的任务，绝大多数意图早就结束了。
+    const idle = rows.filter((r) => r.reclaim_bytes > 0);
+    if (idle.length > 0 && idle.every((r) => selected.has(r.task_id))) {
       setSelected(new Set());
     } else {
       setSelected(new Set(idle.map((r) => r.task_id)));
@@ -149,6 +152,7 @@ export default function StoragePage() {
       const body = {
         task_ids: selectedRows.map((r) => r.task_id),
         categories: Array.from(categories),
+        ignore_idle: ignoreIdle,
         dry_run: dryRun,
       };
       const res = await api.storageReclaim(body);
@@ -183,7 +187,8 @@ export default function StoragePage() {
             空间清理
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            只删「一条命令就能重建」的东西：源码副本、构建缓存、解包目录、下载的压缩包、core dump。
+            清理范围是「已结束意图」的目录：源码副本、构建缓存、解包目录、下载的压缩包、core dump。
+            正在跑的任务也能清 —— 它已经结束的那些意图不会再被写。任务根目录、运行中意图、
             产出目录（artifacts / releases、cmd-output、screenshots）与数据库记录一律不动。
           </p>
         </div>
@@ -273,9 +278,13 @@ export default function StoragePage() {
           <CardTitle className="text-sm">
             任务工作区（{rows.length} 个，按占用降序）
           </CardTitle>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="mr-1 flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={ignoreIdle} onCheckedChange={setIgnoreIdle} />
+              忽略静默期
+            </label>
             <Button variant="outline" size="sm" onClick={toggleAllIdle}>
-              选择可清理的已结束任务
+              全选有可回收内容的任务
             </Button>
             <Button
               variant="outline"
@@ -325,7 +334,7 @@ export default function StoragePage() {
                 </TableRow>
               ) : (
                 rows.map((r) => {
-                  const disabled = r.running || r.reclaim_bytes <= 0;
+                  const disabled = r.reclaim_bytes <= 0;
                   return (
                     <TableRow key={r.task_id} className={disabled ? "opacity-60" : undefined}>
                       <TableCell>
@@ -340,9 +349,15 @@ export default function StoragePage() {
                         {r.name || "—"}
                       </TableCell>
                       <TableCell>
-                        <Badge variant={r.running ? "default" : "secondary"}>
-                          {r.running ? "运行中" : (STATUS_LABELS[r.status] ?? (r.status || "—"))}
-                        </Badge>
+                        <div className="flex flex-col gap-1">
+                          <Badge variant={r.running ? "default" : "secondary"}>
+                            {r.running ? "运行中" : (STATUS_LABELS[r.status] ?? (r.status || "—"))}
+                          </Badge>
+                          <span className="text-[11px] text-muted-foreground">
+                            {r.done_intents} 已结束
+                            {r.active_intents > 0 ? ` / ${r.active_intents} 在跑` : ""}
+                          </span>
+                        </div>
                       </TableCell>
                       <TableCell className="text-right font-mono text-xs">
                         {fmtBytes(r.total_bytes)}
@@ -448,10 +463,11 @@ export default function StoragePage() {
             <AlertDialogTitle>确认清理 {selectedRows.length} 个任务的工作区？</AlertDialogTitle>
             <AlertDialogDescription>
               预计释放 <span className="font-medium text-foreground">{fmtBytes(selectedBytes)}</span>
-              。这一步不可撤销：源码副本、构建缓存、解包目录、下载的压缩包会被真实删除。
-              产出目录（artifacts / releases、cmd-output、screenshots）和数据库里的任务、漏洞、
-              会话记录都不会动。
+              。这一步不可撤销：已结束意图下的源码副本、构建缓存、解包目录、下载的压缩包会被真实删除。
+              任务根目录、正在运行的意图、产出目录（artifacts / releases、cmd-output、screenshots）
+              和数据库里的任务、漏洞、会话记录都不会动。
               {categories.size > 0 ? ` 本次只清理：${Array.from(categories).map((c) => labels[c] ?? c).join("、")}。` : ""}
+              {ignoreIdle ? " 已开启忽略静默期：刚写完不久的缓存也会被清掉。" : ""}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

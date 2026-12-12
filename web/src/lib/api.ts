@@ -319,7 +319,11 @@ export interface StorageTaskRow {
   task_id: string;
   name: string;
   status: string;
+  // running 看的是数据库里的意图状态（有 open/running 意图），
+  // 不是「内存里装着这个 Task」—— 后者对所有任务都成立。
   running: boolean;
+  active_intents: number;
+  done_intents: number;
   total_bytes: number;
   reclaimable: Record<string, number>;
   reclaim_bytes: number;
