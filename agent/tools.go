@@ -1022,9 +1022,13 @@ func compactFact(n *db.Node) map[string]any {
 	return m
 }
 
-// intentRecall 跨任务检索历史意图记录：以前谁试过什么、结论、脚本落在哪。
-func (t *ToolSet) intentRecall() actool.CoreTool {
-	return t.readExpTool("intent_recall",
+// IntentRecallTool 构造跨任务检索历史意图记录的工具。
+//
+// 做成独立构造函数而不是 ToolSet 方法：记录是全局索引，跟「当前在哪个任务、
+// 有没有探索图」无关。挂在 ToolSet 上只有任务内 agent 能用，而对话页的 agent
+// 恰恰最需要复用别人干过的活。由 server 侧经 ToolAugment 注入，所有 agent 都能拿到。
+func IntentRecallTool(search func(context.Context, string, int) ([]db.IntentRecord, error)) actool.CoreTool {
+	return readTool("intent_recall",
 		"跨任务检索【历史意图记录】：以前某个 worker 试过什么、结论是什么、文件和脚本落在哪。按接口路径/域名/参数名/结论关键词命中。返回摘要、状态、文件数和记录文件路径（json.gz，可直接 Read）。用它复用别人干过的活，别重复劳动。",
 		obj(map[string]any{
 			"query": str("关键词：接口路径、域名、参数名、脚本名或结论关键词"),
@@ -1040,7 +1044,10 @@ func (t *ToolSet) intentRecall() actool.CoreTool {
 			if q == "" {
 				return actool.Errorf("query 必填"), nil
 			}
-			hits, err := t.ts.SearchIntentRecords(ctx, q, a.Limit)
+			if search == nil {
+				return actool.Errorf("意图记录索引未启用（数据库未就绪）"), nil
+			}
+			hits, err := search(ctx, q, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -2294,7 +2301,7 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 // PlannerTools is the read + intent-generation + goal-judgement tool set.
 func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(), t.intentRecall(),
+		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),

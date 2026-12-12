@@ -24,11 +24,18 @@ import (
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
 	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+		// 意图记录是全局索引，和「在哪个任务、有没有探索图」无关，所以先放进
+		// extra：即使这个 agent 在 agent_visibility 里没有配置行（对话页的临时
+		// agent 就是），它也能检索到别人干过的活。
+		extra := []actool.CoreTool{
+			agent.IntentRecallTool(func(ctx context.Context, query string, limit int) ([]db.IntentRecord, error) {
+				return pg.SearchIntentRecords(ctx, query, 0, limit)
+			}),
+		}
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
-			return nil, agent.DeferredInfo{}, nil
+			return extra, agent.DeferredInfo{}, nil
 		}
-		var extra []actool.CoreTool
 
 		// --- skills: load visible skills into reg (used for the Skill meta-tool
 		// and to know which MCP servers are skill-gated). ---
