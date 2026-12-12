@@ -784,6 +784,8 @@ func (s *Server) Handler() http.Handler {
 	// 走默认 JWT 鉴权，不需要额外白名单。
 	mux.HandleFunc("GET /api/storage/overview", s.storageGetOverview)
 	mux.HandleFunc("POST /api/storage/reclaim", s.storageReclaim)
+	// 手动快速清理：盘快满时的一条直达路径，只清已结束意图的派生目录。
+	mux.HandleFunc("POST /api/storage/quick-clean", s.storageQuickClean)
 	// 自动清理的两个参数（窗口 / 紧急阈值）。改完即时生效，无需重启。
 	mux.HandleFunc("POST /api/storage/settings", s.storageSaveSettings)
 	mux.HandleFunc("GET /api/logs", s.getLogs)

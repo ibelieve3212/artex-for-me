@@ -390,6 +390,111 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// storageQuickCleanRequest 是 POST /api/storage/quick-clean 的请求体。
+//
+// 这是「盘快满了，先给我腾出来」的那条路：不等任务级选择、不等例行窗口，
+// 直接对**已结束意图**里的派生目录下手。保留 cmd-output / screenshots /
+// artifacts / releases —— 那些是证据，派生目录才是能重建的东西。
+type storageQuickCleanRequest struct {
+	DryRun      bool `json:"dry_run"`
+	IdleMinutes int  `json:"idle_minutes"`
+}
+
+type storageQuickCleanReport struct {
+	DryRun  bool     `json:"dry_run"`
+	Freed   int64    `json:"freed"`
+	Dirs    int      `json:"dirs"`
+	Busy    int      `json:"busy"`    // 窗口内有写入，跳过
+	Paths   []string `json:"paths"`   // 抽查，最多 storageReclaimPathLimit 条
+	Minutes int      `json:"minutes"` // 本次用的静默期
+}
+
+// derivedWorkspaceDir 判断目录名是否属于「派生目录」——能重建、可删。
+// 与自动清理共用同一份名字表，避免两套判定分叉。
+func derivedWorkspaceDir(name string) bool {
+	return workspaceRepoNames[name] || workspaceScratchNames[name] ||
+		workspaceCacheNames[name] || strings.HasSuffix(name, "_layers")
+}
+
+// storageQuickClean 对已结束意图做一次手动瘦身。
+func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
+	var body storageQuickCleanRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err := dec.Decode(&body); err != nil {
+		writeErr(w, 400, "请求体解析失败: "+err.Error())
+		return
+	}
+	minutes := body.IdleMinutes
+	if minutes <= 0 {
+		minutes = 10
+	}
+	if minutes > 24*60 {
+		minutes = 24 * 60
+	}
+
+	terminal, _, err := s.storageIntentSets()
+	if err != nil {
+		writeErr(w, 500, "读取意图状态失败: "+err.Error())
+		return
+	}
+	cutoff := time.Now().Add(-time.Duration(minutes) * time.Minute)
+	report := storageQuickCleanReport{DryRun: body.DryRun, Paths: []string{}, Minutes: minutes}
+
+	for taskID, intents := range terminal {
+		for intentDir := range intents {
+			root := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), intentDir)
+			if info, statErr := os.Stat(root); statErr != nil || !info.IsDir() {
+				continue
+			}
+			// 只看意图目录下三层：clones/<repo>、extract/<name>、work/ 这些都在这一层内。
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil || !d.IsDir() {
+					return nil
+				}
+				if p == root {
+					return nil
+				}
+				rel, relErr := filepath.Rel(root, p)
+				if relErr != nil {
+					return nil
+				}
+				if strings.Count(rel, string(os.PathSeparator)) > 2 {
+					return filepath.SkipDir
+				}
+				if !derivedWorkspaceDir(d.Name()) {
+					return nil
+				}
+				if !dirIdleSince(p, cutoff) {
+					report.Busy++
+					return filepath.SkipDir
+				}
+				sz := pathSize(p)
+				if !body.DryRun {
+					if err := os.RemoveAll(p); err != nil {
+						log.Printf("[storage] 快速清理 %s 失败: %v", p, err)
+						return filepath.SkipDir
+					}
+				}
+				report.Dirs++
+				report.Freed += sz
+				if len(report.Paths) < storageReclaimPathLimit {
+					report.Paths = append(report.Paths, p)
+				}
+				return filepath.SkipDir
+			})
+		}
+	}
+
+	if !body.DryRun {
+		log.Printf("[storage] 快速清理：%d 个目录，释放 %.1f MB，跳过 %d 个忙碌目录（静默期 %d 分钟）",
+			report.Dirs, float64(report.Freed)/1048576, report.Busy, minutes)
+		s.storage.mu.Lock()
+		s.storage.at = time.Time{}
+		s.storage.mu.Unlock()
+	}
+	writeJSON(w, 200, report)
+}
+
 // storageReclaimRequest 是 POST /api/storage/reclaim 的请求体。
 type storageReclaimRequest struct {
 	TaskIDs    []string `json:"task_ids"`

@@ -46,7 +46,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { StorageOverview, StorageReclaimReport, StorageTaskRow } from "@/lib/api";
+import type {
+  StorageOverview,
+  StorageQuickCleanReport,
+  StorageReclaimReport,
+  StorageTaskRow,
+} from "@/lib/api";
 
 const CATEGORY_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
   source: PackageIcon,
@@ -94,6 +99,10 @@ export default function StoragePage() {
   const [cacheHours, setCacheHours] = React.useState<string>("6");
   const [minFreeMB, setMinFreeMB] = React.useState<string>("3000");
   const [savingSettings, setSavingSettings] = React.useState(false);
+  // 手动快速清理：不选任务、不等倒计时，直接清已结束意图里的派生目录。
+  const [quickOpen, setQuickOpen] = React.useState(false);
+  const [quickBusy, setQuickBusy] = React.useState(false);
+  const [quickReport, setQuickReport] = React.useState<StorageQuickCleanReport | null>(null);
   const [busy, setBusy] = React.useState(false);
   const [report, setReport] = React.useState<StorageReclaimReport | null>(null);
 
@@ -180,6 +189,25 @@ export default function StoragePage() {
     }
   };
 
+  const runQuickClean = async (dryRun: boolean) => {
+    setQuickBusy(true);
+    try {
+      const res = await api.storageQuickClean({ dry_run: dryRun, idle_minutes: 10 });
+      setQuickReport(res);
+      if (dryRun) {
+        toast.success(`预览：可释放 ${fmtBytes(res.freed)}（${res.dirs} 个目录，未删除）`);
+      } else {
+        toast.success(`已释放 ${fmtBytes(res.freed)}，跳过了 ${res.busy} 个刚写入的目录`);
+        setQuickOpen(false);
+        void load(true);
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "清理失败");
+    } finally {
+      setQuickBusy(false);
+    }
+  };
+
   const runReclaim = async (dryRun: boolean) => {
     if (selectedRows.length === 0) return;
     setBusy(true);
@@ -227,19 +255,30 @@ export default function StoragePage() {
             产出目录（artifacts / releases、cmd-output、screenshots）与数据库记录一律不动。
           </p>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={loading || busy || ov?.scanning}
-          onClick={() => void load(true)}
-        >
-          {ov?.scanning ? (
-            <Loader2Icon className="mr-1 size-4 animate-spin" />
-          ) : (
-            <RefreshCwIcon className="mr-1 size-4" />
-          )}
-          {ov?.scanning ? "扫描中" : "重新扫描"}
-        </Button>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            size="sm"
+            variant="destructive"
+            disabled={loading || busy || quickBusy || ov?.scanning}
+            onClick={() => setQuickOpen(true)}
+          >
+            <Trash2Icon className="mr-1 size-4" />
+            快速清理
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={loading || busy || ov?.scanning}
+            onClick={() => void load(true)}
+          >
+            {ov?.scanning ? (
+              <Loader2Icon className="mr-1 size-4 animate-spin" />
+            ) : (
+              <RefreshCwIcon className="mr-1 size-4" />
+            )}
+            {ov?.scanning ? "扫描中" : "重新扫描"}
+          </Button>
+        </div>
       </div>
 
       {/* 磁盘概况 */}
@@ -557,6 +596,57 @@ export default function StoragePage() {
               }}
             >
               {busy ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
+              确认清理
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={quickOpen} onOpenChange={setQuickOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>快速清理已结束意图的派生目录？</AlertDialogTitle>
+            <AlertDialogDescription>
+              不按任务挑、不等倒计时：把所有<span className="font-medium text-foreground">已结束意图</span>
+              里的源码副本、解包目录、构建产物、临时目录删掉。保留 cmd-output、screenshots、
+              artifacts、releases，正在运行的意图一个字节不碰；10 分钟内有写入的目录自动跳过。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {quickReport ? (
+            <div className="rounded-md border p-3 text-sm">
+              <div className="font-medium">
+                {quickReport.dry_run ? "预览" : "已执行"}：{quickReport.dirs} 个目录，{" "}
+                {fmtBytes(quickReport.freed)}，跳过 {quickReport.busy} 个忙碌目录
+              </div>
+              {quickReport.paths && quickReport.paths.length > 0 ? (
+                <details className="mt-2">
+                  <summary className="cursor-pointer text-xs text-muted-foreground">
+                    目录（前 {quickReport.paths.length} 条）
+                  </summary>
+                  <ul className="mt-1 max-h-48 space-y-0.5 overflow-y-auto">
+                    {quickReport.paths.map((p) => (
+                      <li key={p} className="break-all font-mono text-[11px] text-muted-foreground">
+                        {p}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
+            </div>
+          ) : null}
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={quickBusy}>取消</AlertDialogCancel>
+            <Button variant="outline" size="sm" disabled={quickBusy} onClick={() => void runQuickClean(true)}>
+              先预览
+            </Button>
+            <AlertDialogAction
+              disabled={quickBusy}
+              onClick={(e) => {
+                e.preventDefault();
+                void runQuickClean(false);
+              }}
+            >
+              {quickBusy ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}
               确认清理
             </AlertDialogAction>
           </AlertDialogFooter>

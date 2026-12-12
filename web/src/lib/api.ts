@@ -371,6 +371,16 @@ export interface StorageReclaimReport {
   tasks: StorageReclaimTaskReport[];
 }
 
+// 手动快速清理的报告：它不按任务分组，只关心「删了哪些目录、腾了多少」。
+export interface StorageQuickCleanReport {
+  dry_run: boolean;
+  freed: number;
+  dirs: number;
+  busy: number;
+  paths?: string[];
+  minutes: number;
+}
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
@@ -386,6 +396,10 @@ export const api = {
   // 0 有特殊语义：cache_hours=0 关闭自动清理，min_free_mb=0 关闭紧急模式。
   storageSaveSettings: (body: { cache_hours?: number; min_free_mb?: number }) =>
     post<{ cache_hours: number; min_free_mb: number }>("/storage/settings", body),
+  // 手动快速清理：只清已结束意图的派生目录（源码副本/解包/构建/临时），
+  // 保留 cmd-output、screenshots、artifacts、releases。
+  storageQuickClean: (body: { dry_run?: boolean; idle_minutes?: number }) =>
+    post<StorageQuickCleanReport>("/storage/quick-clean", body),
 
   // ---- 破甲（模型拒答处理） ----
   // 三层防线：词表改写 → 拒答嗅探+梯度重试 → 兜底模型。
