@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -33,9 +34,10 @@ import (
 //     拿它当「在跑」会让每个任务都显示运行中 —— 这是这里踩过的坑。
 
 const (
-	// storageScanInterval 是扫描结果的新鲜期。全量 walk 24 GB 要几十秒，
-	// 不能每次打开页面都跑一遍。
-	storageScanInterval = 5 * time.Minute
+	// storageScanInterval 是扫描结果的新鲜期。全量 walk 26 GB 要几分钟，
+	// 页面开着的时候不能每 5 分钟就把整棵树重走一遍 —— 那会和正在跑的任务
+	// 抢 IO。15 分钟够用，急的时候页面上有「重新扫描」。
+	storageScanInterval = 15 * time.Minute
 
 	// storageReclaimPathLimit 是报告里每任务最多列多少条路径。
 	// 只用于「我到底删了什么」的抽查，不追求完整。
@@ -129,9 +131,24 @@ func (s *Server) storageTriggerScan() {
 	s.storage.mu.Unlock()
 
 	go func() {
+		// 扫描里任何一处 panic 都不能让 scanning 永远停在 true：这个标志一旦
+		// 卡住，页面就永远是「扫描中」，而且没有别的重试入口。
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[storage] 扫描 panic: %v", r)
+				s.storage.mu.Lock()
+				s.storage.scanning = false
+				ov := s.storage.overview
+				ov.Scanning = false
+				ov.Error = fmt.Sprintf("扫描中断: %v", r)
+				s.storage.overview = ov
+				s.storage.mu.Unlock()
+			}
+		}()
+
 		next, err := s.scanStorage()
+
 		s.storage.mu.Lock()
-		defer s.storage.mu.Unlock()
 		s.storage.scanning = false
 		next.Scanning = false
 		if err != nil {
@@ -142,10 +159,12 @@ func (s *Server) storageTriggerScan() {
 			} else {
 				s.storage.overview.Error = err.Error()
 			}
+			s.storage.mu.Unlock()
 			return
 		}
 		s.storage.overview = next
 		s.storage.at = time.Now()
+		s.storage.mu.Unlock()
 	}()
 }
 
@@ -253,10 +272,49 @@ func filterTerminalItems(root string, items []workspaceReclaimItem, terminal map
 	return out
 }
 
-// scanStorage 是全量扫描本体：枚举任务 → 逐个目录出可回收清单。
+// storageWalkWorkers 是遍历任务目录的并发度。单个 walk 的瓶颈是 stat 调用，
+// 4 路足够吃满 4 核，再多只会和正在跑的任务抢 IO。
+const storageWalkWorkers = 4
+
+// sortStorageTasks 按占用降序，占用相同按 ID 升序，保证页面顺序稳定。
+func sortStorageTasks(ov storageOverview) storageOverview {
+	sort.Slice(ov.Tasks, func(i, j int) bool {
+		if ov.Tasks[i].TotalBytes != ov.Tasks[j].TotalBytes {
+			return ov.Tasks[i].TotalBytes > ov.Tasks[j].TotalBytes
+		}
+		return ov.Tasks[i].TaskID < ov.Tasks[j].TaskID
+	})
+	return ov
+}
+
+// publishStorageScan 把当前进度写进缓存，页面下一次 poll 就能读到。
+//
+// Tasks 必须拷贝：调用方随后还会 append，同一个底层数组会被并发读。
+// ScannedAt 为零时沿用上一次的真实扫描时间 —— 进度中的快照不该把
+// 「上次扫描」清成零值。
+func (s *Server) publishStorageScan(ov storageOverview) {
+	ov.Scanning = true
+	ov.Tasks = append([]storageTaskRow(nil), ov.Tasks...)
+	s.storage.mu.Lock()
+	if ov.ScannedAt.IsZero() {
+		ov.ScannedAt = s.storage.overview.ScannedAt
+	}
+	s.storage.overview = ov
+	s.storage.mu.Unlock()
+}
+
+// scanStorage 是全量扫描本体，分两段发布结果：
+//
+//  1. 磁盘占用、设置、意图集合都是常数级开销，先发布一次。页面一打开就有
+//     真实的磁盘百分比和参数，不用等 walk 走完。
+//  2. 任务目录逐个走完就发布一次，数字一直往里填。
+//
+// 之前是「全部走完才赋值」：26 GB 在 4 核机器上要十几分钟，那段时间页面
+// 整个是 0 B / 0 个任务 / 0 小时，看起来就像卡死。
 func (s *Server) scanStorage() (storageOverview, error) {
+	started := time.Now()
+
 	ov := storageOverview{
-		ScannedAt:  time.Now(),
 		Categories: reclaimCategoryOrder,
 		Labels:     reclaimCategoryLabels,
 		Tasks:      []storageTaskRow{},
@@ -284,62 +342,97 @@ func (s *Server) scanStorage() (storageOverview, error) {
 		return ov, err
 	}
 
+	// 第一段：磁盘与参数先落地。
+	s.publishStorageScan(ov)
+
+	type taskSeed struct {
+		id     int64
+		name   string
+		status string
+	}
+	var seeds []taskSeed
 	rows, err := s.m.pg.Query(`
 		SELECT id, COALESCE(NULLIF(name,''), NULLIF(goal,''), ''), status
 		FROM tasks WHERE deleted_at IS NULL ORDER BY id`)
 	if err != nil {
 		return ov, err
 	}
-	defer rows.Close()
-
 	for rows.Next() {
-		var (
-			id     int64
-			name   string
-			status string
-		)
-		if err := rows.Scan(&id, &name, &status); err != nil {
+		var sd taskSeed
+		if err := rows.Scan(&sd.id, &sd.name, &sd.status); err != nil {
 			continue
 		}
-		taskID := strconv.FormatInt(id, 10)
-		term := terminal[id]
-		row := storageTaskRow{
-			TaskID:        taskID,
-			Name:          name,
-			Status:        status,
-			ActiveIntents: active[id],
-			DoneIntents:   len(term),
-			Running:       active[id] > 0,
-			Reclaimable: map[string]int64{
-				reclaimSource: 0, reclaimArchive: 0, reclaimCache: 0,
-				reclaimScratch: 0, reclaimCoreDump: 0,
-			},
-		}
-		dir := filepath.Join(s.m.dir, "tasks", taskID)
-		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-			// 整个任务目录扫一遍拿到总占用与最后写入（页面要展示），
-			// 但可回收只取已结束意图那一部分 —— 见 filterTerminalItems。
-			sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
-			row.TotalBytes = sc.Total
-			row.LastWrite = sc.LastWrite
-			for _, it := range filterTerminalItems(dir, sc.Items, term) {
-				row.Reclaimable[it.Category] += it.Bytes
-				row.ReclaimBytes += it.Bytes
-			}
-		}
-		ov.TasksBytes += row.TotalBytes
-		ov.Tasks = append(ov.Tasks, row)
+		seeds = append(seeds, sd)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return ov, err
 	}
-	sort.Slice(ov.Tasks, func(i, j int) bool {
-		if ov.Tasks[i].TotalBytes != ov.Tasks[j].TotalBytes {
-			return ov.Tasks[i].TotalBytes > ov.Tasks[j].TotalBytes
-		}
-		return ov.Tasks[i].TaskID < ov.Tasks[j].TaskID
-	})
+
+	log.Printf("[storage] 开始扫描 %d 个任务目录", len(seeds))
+
+	results := make(chan storageTaskRow, len(seeds))
+	sem := make(chan struct{}, storageWalkWorkers)
+	var wg sync.WaitGroup
+	for _, sd := range seeds {
+		wg.Add(1)
+		go func(sd taskSeed) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			taskID := strconv.FormatInt(sd.id, 10)
+			term := terminal[sd.id]
+			row := storageTaskRow{
+				TaskID:        taskID,
+				Name:          sd.name,
+				Status:        sd.status,
+				ActiveIntents: active[sd.id],
+				DoneIntents:   len(term),
+				Running:       active[sd.id] > 0,
+				Reclaimable: map[string]int64{
+					reclaimSource: 0, reclaimArchive: 0, reclaimCache: 0,
+					reclaimScratch: 0, reclaimCoreDump: 0,
+				},
+			}
+			dir := filepath.Join(s.m.dir, "tasks", taskID)
+			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+				// 整个任务目录扫一遍拿到总占用与最后写入（页面要展示），
+				// 但可回收只取已结束意图那一部分 —— 见 filterTerminalItems。
+				sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
+				row.TotalBytes = sc.Total
+				row.LastWrite = sc.LastWrite
+				for _, it := range filterTerminalItems(dir, sc.Items, term) {
+					row.Reclaimable[it.Category] += it.Bytes
+					row.ReclaimBytes += it.Bytes
+				}
+			}
+			results <- row
+		}(sd)
+	}
+	go func() { wg.Wait(); close(results) }()
+
+	for row := range results {
+		ov.Tasks = append(ov.Tasks, row)
+		ov.TasksBytes += row.TotalBytes
+		// 第二段：每完成一个就发布一次。
+		s.publishStorageScan(sortStorageTasks(ov))
+	}
+
+	ov = sortStorageTasks(ov)
+	ov.ScannedAt = time.Now()
+	log.Printf("[storage] 扫描完成：%d 个任务、%d 字节，可回收 %d 字节，用时 %s",
+		len(ov.Tasks), ov.TasksBytes, storageReclaimTotal(ov), time.Since(started).Round(time.Millisecond))
 	return ov, nil
+}
+
+// storageReclaimTotal 汇总所有任务的可回收字节，只用于日志。
+func storageReclaimTotal(ov storageOverview) int64 {
+	var total int64
+	for _, t := range ov.Tasks {
+		total += t.ReclaimBytes
+	}
+	return total
 }
 
 // storageSettingsRequest 是 POST /api/storage/settings 的请求体。

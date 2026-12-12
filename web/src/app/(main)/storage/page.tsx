@@ -141,6 +141,10 @@ export default function StoragePage() {
   const seeded = React.useRef(false);
   React.useEffect(() => {
     if (!ov || seeded.current) return;
+    // 扫描的第一段还没落地时，overview 里全是零值。拿它播种会让输入框显示
+    // 「0 小时 / 0 MB」，看起来像参数被清空了。等 cleanup_mode 或 scanned_at
+    // 有值再播种。
+    if (!ov.cleanup_mode && !ov.scanned_at) return;
     seeded.current = true;
     setCacheHours(String(ov.cache_hours ?? 6));
     setMinFreeMB(String(ov.min_free_mb ?? 3000));
@@ -330,11 +334,17 @@ export default function StoragePage() {
         <CardContent className="flex flex-col gap-3 pt-6">
           <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="font-medium">
-              磁盘已用 {diskPercent}%
-              <span className="ml-2 font-normal text-muted-foreground">
-                {fmtBytes((ov?.disk_bytes ?? 0) - (ov?.free_bytes ?? 0))} / {fmtBytes(ov?.disk_bytes ?? 0)}
-                ，可用 {fmtBytes(ov?.free_bytes ?? 0)}
-              </span>
+              {ov && ov.disk_bytes > 0 ? (
+                <>
+                  磁盘已用 {diskPercent}%
+                  <span className="ml-2 font-normal text-muted-foreground">
+                    {fmtBytes(ov.disk_bytes - ov.free_bytes)} / {fmtBytes(ov.disk_bytes)}
+                    ，可用 {fmtBytes(ov.free_bytes)}
+                  </span>
+                </>
+              ) : (
+                <span className="font-normal text-muted-foreground">磁盘信息读取中…</span>
+              )}
             </span>
             <span className="text-muted-foreground">
               任务工作区 {fmtBytes(ov?.tasks_bytes ?? 0)}，其中可回收{" "}
@@ -351,7 +361,9 @@ export default function StoragePage() {
           </div>
           <div className="text-xs text-muted-foreground">
             自动清理每 10 分钟跑一次，按下面的参数在后台回收已结束意图的缓存。
-            {ov?.scanned_at ? ` 上次扫描 ${fmtTime(ov.scanned_at)}。` : ""}
+            {ov?.scanned_at && new Date(ov.scanned_at).getFullYear() > 1
+              ? ` 上次扫描 ${fmtTime(ov.scanned_at)}。`
+              : " 尚未完成首次扫描。"}
             {ov?.error ? ` 扫描告警：${ov.error}` : ""}
           </div>
           <Separator />
