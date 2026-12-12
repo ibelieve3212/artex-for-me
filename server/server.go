@@ -786,6 +786,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/storage/reclaim", s.storageReclaim)
 	// 手动快速清理：盘快满时的一条直达路径，只清已结束意图的派生目录。
 	mux.HandleFunc("POST /api/storage/quick-clean", s.storageQuickClean)
+	// 意图收敛：记录浏览 + 手动触发一轮。
+	mux.HandleFunc("GET /api/storage/records", s.storageListRecords)
+	mux.HandleFunc("GET /api/storage/records/{id}/content", s.storageRecordContent)
+	mux.HandleFunc("POST /api/storage/converge", s.storageConverge)
 	// 自动清理的两个参数（窗口 / 紧急阈值）。改完即时生效，无需重启。
 	mux.HandleFunc("POST /api/storage/settings", s.storageSaveSettings)
 	mux.HandleFunc("GET /api/logs", s.getLogs)

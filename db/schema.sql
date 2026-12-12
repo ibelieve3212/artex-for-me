@@ -1228,6 +1228,29 @@ CREATE TABLE IF NOT EXISTS finding_retests (
 );
 ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS resume_attempts INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(finding_id, id DESC);
+
+-- 意图收敛记录：worker 干完一项工作后，平台把「它留下了什么」落成一份 JSON 存档
+-- （结论 + 事实引用 + 文件清单 + 可复用脚本），再按配置决定要不要把工作区整片删掉。
+-- 刻意不设外键：任务被删之后这份记录仍然要能查，否则删任务顺手把历史也删了。
+CREATE TABLE IF NOT EXISTS intent_records (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL,
+    intent_id BIGINT NOT NULL,
+    state TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    record_path TEXT NOT NULL DEFAULT '',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    total_bytes BIGINT NOT NULL DEFAULT 0,
+    freed_bytes BIGINT NOT NULL DEFAULT 0,
+    deleted BOOLEAN NOT NULL DEFAULT false,
+    degraded BOOLEAN NOT NULL DEFAULT false,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ,
+    UNIQUE (task_id, intent_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intent_records_task ON intent_records(task_id, intent_id DESC);
+CREATE INDEX IF NOT EXISTS idx_intent_records_created ON intent_records(created_at);
 -- 反证验证管线：finding_checks 是「验证(出生证)/复测(年检)」的统一表。
 -- 本期只开 kind='verify'（复测仍走 finding_retests，不迁移）。与 finding_retests
 -- 的关键差别是 verdict 三选一——verified 真漏洞 / false_positive 误报 /

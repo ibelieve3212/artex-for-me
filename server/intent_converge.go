@@ -1,0 +1,760 @@
+package server
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+// ── 意图收敛：worker 干完活之后，把它留下的痕迹收成一份记录，再决定删不删 ──────
+//
+// 和「按时间猜没人用了」的例行清理不同，这里的触发条件是**这个意图自己结束了**
+// （done / blocked / exhausted / stopped），跟它所属的任务还在不在跑无关。
+//
+// 顺序是固定的，不允许反过来：
+//
+//	扫描 → 生成记录 → 记录落盘并校验 → 才动删除
+//
+// 删除不可逆、记录可重试，所以任何一步失败都停在这里，下一轮重来。
+//
+// 记录内容的取舍：结论性数据（意图摘要、fact、finding、可复用脚本、文件清单）
+// 进记录；派生目录（源码副本、解包、构建、临时）只记一行聚合，因为它本来就是
+// 要删的、而且一条命令就能重建。这样一份记录通常只有几十 KB。
+
+const (
+	settingCleanupMode               = "tasks.cleanup_mode"
+	settingCleanupDelay              = "tasks.cleanup_delay_seconds"
+	settingRecordRetentionDays       = "tasks.record_retention_days"
+	defaultCleanupMode               = "record" // 默认只记录、不删除；观察够了再切 delete
+	defaultCleanupDelaySeconds       = 120
+	defaultRecordRetentionDays       = 30
+	cleanupModeRecord                = "record"
+	cleanupModeDelete                = "delete"
+	convergeBatchLimit               = 100
+	recordScriptMaxBytes       int64 = 2 << 20
+	recordTextFullMax          int64 = 512 << 10
+	recordTextHeadBytes              = 4 << 10
+	recordHashMaxBytes         int64 = 1 << 20
+	recordDetailLimit                = 2000
+)
+
+// cleanupMode 返回 record / delete。非法值一律回落 record ——
+// 「配置写错」绝不能变成「把东西删了」。
+func (m *Manager) cleanupMode() string {
+	if m == nil || m.pg == nil {
+		return defaultCleanupMode
+	}
+	v, ok, err := m.pg.GetSetting(settingCleanupMode)
+	if err != nil || !ok {
+		return defaultCleanupMode
+	}
+	switch strings.TrimSpace(v) {
+	case cleanupModeDelete:
+		return cleanupModeDelete
+	default:
+		return cleanupModeRecord
+	}
+}
+
+func (m *Manager) SetCleanupMode(mode string) error {
+	if mode != cleanupModeDelete {
+		mode = cleanupModeRecord
+	}
+	return m.pg.SetSetting(settingCleanupMode, mode)
+}
+
+func (m *Manager) cleanupDelay() time.Duration {
+	secs := defaultCleanupDelaySeconds
+	if m != nil && m.pg != nil {
+		if v, ok, err := m.pg.GetSetting(settingCleanupDelay); err == nil && ok {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(v)); convErr == nil && n >= 0 && n <= 86400 {
+				secs = n
+			}
+		}
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func (m *Manager) SetCleanupDelay(seconds int) error {
+	if seconds < 0 {
+		seconds = 0
+	}
+	if seconds > 86400 {
+		seconds = 86400
+	}
+	return m.pg.SetSetting(settingCleanupDelay, strconv.Itoa(seconds))
+}
+
+func (m *Manager) recordRetentionDays() int {
+	days := defaultRecordRetentionDays
+	if m != nil && m.pg != nil {
+		if v, ok, err := m.pg.GetSetting(settingRecordRetentionDays); err == nil && ok {
+			if n, convErr := strconv.Atoi(strings.TrimSpace(v)); convErr == nil && n >= 0 && n <= 3650 {
+				days = n
+			}
+		}
+	}
+	return days
+}
+
+func (m *Manager) SetRecordRetentionDays(days int) error {
+	if days < 0 {
+		days = 0
+	}
+	if days > 3650 {
+		days = 3650
+	}
+	return m.pg.SetSetting(settingRecordRetentionDays, strconv.Itoa(days))
+}
+
+// ── 记录文档 ──────────────────────────────────────────────────────────────────
+
+type recordFact struct {
+	ID      int64           `json:"id"`
+	Payload json.RawMessage `json:"payload,omitempty"`
+}
+
+type recordFinding struct {
+	ID       int64  `json:"id"`
+	Name     string `json:"name,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+}
+
+type recordFile struct {
+	Path      string    `json:"path"`
+	Kind      string    `json:"kind"` // script | text | binary | core
+	Size      int64     `json:"size"`
+	ModTime   time.Time `json:"mtime"`
+	SHA256    string    `json:"sha256,omitempty"`
+	Content   string    `json:"content,omitempty"`
+	Truncated bool      `json:"truncated,omitempty"`
+}
+
+// recordDerived 是派生目录的聚合行：这些目录本来就是要删的，逐文件登记是噪音。
+type recordDerived struct {
+	Path     string `json:"path"`
+	Category string `json:"category"`
+	Size     int64  `json:"size"`
+	Files    int    `json:"files"`
+}
+
+type recordTotals struct {
+	Files   int   `json:"files"`
+	Bytes   int64 `json:"bytes"`
+	Derived int64 `json:"derived_bytes"`
+}
+
+type intentRecordDoc struct {
+	Version       int             `json:"version"`
+	TaskID        int64           `json:"task_id"`
+	IntentID      int64           `json:"intent_id"`
+	State         string          `json:"state"`
+	BlockedReason string          `json:"blocked_reason,omitempty"`
+	Summary       string          `json:"summary"`
+	CompletedAt   time.Time       `json:"completed_at"`
+	GeneratedAt   time.Time       `json:"generated_at"`
+	Facts         []recordFact    `json:"facts,omitempty"`
+	Findings      []recordFinding `json:"findings,omitempty"`
+	Files         []recordFile    `json:"files,omitempty"`
+	Derived       []recordDerived `json:"derived,omitempty"`
+	Totals        recordTotals    `json:"totals"`
+	Degraded      bool            `json:"degraded"`
+	Note          string          `json:"note,omitempty"`
+}
+
+const recordSchemaVersion = 1
+
+// recordRoot 是记录落盘的位置：与工作区同盘，确保 rename 是原子的。
+func recordRoot(dataDir string) string {
+	return filepath.Join(dataDir, "intent-records")
+}
+
+func recordPath(dataDir string, taskID, intentID int64) string {
+	return filepath.Join(recordRoot(dataDir), strconv.FormatInt(taskID, 10),
+		"i"+strconv.FormatInt(intentID, 10)+".json.gz")
+}
+
+// scriptExtensions 是「可复用产出」的白名单。判定宁宽勿窄：脚本是记录里
+// 最有残值的东西，多认几个后缀的代价远小于把一个 PoC 当普通文本截断。
+var scriptExtensions = map[string]bool{
+	".py": true, ".go": true, ".sh": true, ".bash": true, ".js": true, ".ts": true,
+	".php": true, ".rb": true, ".pl": true, ".ps1": true, ".java": true, ".c": true,
+	".cpp": true, ".rs": true, ".lua": true, ".yml": true, ".yaml": true, ".json": true,
+	".http": true, ".txt": false, // txt 不算脚本
+}
+
+func looksLikeScript(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	if scriptExtensions[ext] {
+		return true
+	}
+	return false
+}
+
+// isTextBytes 用「有没有 NUL」判文本，够用且便宜。
+func isTextBytes(b []byte) bool {
+	for _, c := range b {
+		if c == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// buildIntentRecord 把一个意图目录扫成记录文档。不删除任何东西。
+func (m *Manager) buildIntentRecord(cand convergeCandidate) (intentRecordDoc, error) {
+	doc := intentRecordDoc{
+		Version:       recordSchemaVersion,
+		TaskID:        cand.taskID,
+		IntentID:      cand.intentID,
+		State:         cand.state,
+		BlockedReason: cand.reason,
+		Summary:       cand.summary,
+		CompletedAt:   cand.completed,
+		GeneratedAt:   time.Now(),
+	}
+
+	// facts / findings 走现有的结构化数据，不复制、不重写。
+	// pg 为 nil 时（单测里只关心文件清单）跳过，别让记录生成依赖数据库。
+	if m.pg != nil {
+		if facts, err := m.loadIntentFacts(cand.taskID, cand.intentID); err == nil {
+			doc.Facts = facts
+		}
+		if findings, err := m.loadTaskFindings(cand.taskID); err == nil {
+			doc.Findings = findings
+		}
+	}
+
+	dir := filepath.Join(m.dir, "tasks", strconv.FormatInt(cand.taskID, 10),
+		"i"+strconv.FormatInt(cand.intentID, 10))
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		doc.Degraded = true
+		doc.Note = "工作区不存在，只保留了结论部分"
+		return doc, nil
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return doc, err
+	}
+	for _, entry := range entries {
+		abs := filepath.Join(dir, entry.Name())
+		rel := entry.Name()
+		if entry.IsDir() {
+			if cat := derivedCategory(entry.Name()); cat != "" {
+				// 派生目录：只记聚合。它马上会被删掉，逐文件登记毫无意义。
+				size := pathSize(abs)
+				doc.Derived = append(doc.Derived, recordDerived{
+					Path: rel, Category: cat, Size: size, Files: countFiles(abs),
+				})
+				doc.Totals.Derived += size
+				continue
+			}
+			collectRecordFiles(dir, abs, &doc)
+			continue
+		}
+		if f, ok := describeRecordFile(abs, rel); ok {
+			doc.Files = append(doc.Files, f)
+		}
+	}
+	sort.SliceStable(doc.Files, func(i, j int) bool {
+		return filePriority(doc.Files[i]) < filePriority(doc.Files[j])
+	})
+	doc.Totals.Files = len(doc.Files)
+	for _, f := range doc.Files {
+		doc.Totals.Bytes += f.Size
+	}
+	if doc.Totals.Files > recordDetailLimit {
+		doc.Degraded = true
+		doc.Note = fmt.Sprintf("文件数超过 %d，只登记了前 %d 个", recordDetailLimit, recordDetailLimit)
+	}
+	return doc, nil
+}
+
+// filePriority 决定记录预算先花在谁身上：脚本 → 小文本 → 其他。
+func filePriority(f recordFile) int {
+	switch f.Kind {
+	case "script":
+		return 0
+	case "core":
+		return 1
+	case "text":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func derivedCategory(name string) string {
+	switch {
+	case workspaceRepoNames[name]:
+		return "source"
+	case workspaceScratchNames[name], workspaceWorkNames[name]:
+		return "scratch"
+	case workspaceCacheNames[name] || strings.HasSuffix(name, "_layers"):
+		return "cache"
+	}
+	return ""
+}
+
+func countFiles(root string) int {
+	n := 0
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
+// collectRecordFiles 递归登记普通文件，超过上限就停。base 是意图目录，
+// 用来把绝对路径折成记录里可读的相对路径。
+func collectRecordFiles(base, root string, doc *intentRecordDoc) {
+	if len(doc.Files) >= recordDetailLimit {
+		return
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if len(doc.Files) >= recordDetailLimit {
+			return filepath.SkipAll
+		}
+		rel, relErr := filepath.Rel(base, p)
+		if relErr != nil {
+			rel = p
+		}
+		// 记录是要给别的程序和模型读的，路径统一用 /，不跟随宿主平台。
+		if f, ok := describeRecordFile(p, filepath.ToSlash(rel)); ok {
+			doc.Files = append(doc.Files, f)
+		}
+		return nil
+	})
+}
+
+// describeRecordFile 生成一个文件的记录条目，按大小决定内容留多少。
+func describeRecordFile(abs, rel string) (recordFile, bool) {
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
+		return recordFile{}, false
+	}
+	f := recordFile{Path: rel, Size: info.Size(), ModTime: info.ModTime()}
+	name := strings.ToLower(filepath.Base(abs))
+
+	head, _ := readHead(abs, recordTextHeadBytes)
+	f.Kind = "binary"
+	if isTextBytes(head) {
+		f.Kind = "text"
+		if looksLikeScript(info.Name()) {
+			f.Kind = "script"
+		}
+	}
+	if isCoreDump(name, info) {
+		f.Kind = "core"
+	}
+	if info.Size() <= recordHashMaxBytes {
+		if sum, hashErr := fileSHA256(abs); hashErr == nil {
+			f.SHA256 = sum
+		}
+	}
+
+	switch {
+	case f.Kind == "script" && info.Size() <= recordScriptMaxBytes:
+		if body, readErr := os.ReadFile(abs); readErr == nil {
+			f.Content = string(body)
+		}
+	case f.Kind == "text" && info.Size() <= recordTextFullMax:
+		if body, readErr := os.ReadFile(abs); readErr == nil {
+			f.Content = string(body)
+		}
+	case f.Kind == "text":
+		f.Content = string(head)
+		f.Truncated = info.Size() > int64(len(head))
+	}
+	return f, true
+}
+
+func readHead(path string, n int) ([]byte, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer fh.Close()
+	buf := make([]byte, n)
+	got, err := io.ReadFull(fh, buf)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, err
+	}
+	return buf[:got], nil
+}
+
+func fileSHA256(path string) (string, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer fh.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, fh); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeIntentRecord 原子落盘：临时文件 → fsync → rename。
+// 文件存在即代表写完整，不会出现「半截记录被当成成功」。
+func writeIntentRecord(path string, doc intentRecordDoc) (int64, error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return 0, err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return 0, err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	gz := gzip.NewWriter(tmp)
+	if err := json.NewEncoder(gz).Encode(doc); err != nil {
+		cleanup()
+		return 0, err
+	}
+	if err := gz.Close(); err != nil {
+		cleanup()
+		return 0, err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return 0, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return 0, err
+	}
+	if info, err := os.Stat(path); err == nil {
+		return info.Size(), nil
+	}
+	return 0, nil
+}
+
+// workspaceHeldOpen 检查是否还有进程的当前目录落在 dir 里。
+//
+// 「终态 + 延迟 N 秒」只是时间猜测；工具的 Bash 超时会把进程挪到后台继续跑，
+// 那种进程的 cwd 还指着工作区。删除前看一眼 /proc，比任何倒计时都可靠。
+func workspaceHeldOpen(dir string) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false // 非 Linux：没有 /proc，只能靠延迟
+	}
+	prefix := dir + string(os.PathSeparator)
+	for _, e := range entries {
+		if !e.IsDir() || !isAllDigits(e.Name()) {
+			continue
+		}
+		cwd, linkErr := os.Readlink(filepath.Join("/proc", e.Name(), "cwd"))
+		if linkErr != nil {
+			continue
+		}
+		if cwd == dir || strings.HasPrefix(cwd, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// convergeCandidate 是一个待收敛的意图。
+type convergeCandidate struct {
+	intentID  int64
+	taskID    int64
+	state     string
+	reason    string
+	summary   string
+	completed time.Time
+}
+
+func (m *Manager) loadConvergeCandidates(cutoff time.Time) ([]convergeCandidate, error) {
+	rows, err := m.pg.Query(`
+		SELECT n.id, t.id, n.state, COALESCE(n.blocked_reason,''), n.payload,
+		       COALESCE(n.completed_at, n.updated_at)
+		FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.deleted_at IS NULL AND n.kind='intent'
+		  AND n.state IN ('done','blocked','exhausted','stopped')
+		  AND COALESCE(n.completed_at, n.updated_at) < $1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM intent_records r WHERE r.task_id=t.id AND r.intent_id=n.id
+		  )
+		ORDER BY n.id
+		LIMIT $2`, cutoff, convergeBatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []convergeCandidate
+	for rows.Next() {
+		var (
+			c       convergeCandidate
+			payload []byte
+		)
+		if err := rows.Scan(&c.intentID, &c.taskID, &c.state, &c.reason, &payload, &c.completed); err != nil {
+			continue
+		}
+		var p struct {
+			Summary string `json:"summary"`
+			Text    string `json:"text"`
+		}
+		if len(payload) > 0 {
+			_ = json.Unmarshal(payload, &p)
+		}
+		c.summary = p.Summary
+		if c.summary == "" {
+			c.summary = p.Text
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (m *Manager) loadIntentFacts(taskID, intentID int64) ([]recordFact, error) {
+	rows, err := m.pg.Query(`
+		SELECT n.id, n.payload FROM exploration_nodes n
+		JOIN tasks t ON t.exploration_id = n.exploration_id
+		WHERE t.id=$1 AND n.kind='fact' AND n.payload->>'intent_id' = $2
+		ORDER BY n.id LIMIT 200`, taskID, strconv.FormatInt(intentID, 10))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []recordFact
+	for rows.Next() {
+		var (
+			id      int64
+			payload []byte
+		)
+		if err := rows.Scan(&id, &payload); err != nil {
+			continue
+		}
+		out = append(out, recordFact{ID: id, Payload: json.RawMessage(payload)})
+	}
+	return out, rows.Err()
+}
+
+func (m *Manager) loadTaskFindings(taskID int64) ([]recordFinding, error) {
+	rows, err := m.pg.Query(`
+		SELECT id, COALESCE(name,''), COALESCE(severity,''), COALESCE(status,''), COALESCE(summary,'')
+		FROM findings WHERE task_id=$1 ORDER BY id LIMIT 200`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []recordFinding
+	for rows.Next() {
+		var f recordFinding
+		if err := rows.Scan(&f.ID, &f.Name, &f.Severity, &f.Status, &f.Summary); err != nil {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// convergeOnce 跑一轮：记录 → 落盘 → 入库 →（delete 模式下）删除。
+func (m *Manager) convergeOnce(ctx context.Context) (records int, freed int64, err error) {
+	if m == nil || m.pg == nil || m.dir == "" {
+		return 0, 0, nil
+	}
+	delay := m.cleanupDelay()
+	cands, err := m.loadConvergeCandidates(time.Now().Add(-delay))
+	if err != nil {
+		return 0, 0, err
+	}
+	mode := m.cleanupMode()
+	for _, c := range cands {
+		doc, buildErr := m.buildIntentRecord(c)
+		path := recordPath(m.dir, c.taskID, c.intentID)
+		row := db.IntentRecord{
+			TaskID: c.taskID, IntentID: c.intentID, State: c.state,
+			Summary: c.summary, RecordPath: path,
+			FileCount: doc.Totals.Files, TotalBytes: doc.Totals.Bytes,
+			Degraded: doc.Degraded, CompletedAt: &c.completed,
+		}
+		if buildErr != nil {
+			row.Error = buildErr.Error()
+			_ = m.pg.SaveIntentRecord(ctx, row)
+			continue
+		}
+		size, writeErr := writeIntentRecord(path, doc)
+		if writeErr != nil {
+			// 记录写不进去就一个字节都不删 —— 删不可逆，记录可重试。
+			row.Error = "记录写入失败: " + writeErr.Error()
+			_ = m.pg.SaveIntentRecord(ctx, row)
+			log.Printf("[intent-converge] 记录写入失败 %s: %v", path, writeErr)
+			continue
+		}
+		if size <= 0 {
+			row.Error = "记录文件为空，按失败处理"
+			_ = m.pg.SaveIntentRecord(ctx, row)
+			continue
+		}
+		records++
+
+		if mode == cleanupModeDelete {
+			dir := filepath.Join(m.dir, "tasks", strconv.FormatInt(c.taskID, 10),
+				"i"+strconv.FormatInt(c.intentID, 10))
+			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+				if workspaceHeldOpen(dir) {
+					row.Error = "仍有进程的工作目录在这里，本轮跳过删除"
+				} else {
+					sz := pathSize(dir)
+					if rmErr := os.RemoveAll(dir); rmErr != nil {
+						row.Error = "删除失败: " + rmErr.Error()
+					} else {
+						row.Deleted = true
+						row.FreedBytes = sz
+						freed += sz
+					}
+				}
+			}
+		}
+		if saveErr := m.pg.SaveIntentRecord(ctx, row); saveErr != nil {
+			log.Printf("[intent-converge] 索引写入失败 task=%d intent=%d: %v", c.taskID, c.intentID, saveErr)
+		}
+	}
+	return records, freed, nil
+}
+
+// startIntentConvergence 启动即跑一轮，之后随例行清理同一个节奏。
+func (m *Manager) startIntentConvergence() {
+	if m == nil || m.pg == nil || m.dir == "" {
+		return
+	}
+	run := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		n, freed, err := m.convergeOnce(ctx)
+		if err != nil {
+			log.Printf("[intent-converge] 本轮失败: %v", err)
+			return
+		}
+		if n > 0 {
+			log.Printf("[intent-converge] 已收敛 %d 个已结束意图，释放 %.1f MB（模式 %s）",
+				n, float64(freed)/1048576, m.cleanupMode())
+		}
+		m.pruneIntentRecords(ctx)
+	}
+	run()
+	go func() {
+		t := time.NewTicker(workspaceRetentionInterval)
+		defer t.Stop()
+		for range t.C {
+			run()
+		}
+	}()
+}
+
+// pruneIntentRecords 按保留天数清理过期的记录文件与索引。
+func (m *Manager) pruneIntentRecords(ctx context.Context) {
+	days := m.recordRetentionDays()
+	if days <= 0 {
+		return
+	}
+	paths, err := m.pg.PruneIntentRecords(ctx, time.Now().AddDate(0, 0, -days))
+	if err != nil {
+		log.Printf("[intent-converge] 清理过期记录失败: %v", err)
+		return
+	}
+	for _, p := range paths {
+		if strings.HasPrefix(p, recordRoot(m.dir)) {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+// ── HTTP ──────────────────────────────────────────────────────────────────────
+
+func (s *Server) storageListRecords(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "数据库未就绪")
+		return
+	}
+	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	items, err := s.m.pg.ListIntentRecords(r.Context(), taskID, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"records": items})
+}
+
+func (s *Server) storageRecordContent(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "数据库未就绪")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	rec, err := s.m.pg.GetIntentRecord(r.Context(), id)
+	if err != nil || rec == nil {
+		writeErr(w, 404, "记录不存在")
+		return
+	}
+	fh, err := os.Open(rec.RecordPath)
+	if err != nil {
+		writeErr(w, 404, "记录文件不存在: "+err.Error())
+		return
+	}
+	defer fh.Close()
+	gz, err := gzip.NewReader(fh)
+	if err != nil {
+		writeErr(w, 500, "记录文件损坏: "+err.Error())
+		return
+	}
+	defer gz.Close()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = io.Copy(w, gz)
+}
+
+// storageConverge 手动触发一轮收敛（后台跑，立刻返回）。
+func (s *Server) storageConverge(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "数据库未就绪")
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		if n, freed, err := s.m.convergeOnce(ctx); err != nil {
+			log.Printf("[intent-converge] 手动触发失败: %v", err)
+		} else {
+			log.Printf("[intent-converge] 手动触发：收敛 %d 个，释放 %.1f MB", n, float64(freed)/1048576)
+		}
+	}()
+	writeJSON(w, 202, map[string]any{"started": true, "mode": s.m.cleanupMode()})
+}

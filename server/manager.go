@@ -530,6 +530,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// （node_modules / 镜像层 / git 打包对象 / playwright 浏览器），产出目录一律不碰。
 	// 默认保留 6 小时，设 0 关闭。和磁盘满到起不来相比，这条是兜底。
 	m.startWorkspaceRetention()
+	// 意图收敛：worker 结束一项工作后，把痕迹收成一份 JSON 记录（结论 + 事实 +
+	// 文件清单 + 可复用脚本），再按 tasks.cleanup_mode 决定要不要整片删工作区。
+	// 默认 record（只记录不删），观察够了再切 delete。
+	m.startIntentConvergence()
 	// 已结束任务的抓包库（data/traffic-tasks/<id>）按天清理，默认关闭（0 天）。
 	// 不加这个兜底，跑大站时单个任务 5-7 GB 会一直堆到磁盘满。
 	m.startTrafficRetention()

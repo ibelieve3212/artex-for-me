@@ -1,0 +1,130 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// IntentRecord 是一份「意图收敛记录」的索引。
+//
+// 内容本身落在磁盘上（data/intent-records/<task>/i<intent>.json.gz），
+// 这张表只存「有没有记录、多大、工作区删没删」，供页面按任务翻。
+// 把内容也塞进库里会让 PG 跟着工作区一起膨胀 —— 那是换个地方继续吃盘。
+type IntentRecord struct {
+	ID          int64
+	TaskID      int64
+	IntentID    int64
+	State       string
+	Summary     string
+	RecordPath  string
+	FileCount   int
+	TotalBytes  int64
+	FreedBytes  int64
+	Deleted     bool
+	Degraded    bool
+	Error       string
+	CreatedAt   time.Time
+	CompletedAt *time.Time
+}
+
+const intentRecordCols = `id, task_id, intent_id, state, summary, record_path, file_count,
+	total_bytes, freed_bytes, deleted, degraded, error, created_at, completed_at`
+
+func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error) {
+	r := &IntentRecord{}
+	var completed sql.NullTime
+	err := row.Scan(&r.ID, &r.TaskID, &r.IntentID, &r.State, &r.Summary, &r.RecordPath,
+		&r.FileCount, &r.TotalBytes, &r.FreedBytes, &r.Deleted, &r.Degraded, &r.Error,
+		&r.CreatedAt, &completed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if completed.Valid {
+		t := completed.Time
+		r.CompletedAt = &t
+	}
+	return r, nil
+}
+
+// SaveIntentRecord 写入或更新索引。同一个 (task,intent) 只保留一条：
+// 收敛失败重试时更新 error，成功时补上路径与体积。
+func (d *DB) SaveIntentRecord(ctx context.Context, r IntentRecord) error {
+	_, err := d.ExecContext(ctx, `
+INSERT INTO intent_records(task_id,intent_id,state,summary,record_path,file_count,
+	total_bytes,freed_bytes,deleted,degraded,error,completed_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+ON CONFLICT (task_id,intent_id) DO UPDATE SET
+	state=EXCLUDED.state, summary=EXCLUDED.summary, record_path=EXCLUDED.record_path,
+	file_count=EXCLUDED.file_count, total_bytes=EXCLUDED.total_bytes,
+	freed_bytes=EXCLUDED.freed_bytes, deleted=EXCLUDED.deleted,
+	degraded=EXCLUDED.degraded, error=EXCLUDED.error, completed_at=EXCLUDED.completed_at`,
+		r.TaskID, r.IntentID, r.State, r.Summary, r.RecordPath, r.FileCount,
+		r.TotalBytes, r.FreedBytes, r.Deleted, r.Degraded, r.Error, r.CompletedAt)
+	return err
+}
+
+// ListIntentRecords 按任务翻记录；taskID <= 0 时返回最近的全部。
+func (d *DB) ListIntentRecords(ctx context.Context, taskID int64, limit int) ([]IntentRecord, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if taskID > 0 {
+		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
+FROM intent_records WHERE task_id=$1 ORDER BY intent_id DESC LIMIT $2`, taskID, limit)
+	} else {
+		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
+FROM intent_records ORDER BY id DESC LIMIT $1`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []IntentRecord{}
+	for rows.Next() {
+		r, err := scanIntentRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) GetIntentRecord(ctx context.Context, id int64) (*IntentRecord, error) {
+	return scanIntentRecord(d.QueryRowContext(ctx, `SELECT `+intentRecordCols+`
+FROM intent_records WHERE id=$1`, id))
+}
+
+// PruneIntentRecords 删掉过期的索引，返回对应的记录文件路径供调用方清理。
+//
+// 文件与行分开清理是故意的：先删行、再删文件。反过来的话，进程崩在中间会
+// 留下一堆没人认领的孤儿文件；而现在最坏情况是「行没了、文件还在」，下一轮
+// 还能按照目录扫出来补删。
+func (d *DB) PruneIntentRecords(ctx context.Context, before time.Time) ([]string, error) {
+	rows, err := d.QueryContext(ctx, `DELETE FROM intent_records
+WHERE created_at < $1 RETURNING record_path`, before)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			continue
+		}
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
+}
