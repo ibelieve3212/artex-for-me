@@ -11,6 +11,7 @@ import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 import { EgressIpNavbar, EgressIpProvider } from "./egress-ip-banner";
+import { PressureBadge } from "./pressure-badge";
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
@@ -82,6 +83,7 @@ function MainContentInner({ children }: { children: ReactNode }) {
             </div>
           </div>
           <div className="ml-auto flex shrink-0 items-center gap-2">
+            <PressureBadge />
             {version && (
               <span className="font-medium text-muted-foreground text-xs tabular-nums">版本 · {version}</span>
             )}

@@ -24,11 +24,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
 # @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
 # 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
-# 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
+# 同时预装同版本的 Python playwright + requests + httpx，避免运行时 agent 自行
+# `pip install playwright && playwright install chromium` 拉下第二份 714MB 浏览器。
+ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright \
+    PIP_NO_CACHE_DIR=1
 RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
+    && PW_VER=$(node -e "console.log(require('$(npm root -g)/playwright/package.json').version)" 2>/dev/null || echo "") \
+    && pip install --no-cache-dir ${PW_VER:+playwright==${PW_VER}} ${PW_VER:-playwright} requests httpx \
     && rm -rf /var/lib/apt/lists/*
+# 运行期禁止隐式重下浏览器：共享 broker 已就绪在 127.0.0.1:9222，直接复用镜像自带的 chromium。
+ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 WORKDIR /app
 # 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
 COPY dist/${TARGETARCH}/artex /app/artex

@@ -61,9 +61,14 @@ type SystemResources struct {
 	} `json:"host"`
 	// Go 运行时自身占用（判断进程有没有异常膨胀）
 	Process struct {
-		HeapMB  float64 `json:"heap_mb"`
-		Goroutines int  `json:"goroutines"`
+		HeapMB     float64 `json:"heap_mb"`
+		Goroutines int     `json:"goroutines"`
 	} `json:"process"`
+	// 自适应背压状态（normal / elevated / critical）与触发原因，供前端顶栏展示。
+	Pressure struct {
+		Level   string   `json:"level"`
+		Reasons []string `json:"reasons"`
+	} `json:"pressure"`
 	History []ResourceSample `json:"history"`
 	At      int64            `json:"at"`
 }
@@ -193,7 +198,14 @@ func sampleOnce() {
 	now := time.Now()
 	snap.At = now.Unix()
 
+	// Feed live host pressure to the adaptive scheduler so local command lanes
+	// and intent dispatchers throttle smoothly before the machine saturates.
+	sysPressure.Update(snap)
+	pLevel, pReasons := sysPressure.Snapshot()
+
 	sysInfo.mu.Lock()
+	snap.Pressure.Level = pLevel
+	snap.Pressure.Reasons = pReasons
 	sysInfo.latest = snap
 	sysInfo.history = append(sysInfo.history, ResourceSample{
 		At: now.Unix(), CPU: snap.CPU.Percent,
@@ -206,10 +218,6 @@ func sampleOnce() {
 	copy(hist, sysInfo.history)
 	sysInfo.latest.History = hist
 	sysInfo.mu.Unlock()
-
-	// Feed live host pressure to the adaptive scheduler so local command lanes
-	// and intent dispatchers throttle smoothly before the machine saturates.
-	sysPressure.Update(snap)
 }
 
 // systemResources 返回当前快照（含历史）。首次调用时同步采一次，避免空白。
@@ -229,6 +237,12 @@ func systemResources() SystemResources {
 	}
 	if out.CPU.PerCore == nil {
 		out.CPU.PerCore = []float64{}
+	}
+	if out.Pressure.Level == "" {
+		out.Pressure.Level = PressureNormal.String()
+	}
+	if out.Pressure.Reasons == nil {
+		out.Pressure.Reasons = []string{}
 	}
 	return out
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -1238,6 +1239,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	workCause := context.Cause(workCtx)
 	killed := workCtx.Err() != nil && ectx.Err() == nil
 	action, completeWork := e.detachWork(intent.ID)
+	// Reap any stray detached/nohup child processes still running inside this
+	// intent's workspace directory so finished/stopped intents never leak orphans.
+	if e.m != nil && e.m.dir != "" {
+		intentDir := filepath.Join(e.m.dir, "tasks", t.ID, "i"+strconv.FormatInt(intent.ID, 10))
+		go reapIntentDirProcesses(intentDir)
+	}
 	// A caller may stop waiting and release its in-memory reservation before the
 	// agent honors cancellation. The named context cause remains authoritative and
 	// still settles the stopped run into a recoverable state.

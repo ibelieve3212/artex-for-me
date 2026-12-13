@@ -700,17 +700,56 @@ func TestPurgeStaleTmpFiles(t *testing.T) {
 	writeSized("gitlog_78.txt", 40<<20, old)        // >32MB 且过期 -> 删
 	writeSized("fresh_big.txt", 40<<20, time.Now()) // >32MB 但新鲜 -> 留
 	writeSized("small_old.txt", 1<<20, old)         // <32MB -> 留
+	mkFiles(t, dir, 2*time.Hour, "playwright_chromiumdev_profile-old/Cache/data")
+	mkFiles(t, dir, 0, "playwright_chromiumdev_profile-fresh/Cache/data")
+	mkFiles(t, dir, 2*time.Hour, "other-dir/file.txt")
 
 	n, freed := purgeStaleTmpFiles(dir, time.Hour)
-	if n != 1 || freed != 40<<20 {
-		t.Fatalf("purgeStaleTmpFiles = (%d, %d), want (1, %d)", n, freed, 40<<20)
+	if n != 2 || freed <= 40<<20 {
+		t.Fatalf("purgeStaleTmpFiles = (%d, %d), want (2, >%d)", n, freed, 40<<20)
 	}
 	if exists(filepath.Join(dir, "gitlog_78.txt")) {
 		t.Error("过期大临时文件未被清理")
 	}
-	for _, kept := range []string{"fresh_big.txt", "small_old.txt"} {
+	if exists(filepath.Join(dir, "playwright_chromiumdev_profile-old")) {
+		t.Error("过期 playwright profile 目录未被清理")
+	}
+	for _, kept := range []string{"fresh_big.txt", "small_old.txt", "playwright_chromiumdev_profile-fresh/Cache/data", "other-dir/file.txt"} {
 		if !exists(filepath.Join(dir, kept)) {
-			t.Errorf("不该删的临时文件被误删: %s", kept)
+			t.Errorf("不该删的临时条目被误删: %s", kept)
+		}
+	}
+}
+
+func TestPurgeExpiredWorkerTranscriptsProtectsMainPlannerAndConv(t *testing.T) {
+	dir := t.TempDir()
+	old := 40 * 24 * time.Hour
+	fresh := 2 * 24 * time.Hour
+	mkFiles(t, dir, old,
+		"exp12-worker-i99.jsonl",                // 过期 worker 明细 -> 删
+		"exp12-worker-i99/sidechain.jsonl",      // 过期 worker sidechain 目录 -> 删
+		"exp12-main.jsonl",                      // 主对话 -> 严禁删除
+		"exp12-planner.jsonl",                   // planner -> 严禁删除
+		"conv-88.jsonl",                         // 普通会话 -> 严禁删除
+		"exp12-btw-abc.jsonl",                   // side question -> 严禁删除
+	)
+	mkFiles(t, dir, fresh,
+		"exp12-worker-i100.jsonl",               // 未过期 worker -> 留
+	)
+
+	cutoff := time.Now().AddDate(0, 0, -30)
+	n, freed := purgeExpiredWorkerTranscriptsInDir(dir, cutoff)
+	if n != 2 || freed <= 0 {
+		t.Fatalf("purgeExpiredWorkerTranscriptsInDir = (%d, %d), want n=2 freed>0", n, freed)
+	}
+	for _, gone := range []string{"exp12-worker-i99.jsonl", "exp12-worker-i99"} {
+		if exists(filepath.Join(dir, gone)) {
+			t.Errorf("过期 worker transcript 应被清理，却还在: %s", gone)
+		}
+	}
+	for _, kept := range []string{"exp12-main.jsonl", "exp12-planner.jsonl", "conv-88.jsonl", "exp12-btw-abc.jsonl", "exp12-worker-i100.jsonl"} {
+		if !exists(filepath.Join(dir, kept)) {
+			t.Errorf("主对话/未过期 transcript 被误删: %s", kept)
 		}
 	}
 }

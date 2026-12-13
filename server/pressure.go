@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -51,7 +52,8 @@ type adaptivePressure struct {
 	mu                sync.Mutex
 	lanes             []*guard.Policy
 	lastLogged        SystemPressureLevel
-	diskEmergencyHook func()
+	reasons           []string
+	diskEmergencyHook func(critical bool)
 	lastDiskEmergency time.Time
 }
 
@@ -61,9 +63,24 @@ func (p *adaptivePressure) Level() SystemPressureLevel {
 	return SystemPressureLevel(p.level.Load())
 }
 
+// Snapshot returns the current pressure level string and active trigger reasons
+// for UI display (e.g. top-bar backpressure badge).
+func (p *adaptivePressure) Snapshot() (level string, reasons []string) {
+	lvl := p.Level()
+	p.mu.Lock()
+	if len(p.reasons) > 0 {
+		reasons = append([]string(nil), p.reasons...)
+	}
+	p.mu.Unlock()
+	if reasons == nil {
+		reasons = []string{}
+	}
+	return lvl.String(), reasons
+}
+
 // RegisterDiskEmergencyHook registers a callback invoked (rate-limited to once
 // per minute) whenever disk free space drops into the elevated/critical zone.
-func (p *adaptivePressure) RegisterDiskEmergencyHook(fn func()) {
+func (p *adaptivePressure) RegisterDiskEmergencyHook(fn func(critical bool)) {
 	p.mu.Lock()
 	p.diskEmergencyHook = fn
 	p.mu.Unlock()
@@ -120,13 +137,33 @@ func evaluatePressureWithDisk(prev SystemPressureLevel, cpuPct, memPct, diskPct 
 	return PressureNormal
 }
 
+// pressureReasons formats concise human-readable causes for non-normal pressure.
+func pressureReasons(snap SystemResources, level SystemPressureLevel) []string {
+	if level == PressureNormal {
+		return nil
+	}
+	var reasons []string
+	if snap.CPU.Percent >= 75 {
+		reasons = append(reasons, fmt.Sprintf("CPU %.0f%%", snap.CPU.Percent))
+	}
+	if snap.Memory.Percent >= 80 {
+		reasons = append(reasons, fmt.Sprintf("内存 %.0f%%", snap.Memory.Percent))
+	}
+	if snap.Disk.Total > 0 && (snap.Disk.Percent >= 85 || snap.Disk.Free < diskElevatedFreeBytes) {
+		reasons = append(reasons, fmt.Sprintf("磁盘 %.0f%%（剩 %.1fGB）", snap.Disk.Percent, float64(snap.Disk.Free)/float64(1<<30)))
+	}
+	return reasons
+}
+
 // Update ingests a fresh resource snapshot and updates registered command lanes.
 func (p *adaptivePressure) Update(snap SystemResources) {
 	prev := p.Level()
 	next := evaluatePressureWithDisk(prev, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, snap.Disk.Total, snap.Disk.Free)
 	p.level.Store(int32(next))
 
-	diskTight := snap.Disk.Total > 0 && (snap.Disk.Percent >= 85 || snap.Disk.Free < diskElevatedFreeBytes)
+	diskCritical := snap.Disk.Total > 0 && (snap.Disk.Percent >= 92 || snap.Disk.Free < diskCriticalFreeBytes)
+	diskTight := diskCritical || (snap.Disk.Total > 0 && (snap.Disk.Percent >= 85 || snap.Disk.Free < diskElevatedFreeBytes))
+	reasons := pressureReasons(snap, next)
 
 	p.mu.Lock()
 	lanes := make([]*guard.Policy, len(p.lanes))
@@ -135,7 +172,8 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 	if next != logged {
 		p.lastLogged = next
 	}
-	var triggerDiskHook func()
+	p.reasons = reasons
+	var triggerDiskHook func(bool)
 	if diskTight && p.diskEmergencyHook != nil && time.Since(p.lastDiskEmergency) >= diskEmergencyCooldown {
 		p.lastDiskEmergency = time.Now()
 		triggerDiskHook = p.diskEmergencyHook
@@ -147,7 +185,7 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 			logged, next, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, float64(snap.Disk.Free)/float64(1<<30), snap.Process.HeapMB, snap.Process.Goroutines)
 	}
 	if triggerDiskHook != nil {
-		go triggerDiskHook()
+		go triggerDiskHook(diskCritical)
 	}
 
 	for _, lane := range lanes {

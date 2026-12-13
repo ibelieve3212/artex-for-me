@@ -98,8 +98,9 @@ export default function StoragePage() {
   const [ignoreIdle, setIgnoreIdle] = React.useState(false);
   // 自动清理与意图收敛的可调参数。初值从 overview 带回来，保存后以后端返回值为准。
   const [cacheHours, setCacheHours] = React.useState<string>("6");
-  const [minFreeMB, setMinFreeMB] = React.useState<string>("3000");
+  const [minFreeMB, setMinFreeMB] = React.useState<string>("5000");
   const [cleanupDelay, setCleanupDelay] = React.useState<string>("120");
+  const [workerTxDays, setWorkerTxDays] = React.useState<string>("0");
   const [savingSettings, setSavingSettings] = React.useState(false);
   // 手动快速清理：不选任务、不等倒计时，直接清已结束意图里的派生目录。
   const [quickOpen, setQuickOpen] = React.useState(false);
@@ -150,6 +151,7 @@ export default function StoragePage() {
     setCacheHours(String(ov.cache_hours ?? 6));
     setMinFreeMB(String(ov.min_free_mb ?? 5000));
     setCleanupDelay(String(ov.cleanup_delay_seconds ?? 120));
+    setWorkerTxDays(String(ov.worker_transcript_retention_days ?? 0));
     setCleanupDelete(ov.cleanup_mode === "delete");
   }, [ov]);
 
@@ -189,7 +191,17 @@ export default function StoragePage() {
     const h = Number(cacheHours);
     const mb = Number(minFreeMB);
     const delay = Number(cleanupDelay);
-    if (!Number.isFinite(h) || !Number.isFinite(mb) || !Number.isFinite(delay) || h < 0 || mb < 0 || delay < 0) {
+    const txDays = Number(workerTxDays);
+    if (
+      !Number.isFinite(h) ||
+      !Number.isFinite(mb) ||
+      !Number.isFinite(delay) ||
+      !Number.isFinite(txDays) ||
+      h < 0 ||
+      mb < 0 ||
+      delay < 0 ||
+      txDays < 0
+    ) {
       toast.error("参数都必须是非负数字");
       return;
     }
@@ -200,10 +212,12 @@ export default function StoragePage() {
         min_free_mb: Math.round(mb),
         cleanup_mode: cleanupDelete ? "delete" : "record",
         cleanup_delay_seconds: Math.round(delay),
+        worker_transcript_retention_days: Math.round(txDays),
       });
       setCacheHours(String(res.cache_hours));
       setMinFreeMB(String(res.min_free_mb));
       setCleanupDelay(String(res.cleanup_delay_seconds));
+      setWorkerTxDays(String(res.worker_transcript_retention_days ?? 0));
       setCleanupDelete(res.cleanup_mode === "delete");
       toast.success("已保存，自动清理下一轮生效");
       void load(true);
@@ -365,7 +379,7 @@ export default function StoragePage() {
             />
           </div>
           <div className="text-xs text-muted-foreground">
-            自动清理每 10 分钟跑一次，按下面的参数在后台回收已结束意图的缓存。
+            自动清理每 5 分钟跑一次，按下面的参数在后台回收已结束意图与非规范子目录的缓存。
             {ov?.scanned_at && new Date(ov.scanned_at).getFullYear() > 1
               ? ` 上次扫描 ${fmtTime(ov.scanned_at)}。`
               : " 尚未完成首次扫描。"}
@@ -418,6 +432,22 @@ export default function StoragePage() {
                 />
                 <span className="text-xs text-muted-foreground">
                   意图结束后等多久留记录并清理
+                </span>
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-muted-foreground">
+                Worker 原始明细保留（天）
+              </label>
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-8 w-24"
+                  inputMode="numeric"
+                  value={workerTxDays}
+                  onChange={(e) => setWorkerTxDays(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  0 = 永久保留（不影响主对话与漏洞报告）
                 </span>
               </div>
             </div>

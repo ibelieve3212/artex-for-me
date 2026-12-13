@@ -75,10 +75,11 @@ type storageOverview struct {
 	MinFreeMB  int     `json:"min_free_mb"`
 	// 意图收敛的三个参数：模式（record / delete）、结束后延迟多少秒开始收敛、
 	// 记录保留多少天。
-	CleanupMode         string            `json:"cleanup_mode"`
-	CleanupDelaySeconds int               `json:"cleanup_delay_seconds"`
-	RecordRetentionDays int               `json:"record_retention_days"`
-	Categories          []string          `json:"categories"`
+	CleanupMode                   string            `json:"cleanup_mode"`
+	CleanupDelaySeconds           int               `json:"cleanup_delay_seconds"`
+	RecordRetentionDays           int               `json:"record_retention_days"`
+	WorkerTranscriptRetentionDays int               `json:"worker_transcript_retention_days"`
+	Categories                    []string          `json:"categories"`
 	Labels              map[string]string `json:"labels"`
 	Tasks               []storageTaskRow  `json:"tasks"`
 	Error               string            `json:"error,omitempty"`
@@ -367,6 +368,7 @@ func (s *Server) scanStorage() (storageOverview, error) {
 	ov.CleanupMode = s.m.cleanupMode()
 	ov.CleanupDelaySeconds = int(s.m.cleanupDelay() / time.Second)
 	ov.RecordRetentionDays = s.m.recordRetentionDays()
+	ov.WorkerTranscriptRetentionDays = s.m.workerTranscriptRetentionDays()
 
 	hours, repoHours, cacheCutoff, repoCutoff := s.storageWindow(false)
 	ov.WindowHours, ov.RepoWindowHours = hours, repoHours
@@ -476,9 +478,10 @@ type storageSettingsRequest struct {
 	CacheHours *float64 `json:"cache_hours"`
 	MinFreeMB  *int     `json:"min_free_mb"`
 	// 意图收敛：record = 只记录不删（默认），delete = 记录完就整片删。
-	CleanupMode         *string `json:"cleanup_mode"`
-	CleanupDelaySeconds *int    `json:"cleanup_delay_seconds"`
-	RecordRetentionDays *int    `json:"record_retention_days"`
+	CleanupMode                   *string `json:"cleanup_mode"`
+	CleanupDelaySeconds           *int    `json:"cleanup_delay_seconds"`
+	RecordRetentionDays           *int    `json:"record_retention_days"`
+	WorkerTranscriptRetentionDays *int    `json:"worker_transcript_retention_days"`
 }
 
 // storageSaveSettings 调自动清理的两个参数。
@@ -495,7 +498,8 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.CacheHours == nil && body.MinFreeMB == nil &&
-		body.CleanupMode == nil && body.CleanupDelaySeconds == nil && body.RecordRetentionDays == nil {
+		body.CleanupMode == nil && body.CleanupDelaySeconds == nil &&
+		body.RecordRetentionDays == nil && body.WorkerTranscriptRetentionDays == nil {
 		writeErr(w, 400, "至少要给一个要修改的参数")
 		return
 	}
@@ -551,6 +555,16 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.WorkerTranscriptRetentionDays != nil {
+		if *body.WorkerTranscriptRetentionDays < 0 || *body.WorkerTranscriptRetentionDays > 3650 {
+			writeErr(w, 400, "worker_transcript_retention_days 必须在 0..3650 之间（0 = 永久保留）")
+			return
+		}
+		if err := s.m.SetWorkerTranscriptRetentionDays(*body.WorkerTranscriptRetentionDays); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	// 窗口变了，缓存里的「可回收」数字是按旧窗口算的，作废重扫。
 	s.storage.mu.Lock()
 	s.storage.at = time.Time{}
@@ -571,11 +585,12 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[storage] 自动清理参数已更新：窗口 %gh，紧急阈值 %d MB，收敛模式 %s，收敛延迟 %ds",
 		s.m.workspaceCacheHours(), s.m.workspaceMinFreeMB(), s.m.cleanupMode(), int(s.m.cleanupDelay()/time.Second))
 	writeJSON(w, 200, map[string]any{
-		"cache_hours":           s.m.workspaceCacheHours(),
-		"min_free_mb":           s.m.workspaceMinFreeMB(),
-		"cleanup_mode":          s.m.cleanupMode(),
-		"cleanup_delay_seconds": int(s.m.cleanupDelay() / time.Second),
-		"record_retention_days": s.m.recordRetentionDays(),
+		"cache_hours":                      s.m.workspaceCacheHours(),
+		"min_free_mb":                      s.m.workspaceMinFreeMB(),
+		"cleanup_mode":                     s.m.cleanupMode(),
+		"cleanup_delay_seconds":            int(s.m.cleanupDelay() / time.Second),
+		"record_retention_days":            s.m.recordRetentionDays(),
+		"worker_transcript_retention_days": s.m.workerTranscriptRetentionDays(),
 	})
 }
 

@@ -46,6 +46,14 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d /root/.cache/ms-playwright ]; 
 	PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 	export PLAYWRIGHT_BROWSERS_PATH
 fi
+if [ -z "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-}" ]; then
+	PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+	export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
+fi
+if [ -z "${PIP_NO_CACHE_DIR:-}" ]; then
+	PIP_NO_CACHE_DIR=1
+	export PIP_NO_CACHE_DIR
+fi
 
 # 根据容器 cgroup 内存限额自动设置 GOMEMLIMIT（仅在用户未显式配置时生效）。
 # 为什么必须做：Go 默认按 100% GOGC 扩容，在 2G–4G 容器里还要与共享 Chromium、

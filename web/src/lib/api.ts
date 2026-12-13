@@ -344,6 +344,7 @@ export interface SystemResources {
   disk: { path: string; total: number; used: number; free: number; percent: number };
   host: { uptime: number; hostname: string; platform: string };
   process: { heap_mb: number; goroutines: number };
+  pressure?: { level: "normal" | "elevated" | "critical" | string; reasons: string[] };
   history: ResourceSample[];
   at: number;
 }
@@ -384,6 +385,7 @@ export interface StorageOverview {
   cleanup_mode: "record" | "delete";
   cleanup_delay_seconds: number;
   record_retention_days: number;
+  worker_transcript_retention_days?: number;
   categories: string[];
   labels: Record<string, string>;
   tasks: StorageTaskRow[];
@@ -462,6 +464,7 @@ export const api = {
     cleanup_mode?: "record" | "delete";
     cleanup_delay_seconds?: number;
     record_retention_days?: number;
+    worker_transcript_retention_days?: number;
   }) =>
     post<{
       cache_hours: number;
@@ -469,6 +472,7 @@ export const api = {
       cleanup_mode: "record" | "delete";
       cleanup_delay_seconds: number;
       record_retention_days: number;
+      worker_transcript_retention_days: number;
     }>("/storage/settings", body),
   // 手动快速清理：只清已结束意图的派生目录（源码副本/解包/构建/临时），
   // 保留 cmd-output、screenshots、artifacts、releases。

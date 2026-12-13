@@ -106,6 +106,35 @@ func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {
 	if got := lane.Stats().EffectiveMax; got != 32 {
 		t.Fatalf("Normal recovery should restore lane cap to 32, got %d", got)
 	}
+	if lvl, reasons := p.Snapshot(); lvl != "normal" || len(reasons) != 0 {
+		t.Fatalf("expected normal snapshot with empty reasons, got lvl=%q reasons=%v", lvl, reasons)
+	}
+
+	// Disk critical triggers Snapshot reasons and critical disk emergency hook.
+	var hookCritical atomic.Bool
+	hookDone := make(chan struct{}, 1)
+	p.RegisterDiskEmergencyHook(func(critical bool) {
+		hookCritical.Store(critical)
+		select {
+		case hookDone <- struct{}{}:
+		default:
+		}
+	})
+	snap.Disk.Total = 60 << 30
+	snap.Disk.Free = 2 << 30
+	snap.Disk.Percent = 96
+	p.Update(snap)
+	if lvl, reasons := p.Snapshot(); lvl != "critical" || len(reasons) == 0 {
+		t.Fatalf("expected critical snapshot with disk reason, got lvl=%q reasons=%v", lvl, reasons)
+	}
+	select {
+	case <-hookDone:
+		if !hookCritical.Load() {
+			t.Fatal("expected disk emergency hook to receive critical=true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("disk emergency hook was not invoked")
+	}
 }
 
 func TestGuardPolicy1000WorkersFIFONoThunderingHerd(t *testing.T) {

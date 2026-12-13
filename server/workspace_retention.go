@@ -61,6 +61,14 @@ const (
 	// 放宽成「10 分钟没动过」，先把盘救回来（包含 work/、repos/、downloads/）。
 	emergencyWindow = 10 * time.Minute
 
+	// criticalEmergencyWindow 是磁盘跌破红线（<3GiB 或 >=92%）时的极速回收窗口（2 分钟），
+	// 用于在脚本短时间高速 git clone 时抢在 100% 之前滚掉刚扫完的仓库。
+	criticalEmergencyWindow = 2 * time.Minute
+
+	// settingWorkerTranscriptDays 控制过期的 worker 一次性明细 JSONL（exp*-worker-i*.jsonl）
+	// 的保留天数。0 = 关闭（默认关闭，不删任何 transcript）；main/planner/conv 永不自动删。
+	settingWorkerTranscriptDays = "tasks.worker_transcript_retention_days"
+
 	// 每 5 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
 	// 频率更高才能在脚本狂 clone 时及时把已完成子目录滚掉。
 	workspaceRetentionInterval = 5 * time.Minute
@@ -392,7 +400,7 @@ func (m *Manager) startWorkspaceRetention() {
 		return
 	}
 	var cleanMu sync.Mutex
-	clean := func(forceEmergency bool) {
+	clean := func(forceEmergency, criticalDisk bool) {
 		if !cleanMu.TryLock() {
 			return
 		}
@@ -405,12 +413,12 @@ func (m *Manager) startWorkspaceRetention() {
 			}
 			hours = defaultWorkspaceCacheHours
 		}
-		// 磁盘紧张时把窗口缩短到 emergencyWindow。读不到剩余空间时
-		// retentionWindow 会保守地返回正常窗口，不会因为一次 statfs 失败
-		// 就突然改成激进清理。
+		// 磁盘紧张时把窗口缩短到 emergencyWindow；跌破红线（criticalDisk）时进一步缩短到 2 分钟。
 		free, _ := diskFreeBytes(m.dir)
 		window := retentionWindow(hours, free, m.workspaceMinFreeMB())
-		if forceEmergency && (window <= 0 || emergencyWindow < window) {
+		if criticalDisk && (window <= 0 || criticalEmergencyWindow < window) {
+			window = criticalEmergencyWindow
+		} else if forceEmergency && (window <= 0 || emergencyWindow < window) {
 			window = emergencyWindow
 		}
 		if window <= 0 {
@@ -434,10 +442,16 @@ func (m *Manager) startWorkspaceRetention() {
 			log.Printf("[workspace-retention] 已清理 %d 个外部缓存目录，释放 %.1f MB",
 				cn, float64(cfreed)/1048576)
 		}
-		// /tmp 下超龄大临时文件（如 agent 误落 /tmp 的数百 MB 导出文本）。
+		// /tmp 下超龄大临时文件与残留 playwright profile 目录。
 		if tn, tfreed := purgeStaleTmpFiles(os.TempDir(), window); tn > 0 {
-			log.Printf("[workspace-retention] 已清理 %d 个 /tmp 超龄大临时文件，释放 %.1f MB",
+			log.Printf("[workspace-retention] 已清理 %d 个 /tmp 超龄临时条目，释放 %.1f MB",
 				tn, float64(tfreed)/1048576)
+		}
+		// 可选：按天清理过期且主 Agent 不读的 worker 原始明细（exp*-worker-i*.jsonl）。
+		// 默认 0 = 关闭；main / planner / conv 永不触碰，不影响历史任务复盘与对话。
+		if wn, wfreed := m.purgeExpiredWorkerTranscripts(); wn > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 个过期 worker transcript，释放 %.1f MB",
+				wn, float64(wfreed)/1048576)
 		}
 		// tasks/ 下库里已经没有任务的整片目录。DB 驱动的路径永远碰不到它们。
 		if on, ofreed, err := m.purgeOrphanTaskDirs(window); err != nil {
@@ -447,21 +461,118 @@ func (m *Manager) startWorkspaceRetention() {
 				on, float64(ofreed)/1048576)
 		}
 	}
-	sysPressure.RegisterDiskEmergencyHook(func() {
-		clean(true)
+	sysPressure.RegisterDiskEmergencyHook(func(critical bool) {
+		clean(true, critical)
 	})
-	clean(false)
+	clean(false, false)
 	go func() {
 		t := time.NewTicker(workspaceRetentionInterval)
 		defer t.Stop()
 		for range t.C {
-			clean(false)
+			clean(false, false)
 		}
 	}()
 }
 
-// purgeStaleTmpFiles 清理临时目录下体积 >= workspaceTmpMinBytes 且已过静默期的普通文件。
-// 只看顶层普通文件（不递归、不碰目录/socket/正在写入的文件），防止 agent 往 /tmp 扔大文件把容器可写层写爆。
+// workerTranscriptRetentionDays 读取过期 worker 原始明细的保留天数（0 = 永久保留，默认 0）。
+func (m *Manager) workerTranscriptRetentionDays() int {
+	if m == nil || m.pg == nil {
+		return 0
+	}
+	v, ok, err := m.pg.GetSetting(settingWorkerTranscriptDays)
+	if err != nil || !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// SetWorkerTranscriptRetentionDays 设置过期 worker 原始明细的保留天数（0 = 关闭/永久保留）。
+func (m *Manager) SetWorkerTranscriptRetentionDays(days int) error {
+	if days < 0 {
+		days = 0
+	}
+	return m.pg.SetSetting(settingWorkerTranscriptDays, strconv.Itoa(days))
+}
+
+// purgeExpiredWorkerTranscripts 清理超过保留天数且已静默的 worker 原始明细（exp<id>-worker-i<id>.jsonl
+// 及其同名 sidechain 目录）。绝不动 main / planner / conv / btw 等任何主对话或报告记录。
+func (m *Manager) purgeExpiredWorkerTranscripts() (int, int64) {
+	days := m.workerTranscriptRetentionDays()
+	if days <= 0 || m == nil || m.dir == "" {
+		return 0, 0
+	}
+	return purgeExpiredWorkerTranscriptsInDir(filepath.Join(m.dir, "transcripts"), time.Now().AddDate(0, 0, -days))
+}
+
+func isWorkerIntentTranscriptName(name string) bool {
+	base := strings.TrimSuffix(name, ".jsonl")
+	if !strings.HasPrefix(base, "exp") {
+		return false
+	}
+	idx := strings.Index(base, "-worker-i")
+	if idx <= 3 {
+		return false
+	}
+	expPart := base[3:idx]
+	intentPart := base[idx+len("-worker-i"):]
+	return isAllDigits(expPart) && isAllDigits(intentPart)
+}
+
+func purgeExpiredWorkerTranscriptsInDir(transcriptDir string, cutoff time.Time) (int, int64) {
+	entries, err := os.ReadDir(transcriptDir)
+	if err != nil {
+		return 0, 0
+	}
+	var (
+		n     int
+		freed int64
+	)
+	for _, e := range entries {
+		name := e.Name()
+		if !isWorkerIntentTranscriptName(name) {
+			continue
+		}
+		p := filepath.Join(transcriptDir, name)
+		if e.IsDir() {
+			idle, sz, _ := dirIdleAndSize(p, cutoff)
+			if !idle {
+				continue
+			}
+			if sz == 0 {
+				if info, ierr := e.Info(); ierr != nil || info.ModTime().After(cutoff) {
+					continue
+				}
+			}
+			if err := os.RemoveAll(p); err != nil {
+				continue
+			}
+			n++
+			freed += sz
+			continue
+		}
+		if !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+			continue
+		}
+		if err := os.Remove(p); err != nil {
+			continue
+		}
+		n++
+		freed += info.Size()
+	}
+	return n, freed
+}
+
+// purgeStaleTmpFiles 清理临时目录下：
+//  1. 顶层体积 >= workspaceTmpMinBytes 且已过静默期的普通文件；
+//  2. 残留且已过静默期的 `playwright_chromiumdev_profile-*` 临时浏览器目录。
 func purgeStaleTmpFiles(tmpDir string, window time.Duration) (int, int64) {
 	if tmpDir == "" || window <= 0 {
 		return 0, 0
@@ -476,7 +587,28 @@ func purgeStaleTmpFiles(tmpDir string, window time.Duration) (int, int64) {
 		freed int64
 	)
 	for _, e := range entries {
-		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		p := filepath.Join(tmpDir, e.Name())
+		if e.IsDir() {
+			if !strings.HasPrefix(e.Name(), "playwright_chromiumdev_profile-") {
+				continue
+			}
+			idle, sz, _ := dirIdleAndSize(p, cutoff)
+			if !idle {
+				continue
+			}
+			if sz == 0 {
+				if info, ierr := e.Info(); ierr != nil || info.ModTime().After(cutoff) {
+					continue
+				}
+			}
+			if err := os.RemoveAll(p); err != nil {
+				continue
+			}
+			n++
+			freed += sz
 			continue
 		}
 		info, err := e.Info()
@@ -486,7 +618,6 @@ func purgeStaleTmpFiles(tmpDir string, window time.Duration) (int, int64) {
 		if info.Size() < workspaceTmpMinBytes || info.ModTime().After(cutoff) {
 			continue
 		}
-		p := filepath.Join(tmpDir, e.Name())
 		if err := os.Remove(p); err != nil {
 			continue
 		}
