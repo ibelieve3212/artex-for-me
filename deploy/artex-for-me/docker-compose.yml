@@ -185,7 +185,9 @@ services:
         soft: 65536
         hard: 65536
     mem_limit: ${APP_MEM_LIMIT:-8g}
-    memswap_limit: ${APP_MEM_LIMIT:-8g}
+    # 默认等于 APP_MEM_LIMIT（禁用 swap）；小内存机器（如 2g）建议配 APP_MEMSWAP_LIMIT=2560m
+    # 留 512m swap 缓冲，避免瞬时内存尖峰直接触发内核 OOM Kill 而不给背压调度留时间。
+    memswap_limit: ${APP_MEMSWAP_LIMIT:-${APP_MEM_LIMIT:-8g}}
     logging:
       driver: json-file
       options: {max-size: "20m", max-file: "3"}
