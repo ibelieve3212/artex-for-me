@@ -164,21 +164,24 @@ func TestPruneWorkspaceDirRemovesArchives(t *testing.T) {
 func TestRetentionWindow(t *testing.T) {
 	cases := []struct {
 		name    string
-		hours   int
+		hours   float64
 		free    int64
 		minFree int
 		want    time.Duration
 	}{
 		{"关闭", 0, 10 << 30, 3000, 0},
 		{"磁盘充裕", 6, 10 << 30, 3000, 6 * time.Hour},
+		{"小数窗口 0.5 小时", 0.5, 10 << 30, 3000, 30 * time.Minute},
 		{"低于阈值进紧急模式", 6, 1 << 30, 3000, emergencyWindow},
+		{"小数窗口高于紧急窗口仍进紧急模式", 0.5, 1 << 30, 3000, emergencyWindow},
+		{"小数窗口已短于紧急窗口保持原值", 0.1, 1 << 30, 3000, 6 * time.Minute},
 		{"阈值设 0 = 关闭紧急模式", 6, 1 << 20, 0, 6 * time.Hour},
 		{"读不到剩余空间按正常窗口", 6, 0, 3000, 6 * time.Hour},
 		{"自定义窗口", 2, 10 << 30, 3000, 2 * time.Hour},
 	}
 	for _, c := range cases {
 		if got := retentionWindow(c.hours, c.free, c.minFree); got != c.want {
-			t.Errorf("%s: retentionWindow(%d, %d, %d)=%v，期望 %v",
+			t.Errorf("%s: retentionWindow(%g, %d, %d)=%v，期望 %v",
 				c.name, c.hours, c.free, c.minFree, got, c.want)
 		}
 	}
@@ -321,27 +324,33 @@ func TestWorkspaceCacheHoursClamp(t *testing.T) {
 	}()
 
 	if got := m.workspaceCacheHours(); got != defaultWorkspaceCacheHours {
-		t.Errorf("未设置时应回落到默认 %d，实际 %d", defaultWorkspaceCacheHours, got)
+		t.Errorf("未设置时应回落到默认 %d，实际 %g", defaultWorkspaceCacheHours, got)
 	}
 	for _, bad := range []string{"abc", "", "-5", "  "} {
 		if err := m.pg.SetSetting(settingWorkspaceCacheHours, bad); err != nil {
 			t.Fatal(err)
 		}
 		if got := m.workspaceCacheHours(); got != defaultWorkspaceCacheHours {
-			t.Errorf("非法值 %q 应回落默认 %d，实际 %d", bad, defaultWorkspaceCacheHours, got)
+			t.Errorf("非法值 %q 应回落默认 %d，实际 %g", bad, defaultWorkspaceCacheHours, got)
 		}
 	}
 	if err := m.SetWorkspaceCacheHours(-3); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.workspaceCacheHours(); got != 0 {
-		t.Errorf("负数应夹到 0（关闭），实际 %d", got)
+		t.Errorf("负数应夹到 0（关闭），实际 %g", got)
+	}
+	if err := m.SetWorkspaceCacheHours(0.5); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.workspaceCacheHours(); got != 0.5 {
+		t.Errorf("应读到 0.5，实际 %g", got)
 	}
 	if err := m.SetWorkspaceCacheHours(12); err != nil {
 		t.Fatal(err)
 	}
 	if got := m.workspaceCacheHours(); got != 12 {
-		t.Errorf("应读到 12，实际 %d", got)
+		t.Errorf("应读到 12，实际 %g", got)
 	}
 }
 

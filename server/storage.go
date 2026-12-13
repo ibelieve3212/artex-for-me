@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -65,12 +67,12 @@ type storageOverview struct {
 	FreeBytes       int64     `json:"free_bytes"`
 	DiskBytes       int64     `json:"disk_bytes"`
 	TasksBytes      int64     `json:"tasks_bytes"`
-	WindowHours     int       `json:"window_hours"`
-	RepoWindowHours int       `json:"repo_window_hours"`
+	WindowHours     float64   `json:"window_hours"`
+	RepoWindowHours float64   `json:"repo_window_hours"`
 	// CacheHours / MinFreeMB 是自动清理的两个可调参数（原值，0 有特殊含义：
-	// CacheHours=0 关闭自动清理，MinFreeMB=0 关闭紧急模式）。
-	CacheHours int `json:"cache_hours"`
-	MinFreeMB  int `json:"min_free_mb"`
+	// CacheHours=0 关闭自动清理，MinFreeMB=0 关闭紧急模式；CacheHours 支持如 0.5 这样的小数）。
+	CacheHours float64 `json:"cache_hours"`
+	MinFreeMB  int     `json:"min_free_mb"`
 	// 意图收敛的三个参数：模式（record / delete）、结束后延迟多少秒开始收敛、
 	// 记录保留多少天。
 	CleanupMode         string            `json:"cleanup_mode"`
@@ -170,7 +172,7 @@ func (s *Server) storageTriggerScan() {
 
 // storageWindow 返回本轮用的两个静默期。ignoreIdle 时都归零 ——
 // 只对已结束意图生效，所以「忽略静默期」不会碰到正在写的东西。
-func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours int, cacheCutoff, repoCutoff time.Time) {
+func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours float64, cacheCutoff, repoCutoff time.Time) {
 	hours = s.m.workspaceCacheHours()
 	if hours <= 0 {
 		// 自动清理关掉时这一页仍然要能看能清 —— 人工触发是显式动作，
@@ -187,8 +189,8 @@ func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours int, cacheCuto
 	}
 	now := time.Now()
 	return hours, repoHours,
-		now.Add(-time.Duration(hours) * time.Hour),
-		now.Add(-time.Duration(repoHours) * time.Hour)
+		now.Add(-hoursToDuration(hours)),
+		now.Add(-hoursToDuration(repoHours))
 }
 
 // storageIntentSets 读出每个任务的「已结束意图」与「在跑意图」。
@@ -438,8 +440,8 @@ func storageReclaimTotal(ov storageOverview) int64 {
 // storageSettingsRequest 是 POST /api/storage/settings 的请求体。
 // 两个字段都可空：只改一个不必把另一个也传上来。
 type storageSettingsRequest struct {
-	CacheHours *int `json:"cache_hours"`
-	MinFreeMB  *int `json:"min_free_mb"`
+	CacheHours *float64 `json:"cache_hours"`
+	MinFreeMB  *int     `json:"min_free_mb"`
 	// 意图收敛：record = 只记录不删（默认），delete = 记录完就整片删。
 	CleanupMode         *string `json:"cleanup_mode"`
 	CleanupDelaySeconds *int    `json:"cleanup_delay_seconds"`
@@ -465,8 +467,9 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if body.CacheHours != nil {
-		if *body.CacheHours < 0 || *body.CacheHours > 24*30 {
-			writeErr(w, 400, "cache_hours 必须在 0..720 之间（0 = 关闭自动清理）")
+		if math.IsNaN(*body.CacheHours) || math.IsInf(*body.CacheHours, 0) ||
+			*body.CacheHours < 0 || *body.CacheHours > 24*30 {
+			writeErr(w, 400, "cache_hours 必须在 0..720 之间（支持小数，如 0.5；0 = 关闭自动清理）")
 			return
 		}
 		if err := s.m.SetWorkspaceCacheHours(*body.CacheHours); err != nil {
@@ -519,8 +522,21 @@ func (s *Server) storageSaveSettings(w http.ResponseWriter, r *http.Request) {
 	s.storage.mu.Lock()
 	s.storage.at = time.Time{}
 	s.storage.mu.Unlock()
-	log.Printf("[storage] 自动清理参数已更新：窗口 %dh，紧急阈值 %d MB",
-		s.m.workspaceCacheHours(), s.m.workspaceMinFreeMB())
+	// 切到 delete 模式时立刻在后台补删一轮已记录但未删的老工作区，不用干等下一轮 10 分钟定时器。
+	if body.CleanupMode != nil && s.m.cleanupMode() == cleanupModeDelete {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+			if pd, pfreed, perr := s.m.purgeRecordedWorkspaces(ctx, 5000); perr != nil {
+				log.Printf("[intent-converge] 切换模式后补删失败: %v", perr)
+			} else if pd > 0 {
+				log.Printf("[intent-converge] 切换 delete 模式后补删 %d 个已记录工作区，释放 %.1f MB",
+					pd, float64(pfreed)/1048576)
+			}
+		}()
+	}
+	log.Printf("[storage] 自动清理参数已更新：窗口 %gh，紧急阈值 %d MB，收敛模式 %s，收敛延迟 %ds",
+		s.m.workspaceCacheHours(), s.m.workspaceMinFreeMB(), s.m.cleanupMode(), int(s.m.cleanupDelay()/time.Second))
 	writeJSON(w, 200, map[string]any{
 		"cache_hours":           s.m.workspaceCacheHours(),
 		"min_free_mb":           s.m.workspaceMinFreeMB(),

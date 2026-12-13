@@ -665,7 +665,7 @@ func (m *Manager) convergeOnce(ctx context.Context, maxRecords int) (records int
 			if _, statErr := os.Stat(dir); statErr != nil {
 				// 工作区早就没了（存量回填的绝大多数）。不生成记录，只断掉重试。
 				row := db.IntentRecord{
-					TaskID: c.taskID, IntentID: c.intentID, State: c.state,
+					TaskID: c.taskID, IntentID: c.intentID, Kind: recordKindIntent, State: c.state,
 					Summary: c.summary, Missing: true,
 					Error: "工作区不存在，已跳过", CompletedAt: &c.completed,
 				}
@@ -680,7 +680,7 @@ func (m *Manager) convergeOnce(ctx context.Context, maxRecords int) (records int
 			doc, buildErr := m.buildIntentRecord(c)
 			path := recordPath(m.dir, c.taskID, c.intentID)
 			row := db.IntentRecord{
-				TaskID: c.taskID, IntentID: c.intentID, State: c.state,
+				TaskID: c.taskID, IntentID: c.intentID, Kind: recordKindIntent, State: c.state,
 				Summary: c.summary, RecordPath: path,
 				FileCount: doc.Totals.Files, TotalBytes: doc.Totals.Bytes,
 				Degraded: doc.Degraded, CompletedAt: &c.completed,
@@ -941,6 +941,143 @@ func (m *Manager) convergeTaskRootsOnce(ctx context.Context, limit int) (records
 	return records, freed, nil
 }
 
+// purgeRecordedWorkspaces 补删「已经在 record 模式下留过记录、但工作区还没删」的老目录。
+//
+// 用户从 record 切到 delete 后，loadConvergeCandidates 的 NOT EXISTS 会跳过已有记录行，
+// 导致切换前攒下来的几千个已记录工作区永远躺在盘上。这里只在 mode=delete 时跑，
+// 逐个校验记录文件存在且非空，再按意图/任务根两种口径做删除并把 deleted=true 写回索引。
+func (m *Manager) purgeRecordedWorkspaces(ctx context.Context, limit int) (deleted int, freed int64, err error) {
+	if m == nil || m.pg == nil || m.dir == "" || m.cleanupMode() != cleanupModeDelete {
+		return 0, 0, nil
+	}
+	if limit <= 0 {
+		limit = convergeBatchLimit
+	}
+	// 用 cursor(id > afterID) 翻页，避免遇到「被进程占用而跳过」的行时反复卡在同一批。
+	var afterID int64
+	for pass := 0; pass < 64 && deleted < limit; pass++ {
+		rows, qErr := m.pg.QueryContext(ctx, `
+			SELECT r.id, r.task_id, r.intent_id, COALESCE(NULLIF(r.kind,''), 'intent'), r.record_path
+			FROM intent_records r
+			JOIN tasks t ON t.id = r.task_id
+			LEFT JOIN exploration_nodes n
+			  ON r.intent_id > 0 AND n.id = r.intent_id AND n.exploration_id = t.exploration_id
+			WHERE t.deleted_at IS NULL
+			  AND r.id > $1
+			  AND r.deleted = false
+			  AND r.missing = false
+			  AND r.record_path <> ''
+			  AND (
+			      (r.intent_id > 0 AND n.kind = 'intent' AND n.state IN ('done','blocked','exhausted','stopped'))
+			      OR (r.intent_id = 0 AND r.kind = 'task_root'
+			          AND NOT EXISTS (SELECT 1 FROM exploration_nodes a
+			                          WHERE a.exploration_id = t.exploration_id AND a.kind = 'intent'
+			                            AND a.state IN ('open','running')))
+			  )
+			ORDER BY r.id
+			LIMIT $2`, afterID, convergeBatchLimit)
+		if qErr != nil {
+			return deleted, freed, qErr
+		}
+		type item struct {
+			id         int64
+			taskID     int64
+			intentID   int64
+			kind       string
+			recordPath string
+		}
+		var batch []item
+		for rows.Next() {
+			var it item
+			if scanErr := rows.Scan(&it.id, &it.taskID, &it.intentID, &it.kind, &it.recordPath); scanErr != nil {
+				continue
+			}
+			batch = append(batch, it)
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return deleted, freed, rowsErr
+		}
+		if len(batch) == 0 {
+			break
+		}
+		for _, it := range batch {
+			afterID = it.id
+			if deleted >= limit {
+				break
+			}
+			// 记录文件必须真实存在且非空，否则不动工作区。
+			recInfo, recErr := os.Stat(it.recordPath)
+			if recErr != nil || recInfo.IsDir() || recInfo.Size() <= 0 {
+				_ = m.pg.SetIntentRecordError(ctx, it.id, "记录文件缺失或为空，跳过补删")
+				continue
+			}
+			if it.kind == recordKindTaskRoot && it.intentID == 0 {
+				taskDir := filepath.Join(m.dir, "tasks", strconv.FormatInt(it.taskID, 10))
+				if info, statErr := os.Stat(taskDir); statErr != nil || !info.IsDir() {
+					_ = m.pg.MarkIntentRecordDeleted(ctx, it.id, 0)
+					deleted++
+					continue
+				}
+				entries, readErr := plannerEntries(taskDir)
+				if readErr != nil {
+					continue
+				}
+				if len(entries) == 0 {
+					_ = m.pg.MarkIntentRecordDeleted(ctx, it.id, 0)
+					deleted++
+					continue
+				}
+				if workspaceHeldOpen(taskDir) {
+					_ = m.pg.SetIntentRecordError(ctx, it.id, "仍有进程的工作目录在这里，本轮跳过补删")
+					continue
+				}
+				var planned int64
+				for _, p := range entries {
+					planned += pathSize(p)
+				}
+				ok := true
+				for _, p := range entries {
+					if rmErr := os.RemoveAll(p); rmErr != nil {
+						ok = false
+						_ = m.pg.SetIntentRecordError(ctx, it.id, "补删失败: "+rmErr.Error())
+					}
+				}
+				if ok {
+					_ = m.pg.MarkIntentRecordDeleted(ctx, it.id, planned)
+					freed += planned
+					deleted++
+				}
+				continue
+			}
+
+			dir := filepath.Join(m.dir, "tasks", strconv.FormatInt(it.taskID, 10),
+				"i"+strconv.FormatInt(it.intentID, 10))
+			info, statErr := os.Stat(dir)
+			if statErr != nil || !info.IsDir() {
+				// 工作区已不在盘上（比如手动抢救删过），把索引状态对齐成 deleted=true。
+				_ = m.pg.MarkIntentRecordDeleted(ctx, it.id, 0)
+				deleted++
+				continue
+			}
+			if workspaceHeldOpen(dir) {
+				_ = m.pg.SetIntentRecordError(ctx, it.id, "仍有进程的工作目录在这里，本轮跳过补删")
+				continue
+			}
+			sz := pathSize(dir)
+			if rmErr := os.RemoveAll(dir); rmErr != nil {
+				_ = m.pg.SetIntentRecordError(ctx, it.id, "补删失败: "+rmErr.Error())
+				continue
+			}
+			_ = m.pg.MarkIntentRecordDeleted(ctx, it.id, sz)
+			freed += sz
+			deleted++
+		}
+	}
+	return deleted, freed, nil
+}
+
 // startIntentConvergence 启动即跑一轮，之后随例行清理同一个节奏。
 func (m *Manager) startIntentConvergence() {
 	if m == nil || m.pg == nil || m.dir == "" {
@@ -965,6 +1102,13 @@ func (m *Manager) startIntentConvergence() {
 		} else if tr > 0 {
 			log.Printf("[intent-converge] 任务工作区收敛 %d 个，释放 %.1f MB（模式 %s）",
 				tr, float64(tfreed)/1048576, m.cleanupMode())
+		}
+		// 切到 delete 模式后，把之前在 record 模式下留过记录的老工作区一并补删。
+		if pd, pfreed, perr := m.purgeRecordedWorkspaces(ctx, maxRecords); perr != nil {
+			log.Printf("[intent-converge] 补删已记录工作区失败: %v", perr)
+		} else if pd > 0 {
+			log.Printf("[intent-converge] 补删 %d 个已记录工作区，释放 %.1f MB",
+				pd, float64(pfreed)/1048576)
 		}
 		m.pruneIntentRecords(ctx)
 	}
@@ -1056,6 +1200,18 @@ func (s *Server) storageConverge(w http.ResponseWriter, r *http.Request) {
 		} else {
 			log.Printf("[intent-converge] 手动触发：收敛 %d 个、跳过 %d 个，释放 %.1f MB",
 				n, skipped, float64(freed)/1048576)
+		}
+		if tr, tfreed, terr := s.m.convergeTaskRootsOnce(ctx, 200); terr != nil {
+			log.Printf("[intent-converge] 手动触发任务工作区失败: %v", terr)
+		} else if tr > 0 {
+			log.Printf("[intent-converge] 手动触发任务工作区：%d 个，释放 %.1f MB",
+				tr, float64(tfreed)/1048576)
+		}
+		if pd, pfreed, perr := s.m.purgeRecordedWorkspaces(ctx, 5000); perr != nil {
+			log.Printf("[intent-converge] 手动补删已记录工作区失败: %v", perr)
+		} else if pd > 0 {
+			log.Printf("[intent-converge] 手动补删已记录工作区：%d 个，释放 %.1f MB",
+				pd, float64(pfreed)/1048576)
 		}
 	}()
 	writeJSON(w, 202, map[string]any{"started": true, "mode": s.m.cleanupMode()})

@@ -58,6 +58,9 @@ func scanIntentRecord(row interface{ Scan(...any) error }) (*IntentRecord, error
 // SaveIntentRecord 写入或更新索引。同一个 (task,intent) 只保留一条：
 // 收敛失败重试时更新 error，成功时补上路径与体积。
 func (d *DB) SaveIntentRecord(ctx context.Context, r IntentRecord) error {
+	if r.Kind == "" {
+		r.Kind = "intent"
+	}
 	_, err := d.ExecContext(ctx, `
 INSERT INTO intent_records(task_id,intent_id,kind,state,summary,record_path,file_count,
 	total_bytes,freed_bytes,deleted,degraded,missing,search_text,error,completed_at)
@@ -110,6 +113,23 @@ FROM intent_records WHERE missing=false ORDER BY id DESC LIMIT $1`, limit)
 func (d *DB) GetIntentRecord(ctx context.Context, id int64) (*IntentRecord, error) {
 	return scanIntentRecord(d.QueryRowContext(ctx, `SELECT `+intentRecordCols+`
 FROM intent_records WHERE id=$1`, id))
+}
+
+// MarkIntentRecordDeleted 在补删已记录工作区成功后只更新删除字段，
+// 不覆盖原本的摘要、清单统计与检索文本。
+func (d *DB) MarkIntentRecordDeleted(ctx context.Context, id int64, freedBytes int64) error {
+	_, err := d.ExecContext(ctx, `
+UPDATE intent_records
+SET deleted = true, freed_bytes = $2, error = ''
+WHERE id = $1`, id, freedBytes)
+	return err
+}
+
+// SetIntentRecordError 记录补删阶段遇到的非致命错误（如目录被进程占用）。
+func (d *DB) SetIntentRecordError(ctx context.Context, id int64, msg string) error {
+	_, err := d.ExecContext(ctx, `
+UPDATE intent_records SET error = $2 WHERE id = $1`, id, msg)
+	return err
 }
 
 // SearchIntentRecords 按关键词检索意图记录，给 agent 的 intent_recall 用。

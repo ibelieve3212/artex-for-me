@@ -96,9 +96,10 @@ export default function StoragePage() {
   const [categories, setCategories] = React.useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = React.useState(false);
   const [ignoreIdle, setIgnoreIdle] = React.useState(false);
-  // 自动清理的两个参数。初值从 overview 带回来，保存后以后端返回值为准。
+  // 自动清理与意图收敛的可调参数。初值从 overview 带回来，保存后以后端返回值为准。
   const [cacheHours, setCacheHours] = React.useState<string>("6");
   const [minFreeMB, setMinFreeMB] = React.useState<string>("3000");
+  const [cleanupDelay, setCleanupDelay] = React.useState<string>("120");
   const [savingSettings, setSavingSettings] = React.useState(false);
   // 手动快速清理：不选任务、不等倒计时，直接清已结束意图里的派生目录。
   const [quickOpen, setQuickOpen] = React.useState(false);
@@ -148,6 +149,7 @@ export default function StoragePage() {
     seeded.current = true;
     setCacheHours(String(ov.cache_hours ?? 6));
     setMinFreeMB(String(ov.min_free_mb ?? 3000));
+    setCleanupDelay(String(ov.cleanup_delay_seconds ?? 120));
     setCleanupDelete(ov.cleanup_mode === "delete");
   }, [ov]);
 
@@ -186,19 +188,22 @@ export default function StoragePage() {
   const saveSettings = async () => {
     const h = Number(cacheHours);
     const mb = Number(minFreeMB);
-    if (!Number.isFinite(h) || !Number.isFinite(mb) || h < 0 || mb < 0) {
-      toast.error("两个值都必须是非负数字");
+    const delay = Number(cleanupDelay);
+    if (!Number.isFinite(h) || !Number.isFinite(mb) || !Number.isFinite(delay) || h < 0 || mb < 0 || delay < 0) {
+      toast.error("参数都必须是非负数字");
       return;
     }
     setSavingSettings(true);
     try {
       const res = await api.storageSaveSettings({
-        cache_hours: Math.round(h),
+        cache_hours: Math.round(h * 100) / 100,
         min_free_mb: Math.round(mb),
         cleanup_mode: cleanupDelete ? "delete" : "record",
+        cleanup_delay_seconds: Math.round(delay),
       });
       setCacheHours(String(res.cache_hours));
       setMinFreeMB(String(res.min_free_mb));
+      setCleanupDelay(String(res.cleanup_delay_seconds));
       setCleanupDelete(res.cleanup_mode === "delete");
       toast.success("已保存，自动清理下一轮生效");
       void load(true);
@@ -370,17 +375,17 @@ export default function StoragePage() {
           <div className="flex flex-wrap items-end gap-4">
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-medium text-muted-foreground">
-                自动清理窗口（小时）
+                兜底缓存窗口（小时）
               </label>
               <div className="flex items-center gap-2">
                 <Input
                   className="h-8 w-24"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   value={cacheHours}
                   onChange={(e) => setCacheHours(e.target.value)}
                 />
                 <span className="text-xs text-muted-foreground">
-                  静默满这么多小时才清；0 = 关闭自动清理
+                  支持小数（如 0.5）；0 = 关闭
                 </span>
               </div>
             </div>
@@ -396,13 +401,29 @@ export default function StoragePage() {
                   onChange={(e) => setMinFreeMB(e.target.value)}
                 />
                 <span className="text-xs text-muted-foreground">
-                  可用空间低于此值时窗口缩到 10 分钟；0 = 关闭
+                  低于此值窗口缩到 10 分钟；0 = 关闭
+                </span>
+              </div>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-muted-foreground">
+                收敛延迟（秒）
+              </label>
+              <div className="flex items-center gap-2">
+                <Input
+                  className="h-8 w-24"
+                  inputMode="numeric"
+                  value={cleanupDelay}
+                  onChange={(e) => setCleanupDelay(e.target.value)}
+                />
+                <span className="text-xs text-muted-foreground">
+                  意图结束后等多久留记录并清理
                 </span>
               </div>
             </div>
             <label className="flex cursor-pointer items-center gap-2 pb-2 text-xs text-muted-foreground">
               <Switch checked={cleanupDelete} onCheckedChange={setCleanupDelete} />
-              意图结束后整片删工作区（当前{cleanupDelete ? "：删" : "：只记录"}）
+              意图结束后留记录并整片删工作区（当前{cleanupDelete ? "：删除" : "：只记录"}）
             </label>
             <Button size="sm" variant="outline" disabled={savingSettings} onClick={() => void saveSettings()}>
               {savingSettings ? <Loader2Icon className="mr-1 size-4 animate-spin" /> : null}

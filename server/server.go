@@ -3740,10 +3740,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// 不需要重建 agent 或重启。
 		// 已结束意图工作区的缓存保留窗口（小时）。0 = 关闭。改完下一轮扫描生效，
 		// 不需要重启（清理器每轮重读）。
-		WorkspaceCacheHours *int    `json:"workspace_cache_hours"`
-		NotifyEnabled       *bool   `json:"notify_enabled"`
-		NotifyBaseURL       *string `json:"notify_public_base_url"`
-		NotifyDigestMins    *int    `json:"notify_digest_interval_min"`
+		WorkspaceCacheHours *float64 `json:"workspace_cache_hours"`
+		NotifyEnabled       *bool    `json:"notify_enabled"`
+		NotifyBaseURL       *string  `json:"notify_public_base_url"`
+		NotifyDigestMins    *int     `json:"notify_digest_interval_min"`
 		// 运行期风控/并发开关：落库并立即同步到全局闸门与 config 覆盖层（环境变量钉住的项不受影响）。
 		CmdConcurrency  *int  `json:"cmd_concurrency"`
 		CmdQueueLimit   *int  `json:"cmd_queue_limit"`

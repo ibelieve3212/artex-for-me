@@ -3,6 +3,7 @@ package server
 import (
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -186,8 +187,18 @@ func pathHasDir(root, p string, names map[string]bool) bool {
 	return false
 }
 
-// workspaceCacheHours 读保留窗口。读不到 / 非法 / 负数一律回落默认值。
-func (m *Manager) workspaceCacheHours() int {
+// hoursToDuration 把小时数（支持 0.5 这样的小数）换算成 Duration。
+// <=0 或非有限数一律返回 0。
+func hoursToDuration(hours float64) time.Duration {
+	if hours <= 0 || math.IsNaN(hours) || math.IsInf(hours, 0) {
+		return 0
+	}
+	return time.Duration(math.Round(hours * float64(time.Hour)))
+}
+
+// workspaceCacheHours 读保留窗口（小时，支持如 0.5 这样的小数）。
+// 读不到 / 非法 / 负数一律回落默认值。
+func (m *Manager) workspaceCacheHours() float64 {
 	if m == nil || m.pg == nil {
 		return defaultWorkspaceCacheHours
 	}
@@ -195,19 +206,21 @@ func (m *Manager) workspaceCacheHours() int {
 	if err != nil || !ok {
 		return defaultWorkspaceCacheHours
 	}
-	n, err := strconv.Atoi(strings.TrimSpace(v))
-	if err != nil || n < 0 {
+	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || n < 0 || math.IsNaN(n) || math.IsInf(n, 0) {
 		return defaultWorkspaceCacheHours
 	}
 	return n
 }
 
-// SetWorkspaceCacheHours 写保留窗口（0 = 关闭）。给设置页/命令行用。
-func (m *Manager) SetWorkspaceCacheHours(hours int) error {
-	if hours < 0 {
+// SetWorkspaceCacheHours 写保留窗口（小时，支持小数；0 = 关闭）。给设置页/命令行用。
+func (m *Manager) SetWorkspaceCacheHours(hours float64) error {
+	if hours < 0 || math.IsNaN(hours) || math.IsInf(hours, 0) {
 		hours = 0
 	}
-	return m.pg.SetSetting(settingWorkspaceCacheHours, strconv.Itoa(hours))
+	// 最多保留两位小数，既支持 0.5 / 0.25，又避免浮点尾数 0.30000000000000004 落库。
+	hours = math.Round(hours*100) / 100
+	return m.pg.SetSetting(settingWorkspaceCacheHours, strconv.FormatFloat(hours, 'f', -1, 64))
 }
 
 // workspaceMinFreeMB 读紧急模式的磁盘阈值（MB）。0 = 关闭紧急模式。
@@ -243,11 +256,11 @@ func (m *Manager) SetWorkspaceMinFreeMB(mb int) error {
 // 可用空间低于 minFreeMB → 紧急窗口：把「6 小时没动过」放宽成「10 分钟没动过」。
 // 读不到剩余空间（freeBytes<=0）时保守地按正常窗口走，不因为一次读取失败就
 // 突然改成激进清理。
-func retentionWindow(hours int, freeBytes int64, minFreeMB int) time.Duration {
-	if hours <= 0 {
+func retentionWindow(hours float64, freeBytes int64, minFreeMB int) time.Duration {
+	normal := hoursToDuration(hours)
+	if normal <= 0 {
 		return 0
 	}
-	normal := time.Duration(hours) * time.Hour
 	if minFreeMB <= 0 || freeBytes <= 0 {
 		return normal
 	}
@@ -275,7 +288,18 @@ func (m *Manager) workspaceExtraCacheDirs() []string {
 		}
 	}
 	if base != "" {
-		out = append(out, filepath.Join(base, "pip"), filepath.Join(base, "npm"))
+		out = append(out,
+			filepath.Join(base, "pip"),
+			filepath.Join(base, "npm"),
+			filepath.Join(base, "go-build"),
+		)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		// npm 实际把缓存写在 $HOME/.npm/{_cacache,_npx}，不在 XDG_CACHE_HOME/npm 下。
+		out = append(out,
+			filepath.Join(home, ".npm", "_cacache"),
+			filepath.Join(home, ".npm", "_npx"),
+		)
 	}
 	if m != nil && m.pg != nil {
 		if v, ok, err := m.pg.GetSetting(settingWorkspaceExtraCaches); err == nil && ok {
@@ -368,7 +392,7 @@ func (m *Manager) startWorkspaceRetention() {
 		if window <= 0 {
 			return
 		}
-		if window < time.Duration(hours)*time.Hour {
+		if window < hoursToDuration(hours) {
 			log.Printf("[workspace-retention] 可用空间仅 %.0f MB，进入紧急模式（窗口 %v）",
 				float64(free)/1048576, window)
 		}
