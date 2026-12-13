@@ -148,7 +148,7 @@ export default function StoragePage() {
     if (!ov.cleanup_mode && !ov.scanned_at) return;
     seeded.current = true;
     setCacheHours(String(ov.cache_hours ?? 6));
-    setMinFreeMB(String(ov.min_free_mb ?? 3000));
+    setMinFreeMB(String(ov.min_free_mb ?? 5000));
     setCleanupDelay(String(ov.cleanup_delay_seconds ?? 120));
     setCleanupDelete(ov.cleanup_mode === "delete");
   }, [ov]);

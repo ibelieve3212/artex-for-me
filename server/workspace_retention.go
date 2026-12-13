@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -49,26 +50,35 @@ const (
 	// 0 = 关闭紧急模式（只按正常保留窗口清理）。
 	settingWorkspaceMinFreeMB = "tasks.min_free_mb"
 
-	// 默认 3GB，与宿主机 gc-redownloadable.sh 的触发线一致。
-	defaultWorkspaceMinFreeMB = 3000
+	// 默认 5GB：提前在 5GB 余量时进入紧急回收，避免批量 git clone 在几分钟内把盘写穿。
+	defaultWorkspaceMinFreeMB = 5000
 
 	// settingWorkspaceExtraCaches 是 dataDir 之外的缓存目录（逗号分隔）。
 	// XDG_CACHE_HOME 下的 pip/npm 会自动带上，这里用于部署专属路径。
 	settingWorkspaceExtraCaches = "tasks.extra_cache_dirs"
 
-	// emergencyWindow 是紧急模式下的保留窗口：磁盘快满时，把「6 小时没动过」
-	// 放宽成「10 分钟没动过」，先把盘救回来。只作用于缓存类目标，源码副本
-	// 仍然等满 workspaceRepoMinHours。
+	// emergencyWindow 是紧急模式下的保留窗口：磁盘快满时，把保留窗口
+	// 放宽成「10 分钟没动过」，先把盘救回来（包含 work/、repos/、downloads/）。
 	emergencyWindow = 10 * time.Minute
 
-	// 每 10 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
-	// 每轮实际只 walk 少数过期目录，频率高才能在磁盘被吃满之前跟上增长。
-	workspaceRetentionInterval = 10 * time.Minute
+	// 每 5 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
+	// 频率更高才能在脚本狂 clone 时及时把已完成子目录滚掉。
+	workspaceRetentionInterval = 5 * time.Minute
 
-	// 整份源码副本（clones/mirrors/repos）比 git 对象更贵 —— 重新克隆要时间，
-	// 而且可能已经 clone 不到了。至少留够 24 小时才动。
+	// workspaceTmpMinBytes 是 /tmp 下自动清理超龄大临时文件的体积下限（32 MB）。
+	workspaceTmpMinBytes = 32 << 20
+
+	// workspaceRepoMinHours 保留符号以兼容，实际窗口直接遵循用户配置的 cache_retention_hours。
 	workspaceRepoMinHours = 24
 )
+
+// isWorkspaceContainerDir 判断是否为「集合型工作目录」：里面常按仓库/包分多个子目录
+// 持续写入（如 work/<repo>、repos/<repo>、downloads/<pkg>）。
+// 这类目录采用**子项级静默判定**：整体静默时整目录删除；有某个子项正在写时，
+// 其余已经过静默期的子项照样单独回收，避免「第 26 个在写导致前 25 个永远清不掉」。
+func isWorkspaceContainerDir(name string) bool {
+	return workspaceRepoNames[name] || workspaceWorkNames[name] || name == "downloads" || name == "download"
+}
 
 // workspaceCacheNames 是按名字匹配的缓存目录。命中即整体删除。
 //
@@ -376,21 +386,33 @@ func (m *Manager) purgeExtraCacheDirs(window time.Duration) (int, int64) {
 	return n, freed
 }
 
-// startWorkspaceRetention 启动即清一次，之后每 30 分钟一次。
+// startWorkspaceRetention 启动即清一次，之后每 5 分钟一次，并接入磁盘紧急触发钩子。
 func (m *Manager) startWorkspaceRetention() {
 	if m == nil || m.dir == "" {
 		return
 	}
-	clean := func() {
+	var cleanMu sync.Mutex
+	clean := func(forceEmergency bool) {
+		if !cleanMu.TryLock() {
+			return
+		}
+		defer cleanMu.Unlock()
+
 		hours := m.workspaceCacheHours()
 		if hours <= 0 {
-			return
+			if !forceEmergency {
+				return
+			}
+			hours = defaultWorkspaceCacheHours
 		}
 		// 磁盘紧张时把窗口缩短到 emergencyWindow。读不到剩余空间时
 		// retentionWindow 会保守地返回正常窗口，不会因为一次 statfs 失败
 		// 就突然改成激进清理。
 		free, _ := diskFreeBytes(m.dir)
 		window := retentionWindow(hours, free, m.workspaceMinFreeMB())
+		if forceEmergency && (window <= 0 || emergencyWindow < window) {
+			window = emergencyWindow
+		}
 		if window <= 0 {
 			return
 		}
@@ -404,13 +426,18 @@ func (m *Manager) startWorkspaceRetention() {
 			return
 		}
 		if n > 0 {
-			log.Printf("[workspace-retention] 已清理 %d 个已结束意图的缓存，释放 %.1f MB（窗口 %v）",
+			log.Printf("[workspace-retention] 已清理 %d 个工作子目录的缓存，释放 %.1f MB（窗口 %v）",
 				n, float64(freed)/1048576, window)
 		}
-		// dataDir 之外的包管理器缓存（pip/npm/部署自带），同一个窗口。
+		// dataDir 之外的包管理器缓存（pip/npm/go-build/部署自带），同一个窗口。
 		if cn, cfreed := m.purgeExtraCacheDirs(window); cn > 0 {
 			log.Printf("[workspace-retention] 已清理 %d 个外部缓存目录，释放 %.1f MB",
 				cn, float64(cfreed)/1048576)
+		}
+		// /tmp 下超龄大临时文件（如 agent 误落 /tmp 的数百 MB 导出文本）。
+		if tn, tfreed := purgeStaleTmpFiles(os.TempDir(), window); tn > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 个 /tmp 超龄大临时文件，释放 %.1f MB",
+				tn, float64(tfreed)/1048576)
 		}
 		// tasks/ 下库里已经没有任务的整片目录。DB 驱动的路径永远碰不到它们。
 		if on, ofreed, err := m.purgeOrphanTaskDirs(window); err != nil {
@@ -420,14 +447,53 @@ func (m *Manager) startWorkspaceRetention() {
 				on, float64(ofreed)/1048576)
 		}
 	}
-	clean()
+	sysPressure.RegisterDiskEmergencyHook(func() {
+		clean(true)
+	})
+	clean(false)
 	go func() {
 		t := time.NewTicker(workspaceRetentionInterval)
 		defer t.Stop()
 		for range t.C {
-			clean()
+			clean(false)
 		}
 	}()
+}
+
+// purgeStaleTmpFiles 清理临时目录下体积 >= workspaceTmpMinBytes 且已过静默期的普通文件。
+// 只看顶层普通文件（不递归、不碰目录/socket/正在写入的文件），防止 agent 往 /tmp 扔大文件把容器可写层写爆。
+func purgeStaleTmpFiles(tmpDir string, window time.Duration) (int, int64) {
+	if tmpDir == "" || window <= 0 {
+		return 0, 0
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return 0, 0
+	}
+	cutoff := time.Now().Add(-window)
+	var (
+		n     int
+		freed int64
+	)
+	for _, e := range entries {
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if info.Size() < workspaceTmpMinBytes || info.ModTime().After(cutoff) {
+			continue
+		}
+		p := filepath.Join(tmpDir, e.Name())
+		if err := os.Remove(p); err != nil {
+			continue
+		}
+		n++
+		freed += info.Size()
+	}
+	return n, freed
 }
 
 // workspaceIntent 是一个已结束意图的定位信息。
@@ -436,60 +502,99 @@ type workspaceIntent struct {
 	intentID int64
 }
 
-// purgeIdleWorkspaceCaches 清理已结束意图目录里可再获取的缓存。
+// purgeIdleWorkspaceCaches 清理已结束意图目录以及 agent 自建非规范子目录里可再获取的缓存。
 //
 // window 是本轮使用的保留窗口：正常模式下由 tasks.cache_retention_hours
 // 决定，磁盘告急时由 retentionWindow 缩短到 emergencyWindow。
+// work/ 与 repos/ 直接遵循本轮 window（不再强锁 24 小时），避免几小时内克隆几十 GB
+// 却因为 24h 硬锁眼睁睁看着磁盘写满。
 //
-// 返回 (清理了几个意图目录, 释放字节数, error)。
+// 返回 (清理了几个子目录, 释放字节数, error)。
 // 数据库查询失败时返回 error 且一个都不删 —— 不能把"查不到"当成"都过期了"。
 func (m *Manager) purgeIdleWorkspaceCaches(window time.Duration) (int, int64, error) {
 	if window <= 0 {
 		return 0, 0, nil
 	}
 	cacheCutoff := time.Now().Add(-window)
-	// 源码副本即便在紧急模式下也等满 24 小时：它们重新克隆可能要几十分钟，
-	// 而且有些目标可能已经 clone 不到了。
-	repoWindow := window
-	if repoWindow < workspaceRepoMinHours*time.Hour {
-		repoWindow = workspaceRepoMinHours * time.Hour
-	}
-	repoCutoff := time.Now().Add(-repoWindow)
+	repoCutoff := cacheCutoff
 
-	// 终态意图：这些意图的 worker 已经退场，工作区不会再有新增产出。
-	// 注意 kind 用的是数据库里的实际取值，见 db/exploration.go。
-	//
-	// 先用时间在 SQL 里筛一道：只取「结束得足够久」的意图。这比把几千个
-	// 目录全 walk 一遍便宜得多，也能避免刚跑完还在收尾的目录被盯上。
-	// completed_at 可能为空（老数据），回落 updated_at。
-	//
-	// 这里的 join 不能省：工作目录是 data/tasks/<task.id>/i<intent.id>，路径里
-	// 用的是 **tasks.id**，而 exploration_nodes 里只有 exploration_id。
-	// explorations 和 tasks 是两个独立序列，两者的 id 只在「从空库按顺序建」
-	// 时碰巧同值，删过任务或建过派生任务之后就会错开 —— 直接拿 exploration_id
-	// 当目录名，轻则一个目录都匹配不到（清理器静默不干活），重则删掉另一个
-	// 任务的工作区。所以必须按 tasks.exploration_id 反查真实 task id。
-	rows, err := m.pg.Query(`
+	// 查出所有未删除任务的「已结束意图」与「活跃意图」，用于准确保护正在跑的意图。
+	// 必须按 tasks.exploration_id 反查真实 tasks.id，避免 exploration_id 与 task_id 错位。
+	termRows, err := m.pg.Query(`
 		SELECT task.id, node.id
 		FROM exploration_nodes node
 		JOIN tasks task ON task.exploration_id = node.exploration_id
 		WHERE node.kind = 'intent'
 		  AND task.deleted_at IS NULL
-		  AND node.state IN ('done','blocked','exhausted','stopped')
-		  AND COALESCE(node.completed_at, node.updated_at) < $1`, cacheCutoff)
+		  AND node.state IN ('done','blocked','exhausted','stopped')`)
 	if err != nil {
 		return 0, 0, err
 	}
-	var todo []workspaceIntent
-	for rows.Next() {
-		var it workspaceIntent
-		if err := rows.Scan(&it.taskID, &it.intentID); err != nil {
+	terminal := map[int64]map[string]bool{}
+	for termRows.Next() {
+		var taskID, nodeID int64
+		if err := termRows.Scan(&taskID, &nodeID); err != nil {
 			continue
 		}
-		todo = append(todo, it)
+		if terminal[taskID] == nil {
+			terminal[taskID] = map[string]bool{}
+		}
+		terminal[taskID]["i"+strconv.FormatInt(nodeID, 10)] = true
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	termRows.Close()
+	if err := termRows.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	actRows, err := m.pg.Query(`
+		SELECT task.id, node.id
+		FROM exploration_nodes node
+		JOIN tasks task ON task.exploration_id = node.exploration_id
+		WHERE node.kind = 'intent'
+		  AND task.deleted_at IS NULL
+		  AND node.state IN ('open','running')`)
+	if err != nil {
+		return 0, 0, err
+	}
+	active := map[int64]map[string]bool{}
+	for actRows.Next() {
+		var taskID, nodeID int64
+		if err := actRows.Scan(&taskID, &nodeID); err != nil {
+			continue
+		}
+		if active[taskID] == nil {
+			active[taskID] = map[string]bool{}
+		}
+		active[taskID]["i"+strconv.FormatInt(nodeID, 10)] = true
+	}
+	actRows.Close()
+	if err := actRows.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	liveRows, err := m.pg.Query(`SELECT id FROM tasks WHERE deleted_at IS NULL`)
+	if err != nil {
+		return 0, 0, err
+	}
+	liveTasks := map[int64]bool{}
+	for liveRows.Next() {
+		var id int64
+		if err := liveRows.Scan(&id); err != nil {
+			continue
+		}
+		liveTasks[id] = true
+	}
+	liveRows.Close()
+	if err := liveRows.Err(); err != nil {
+		return 0, 0, err
+	}
+
+	tasksRoot := filepath.Join(m.dir, "tasks")
+	taskEntries, err := os.ReadDir(tasksRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
 		return 0, 0, err
 	}
 
@@ -497,24 +602,46 @@ func (m *Manager) purgeIdleWorkspaceCaches(window time.Duration) (int, int64, er
 		touched int
 		freed   int64
 	)
-	for _, it := range todo {
-		dir := filepath.Join(m.dir, "tasks",
-			strconv.FormatInt(it.taskID, 10),
-			"i"+strconv.FormatInt(it.intentID, 10))
-		info, statErr := os.Stat(dir)
-		if statErr != nil || !info.IsDir() {
+	for _, te := range taskEntries {
+		if !te.IsDir() || !isAllDigits(te.Name()) {
 			continue
 		}
-		got, err := pruneWorkspaceDir(dir, cacheCutoff, repoCutoff)
+		taskID, _ := strconv.ParseInt(te.Name(), 10, 64)
+		if !liveTasks[taskID] {
+			continue
+		}
+		term := terminal[taskID]
+		act := active[taskID]
+		taskDir := filepath.Join(tasksRoot, te.Name())
+		subEntries, err := os.ReadDir(taskDir)
 		if err != nil {
-			log.Printf("[workspace-retention] 处理 %s 失败: %v", dir, err)
 			continue
 		}
-		if got > 0 {
-			touched++
-			freed += got
-			log.Printf("[workspace-retention] 任务 #%d 意图 #%d: 释放 %.1f MB",
-				it.taskID, it.intentID, float64(got)/1048576)
+		for _, se := range subEntries {
+			if !se.IsDir() {
+				continue
+			}
+			subName := se.Name()
+			if workspaceKeepDirs[subName] || subName == "output" || act[subName] {
+				continue
+			}
+			// 标准数字意图目录（i<数字>）必须是已终态；
+			// 非规范自建子目录（如 i45192_x8、igitfull、irelease）直接按静默期扫描其派生目录。
+			if isCanonicalIntentDir(subName) && !term[subName] {
+				continue
+			}
+			dir := filepath.Join(taskDir, subName)
+			got, err := pruneWorkspaceDir(dir, cacheCutoff, repoCutoff)
+			if err != nil {
+				log.Printf("[workspace-retention] 处理 %s 失败: %v", dir, err)
+				continue
+			}
+			if got > 0 {
+				touched++
+				freed += got
+				log.Printf("[workspace-retention] 任务 #%d 目录 %s: 释放 %.1f MB",
+					taskID, subName, float64(got)/1048576)
+			}
 		}
 	}
 	return touched, freed, nil
@@ -693,6 +820,47 @@ func scanWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) workspaceS
 			scan.Items = append(scan.Items, workspaceReclaimItem{
 				Path: p, Category: category, Bytes: size,
 			})
+		} else if isWorkspaceContainerDir(name) {
+			// 集合型目录（work/、repos/、clones/、downloads/）里正在写第 N 个子项时，
+			// 其余已过静默期的独立子目录/文件照常按子项粒度回收，避免整棵树永远清不掉。
+			if children, readErr := os.ReadDir(p); readErr == nil {
+				for _, child := range children {
+					cname := child.Name()
+					if workspaceKeepDirs[cname] {
+						continue
+					}
+					cp := filepath.Join(p, cname)
+					if child.IsDir() {
+						cIdle, cSize, _ := dirIdleAndSize(cp, cutoff)
+						if !cIdle {
+							continue
+						}
+						if cSize == 0 {
+							cInfo, ierr := child.Info()
+							if ierr != nil || cInfo.ModTime().After(cutoff) {
+								continue
+							}
+						}
+						scan.Items = append(scan.Items, workspaceReclaimItem{
+							Path: cp, Category: category, Bytes: cSize,
+						})
+					} else {
+						cInfo, ierr := child.Info()
+						if ierr != nil || !cInfo.Mode().IsRegular() || cInfo.ModTime().After(cutoff) {
+							continue
+						}
+						cCat := category
+						if isWorkspaceArchive(cname) {
+							cCat = reclaimArchive
+						} else if isCoreDump(cname, cInfo) {
+							cCat = reclaimCoreDump
+						}
+						scan.Items = append(scan.Items, workspaceReclaimItem{
+							Path: cp, Category: cCat, Bytes: cInfo.Size(), File: true,
+						})
+					}
+				}
+			}
 		}
 		return fs.SkipDir
 	})

@@ -171,7 +171,8 @@ func (s *Server) storageTriggerScan() {
 }
 
 // storageWindow 返回本轮用的两个静默期。ignoreIdle 时都归零 ——
-// 只对已结束意图生效，所以「忽略静默期」不会碰到正在写的东西。
+// 只对已结束意图及非规范子目录生效，所以「忽略静默期」不会碰到正在跑的意图。
+// 取消 24h 硬锁后，work/ 与 repos/ 直接跟随用户配置的保留窗口（并在磁盘紧张时进入紧急窗口）。
 func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours float64, cacheCutoff, repoCutoff time.Time) {
 	hours = s.m.workspaceCacheHours()
 	if hours <= 0 {
@@ -179,18 +180,22 @@ func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours float64, cache
 		// 用默认窗口即可，不该因为自动清理关闭就整页失效。
 		hours = defaultWorkspaceCacheHours
 	}
-	repoHours = hours
-	if repoHours < workspaceRepoMinHours {
-		repoHours = workspaceRepoMinHours
+	eff := hoursToDuration(hours)
+	if !ignoreIdle && s.m != nil && s.m.dir != "" {
+		if free, err := diskFreeBytes(s.m.dir); err == nil {
+			if w := retentionWindow(hours, free, s.m.workspaceMinFreeMB()); w > 0 && w < eff {
+				eff = w
+			}
+		}
 	}
+	effHours := math.Round((float64(eff)/float64(time.Hour))*100) / 100
 	if ignoreIdle {
 		now := time.Now()
-		return hours, repoHours, now, now
+		return effHours, effHours, now, now
 	}
 	now := time.Now()
-	return hours, repoHours,
-		now.Add(-hoursToDuration(hours)),
-		now.Add(-hoursToDuration(repoHours))
+	cutoff := now.Add(-eff)
+	return effHours, effHours, cutoff, cutoff
 }
 
 // storageIntentSets 读出每个任务的「已结束意图」与「在跑意图」目录集合。
@@ -594,10 +599,11 @@ type storageQuickCleanReport struct {
 }
 
 // derivedWorkspaceDir 判断目录名是否属于「派生目录」——能重建、可删。
-// 与自动清理共用同一份名字表，避免两套判定分叉。
+// 与自动清理共用同一份名字表（含 work/、repos/、downloads/），避免两套判定分叉。
 func derivedWorkspaceDir(name string) bool {
 	return workspaceRepoNames[name] || workspaceScratchNames[name] ||
-		workspaceCacheNames[name] || strings.HasSuffix(name, "_layers")
+		workspaceCacheNames[name] || workspaceWorkNames[name] ||
+		strings.HasSuffix(name, "_layers")
 }
 
 // storageQuickClean 对已结束意图做一次手动瘦身。
@@ -670,22 +676,80 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 				if !derivedWorkspaceDir(d.Name()) {
 					return nil
 				}
-				if !dirIdleSince(p, cutoff) {
-					report.Busy++
+				if dirIdleSince(p, cutoff) {
+					sz := pathSize(p)
+					if !body.DryRun {
+						if err := os.RemoveAll(p); err != nil {
+							log.Printf("[storage] 快速清理 %s 失败: %v", p, err)
+							return filepath.SkipDir
+						}
+					}
+					report.Dirs++
+					report.Freed += sz
+					if len(report.Paths) < storageReclaimPathLimit {
+						report.Paths = append(report.Paths, p)
+					}
 					return filepath.SkipDir
 				}
-				sz := pathSize(p)
-				if !body.DryRun {
-					if err := os.RemoveAll(p); err != nil {
-						log.Printf("[storage] 快速清理 %s 失败: %v", p, err)
-						return filepath.SkipDir
+				// 集合型目录（work/、repos/、clones/、downloads/）里部分子项活跃时，
+				// 单独清掉其余已经过静默期的子项，而不是整棵跳过。
+				if isWorkspaceContainerDir(d.Name()) {
+					children, readErr := os.ReadDir(p)
+					if readErr == nil {
+						for _, child := range children {
+							if workspaceKeepDirs[child.Name()] {
+								continue
+							}
+							cp := filepath.Join(p, child.Name())
+							if child.IsDir() {
+								cIdle, cSize, _ := dirIdleAndSize(cp, cutoff)
+								if !cIdle {
+									report.Busy++
+									continue
+								}
+								if cSize == 0 {
+									if cInfo, ierr := child.Info(); ierr != nil || cInfo.ModTime().After(cutoff) {
+										report.Busy++
+										continue
+									}
+								}
+								if !body.DryRun {
+									if err := os.RemoveAll(cp); err != nil {
+										log.Printf("[storage] 快速清理 %s 失败: %v", cp, err)
+										continue
+									}
+								}
+								report.Dirs++
+								report.Freed += cSize
+								if len(report.Paths) < storageReclaimPathLimit {
+									report.Paths = append(report.Paths, cp)
+								}
+							} else {
+								cInfo, ierr := child.Info()
+								if ierr != nil || !cInfo.Mode().IsRegular() {
+									continue
+								}
+								if cInfo.ModTime().After(cutoff) {
+									report.Busy++
+									continue
+								}
+								if !body.DryRun {
+									if err := os.Remove(cp); err != nil {
+										log.Printf("[storage] 快速清理 %s 失败: %v", cp, err)
+										continue
+									}
+								}
+								report.Dirs++
+								report.Freed += cInfo.Size()
+								if len(report.Paths) < storageReclaimPathLimit {
+									report.Paths = append(report.Paths, cp)
+								}
+							}
+						}
 					}
+					return filepath.SkipDir
 				}
-				report.Dirs++
-				report.Freed += sz
-				if len(report.Paths) < storageReclaimPathLimit {
-					report.Paths = append(report.Paths, p)
-				}
+				report.Busy++
 				return filepath.SkipDir
 			})
 		}

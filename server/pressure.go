@@ -4,6 +4,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/artex/guard"
 )
@@ -13,9 +14,16 @@ import (
 type SystemPressureLevel int32
 
 const (
-	PressureNormal   SystemPressureLevel = 0 // CPU < 75% and Mem < 80%
-	PressureElevated SystemPressureLevel = 1 // CPU >= 75% or Mem >= 80%
-	PressureCritical SystemPressureLevel = 2 // CPU >= 90% or Mem >= 90%
+	PressureNormal   SystemPressureLevel = 0 // CPU < 75%, Mem < 80%, Disk < 85%
+	PressureElevated SystemPressureLevel = 1 // CPU >= 75%, Mem >= 80%, or Disk >= 85% / free < 5GiB
+	PressureCritical SystemPressureLevel = 2 // CPU >= 90%, Mem >= 90%, or Disk >= 92% / free < 3GiB
+)
+
+const (
+	diskElevatedFreeBytes = 5 << 30 // 5 GiB
+	diskCriticalFreeBytes = 3 << 30 // 3 GiB
+	diskRecoverFreeBytes  = 6 << 30 // 6 GiB
+	diskEmergencyCooldown = 60 * time.Second
 )
 
 func (l SystemPressureLevel) String() string {
@@ -40,15 +48,25 @@ func (l SystemPressureLevel) String() string {
 type adaptivePressure struct {
 	level atomic.Int32
 
-	mu       sync.Mutex
-	lanes    []*guard.Policy
-	lastLogged SystemPressureLevel
+	mu                sync.Mutex
+	lanes             []*guard.Policy
+	lastLogged        SystemPressureLevel
+	diskEmergencyHook func()
+	lastDiskEmergency time.Time
 }
 
 var sysPressure adaptivePressure
 
 func (p *adaptivePressure) Level() SystemPressureLevel {
 	return SystemPressureLevel(p.level.Load())
+}
+
+// RegisterDiskEmergencyHook registers a callback invoked (rate-limited to once
+// per minute) whenever disk free space drops into the elevated/critical zone.
+func (p *adaptivePressure) RegisterDiskEmergencyHook(fn func()) {
+	p.mu.Lock()
+	p.diskEmergencyHook = fn
+	p.mu.Unlock()
 }
 
 // RegisterLane wires a global command lane so host pressure updates adjust its
@@ -68,24 +86,35 @@ func (p *adaptivePressure) RegisterLane(lane *guard.Policy) {
 	p.mu.Unlock()
 }
 
-// Evaluate computes the next pressure level with hysteresis (higher threshold to
-// escalate, lower threshold to recover) so brief spikes don't flap scheduling.
+// evaluatePressure computes the next pressure level from CPU/RAM with hysteresis.
 func evaluatePressure(prev SystemPressureLevel, cpuPct, memPct float64) SystemPressureLevel {
+	return evaluatePressureWithDisk(prev, cpuPct, memPct, 0, 0, 0)
+}
+
+// evaluatePressureWithDisk evaluates CPU, container/host RAM, and disk saturation
+// with hysteresis so disk-full spikes also trigger emergency cleanup and pause
+// new intent dispatch before the filesystem hits 100%.
+func evaluatePressureWithDisk(prev SystemPressureLevel, cpuPct, memPct, diskPct float64, diskTotal, diskFree uint64) SystemPressureLevel {
+	diskLowCritical := diskTotal > 0 && (diskPct >= 92 || diskFree < diskCriticalFreeBytes)
+	diskLowElevated := diskTotal > 0 && (diskPct >= 85 || diskFree < diskElevatedFreeBytes)
+	diskStayCritical := diskTotal > 0 && (diskPct >= 88 || diskFree < 4<<30)
+	diskStayElevated := diskTotal > 0 && (diskPct >= 80 || diskFree < diskRecoverFreeBytes)
+
 	// Escalation thresholds
-	if cpuPct >= 90 || memPct >= 90 {
+	if cpuPct >= 90 || memPct >= 90 || diskLowCritical {
 		return PressureCritical
 	}
-	if cpuPct >= 75 || memPct >= 80 {
-		if prev == PressureCritical && (cpuPct >= 82 || memPct >= 85) {
+	if cpuPct >= 75 || memPct >= 80 || diskLowElevated {
+		if prev == PressureCritical && (cpuPct >= 82 || memPct >= 85 || diskStayCritical) {
 			return PressureCritical
 		}
 		return PressureElevated
 	}
-	// Hysteresis band for recovery from Elevated → Normal
-	if prev == PressureElevated && (cpuPct >= 65 || memPct >= 72) {
+	// Hysteresis band for recovery from Elevated/Critical → Normal
+	if prev == PressureElevated && (cpuPct >= 65 || memPct >= 72 || diskStayElevated) {
 		return PressureElevated
 	}
-	if prev == PressureCritical && (cpuPct >= 65 || memPct >= 72) {
+	if prev == PressureCritical && (cpuPct >= 65 || memPct >= 72 || diskStayElevated) {
 		return PressureElevated
 	}
 	return PressureNormal
@@ -94,8 +123,10 @@ func evaluatePressure(prev SystemPressureLevel, cpuPct, memPct float64) SystemPr
 // Update ingests a fresh resource snapshot and updates registered command lanes.
 func (p *adaptivePressure) Update(snap SystemResources) {
 	prev := p.Level()
-	next := evaluatePressure(prev, snap.CPU.Percent, snap.Memory.Percent)
+	next := evaluatePressureWithDisk(prev, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, snap.Disk.Total, snap.Disk.Free)
 	p.level.Store(int32(next))
+
+	diskTight := snap.Disk.Total > 0 && (snap.Disk.Percent >= 85 || snap.Disk.Free < diskElevatedFreeBytes)
 
 	p.mu.Lock()
 	lanes := make([]*guard.Policy, len(p.lanes))
@@ -104,11 +135,19 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 	if next != logged {
 		p.lastLogged = next
 	}
+	var triggerDiskHook func()
+	if diskTight && p.diskEmergencyHook != nil && time.Since(p.lastDiskEmergency) >= diskEmergencyCooldown {
+		p.lastDiskEmergency = time.Now()
+		triggerDiskHook = p.diskEmergencyHook
+	}
 	p.mu.Unlock()
 
 	if next != logged {
-		log.Printf("[scheduler] 系统压力状态切换: %s → %s (CPU=%.1f%% Mem=%.1f%% Heap=%.1fMB Goroutines=%d)",
-			logged, next, snap.CPU.Percent, snap.Memory.Percent, snap.Process.HeapMB, snap.Process.Goroutines)
+		log.Printf("[scheduler] 系统压力状态切换: %s → %s (CPU=%.1f%% Mem=%.1f%% Disk=%.1f%% Free=%.1fGB Heap=%.1fMB Goroutines=%d)",
+			logged, next, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, float64(snap.Disk.Free)/float64(1<<30), snap.Process.HeapMB, snap.Process.Goroutines)
+	}
+	if triggerDiskHook != nil {
+		go triggerDiskHook()
 	}
 
 	for _, lane := range lanes {

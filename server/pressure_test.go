@@ -37,6 +37,22 @@ func TestEvaluatePressureHysteresis(t *testing.T) {
 	if got := evaluatePressure(PressureCritical, 50, 78); got != PressureElevated {
 		t.Fatalf("expected Critical -> Elevated at Mem 78%%, got %v", got)
 	}
+	// Disk watermark pressure: >=85% or <5GiB free -> Elevated; >=92% or <3GiB free -> Critical.
+	if got := evaluatePressureWithDisk(PressureNormal, 20, 30, 86, 60<<30, 8<<30); got != PressureElevated {
+		t.Fatalf("expected Elevated at Disk 86%%, got %v", got)
+	}
+	if got := evaluatePressureWithDisk(PressureNormal, 20, 30, 70, 60<<30, 4<<30); got != PressureElevated {
+		t.Fatalf("expected Elevated at Disk free 4GiB, got %v", got)
+	}
+	if got := evaluatePressureWithDisk(PressureElevated, 20, 30, 93, 60<<30, 4<<30); got != PressureCritical {
+		t.Fatalf("expected Critical at Disk 93%%, got %v", got)
+	}
+	if got := evaluatePressureWithDisk(PressureNormal, 20, 30, 80, 60<<30, 2<<30); got != PressureCritical {
+		t.Fatalf("expected Critical at Disk free 2GiB, got %v", got)
+	}
+	if got := evaluatePressureWithDisk(PressureCritical, 20, 30, 50, 60<<30, 20<<30); got != PressureNormal {
+		t.Fatalf("expected Normal when Disk recovers to 50%% / 20GiB free, got %v", got)
+	}
 }
 
 func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {

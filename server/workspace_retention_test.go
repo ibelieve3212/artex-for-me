@@ -640,3 +640,77 @@ func TestFilterReclaimableItemsCoversCustomSubdirsAndProtectsActive(t *testing.T
 		t.Fatalf("filterReclaimableItems = %v, want %s", rels, want)
 	}
 }
+
+func TestScanWorkspaceDirSubentryCleanupWhileActiveSiblingWrites(t *testing.T) {
+	root := t.TempDir()
+	// work/ 下两个已静默仓库 + 一个正在写入的新仓库：应只回收已静默的两个，保留活跃仓库。
+	mkFiles(t, root, 2*time.Hour,
+		"work/repo-old-1/src/a.go",
+		"work/repo-old-2/src/b.go",
+		"repos/stale-proj/main.py",
+		"downloads/old-pkg.zip",
+	)
+	mkFiles(t, root, 0,
+		"work/repo-active/src/c.go",
+		"repos/active-proj/main.py",
+		"downloads/active-pkg.zip",
+	)
+
+	cutoff := time.Now().Add(-30 * time.Minute)
+	sc := scanWorkspaceDir(root, cutoff, cutoff)
+	freed, err := applyWorkspaceReclaim(sc.Items)
+	if err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+	if freed <= 0 {
+		t.Fatal("expected positive freed bytes for idle subentries")
+	}
+
+	for _, gone := range []string{"work/repo-old-1", "work/repo-old-2", "repos/stale-proj", "downloads/old-pkg.zip"} {
+		if exists(filepath.Join(root, gone)) {
+			t.Errorf("已过静默期的子项应被回收，却还在: %s", gone)
+		}
+	}
+	for _, kept := range []string{"work/repo-active/src/c.go", "repos/active-proj/main.py", "downloads/active-pkg.zip"} {
+		if !exists(filepath.Join(root, kept)) {
+			t.Errorf("正在写入的活跃子项被误删: %s", kept)
+		}
+	}
+}
+
+func TestPurgeStaleTmpFiles(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-2 * time.Hour)
+	writeSized := func(name string, size int64, mtime time.Time) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Truncate(size); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+		if err := os.Chtimes(p, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSized("gitlog_78.txt", 40<<20, old)        // >32MB 且过期 -> 删
+	writeSized("fresh_big.txt", 40<<20, time.Now()) // >32MB 但新鲜 -> 留
+	writeSized("small_old.txt", 1<<20, old)         // <32MB -> 留
+
+	n, freed := purgeStaleTmpFiles(dir, time.Hour)
+	if n != 1 || freed != 40<<20 {
+		t.Fatalf("purgeStaleTmpFiles = (%d, %d), want (1, %d)", n, freed, 40<<20)
+	}
+	if exists(filepath.Join(dir, "gitlog_78.txt")) {
+		t.Error("过期大临时文件未被清理")
+	}
+	for _, kept := range []string{"fresh_big.txt", "small_old.txt"} {
+		if !exists(filepath.Join(dir, kept)) {
+			t.Errorf("不该删的临时文件被误删: %s", kept)
+		}
+	}
+}
