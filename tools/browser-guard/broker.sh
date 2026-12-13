@@ -20,12 +20,20 @@ MAX_DELAY=30
 
 resolve_bin() {
 	# 1) CloakBrowser 补丁版（优先，反检测用）
-	for d in /root/.cloakbrowser/chromium-*/chrome /root/.cloakbrowser/*/chrome; do
+	for d in /state/home/.cloakbrowser/chromium-*/chrome /state/home/.cloakbrowser/*/chrome \
+	         /root/.cloakbrowser/chromium-*/chrome /root/.cloakbrowser/*/chrome; do
 		[ -x "$d" ] && { echo "$d"; return 0; }
 	done
-	# 2) Playwright 自带 chromium
-	for d in /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome \
-	         /ms-playwright/chromium-*/chrome-linux*/chrome; do
+	# 2) PLAYWRIGHT_BROWSERS_PATH 指定的持久化目录（优先）
+	if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+		for d in "$PLAYWRIGHT_BROWSERS_PATH"/chromium-*/chrome-linux*/chrome; do
+			[ -x "$d" ] && { echo "$d"; return 0; }
+		done
+	fi
+	# 3) 常见默认位置兜底（宿主机卷 /state/cache/ms-playwright → /ms-playwright → /root/.cache）
+	for d in /state/cache/ms-playwright/chromium-*/chrome-linux*/chrome \
+	         /ms-playwright/chromium-*/chrome-linux*/chrome \
+	         /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do
 		[ -x "$d" ] && { echo "$d"; return 0; }
 	done
 	return 1

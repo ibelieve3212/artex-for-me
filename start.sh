@@ -37,19 +37,47 @@ stopping=0
 # 竞态就没了。整个容器（planner / 所有 worker / 所有技能）共用同一个 CDP 端点。
 # 没有这个脚本（比如非容器部署）就跳过，行为与以前一致。
 BROKER=./tools/browser-guard/broker.sh
-# 固定 Playwright 的浏览器目录。容器里设了 XDG_CACHE_HOME=/state/cache，
-# Playwright 据此把浏览器装到 /state/cache/ms-playwright；而镜像、broker.sh 和
-# chrome-guard 找的都是 /root/.cache/ms-playwright —— 结果是同一台机器装两份
-# chromium（每份 300MB+），agent 自己 launch 时还可能用到跟 broker 不同的构建。
-# 这里统一到镜像自带那份，新装的也落在同一处。
-if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d /root/.cache/ms-playwright ]; then
-	PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+# 统一 Playwright 浏览器目录：优先落到宿主机持久化卷 /state/cache/ms-playwright，
+# 避免镜像与宿主机存两份，也不污染容器可写层；无 /state 卷时回退 /root/.cache/ms-playwright。
+if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+	if [ -d /state/cache ] && [ -w /state/cache ]; then
+		PLAYWRIGHT_BROWSERS_PATH=/state/cache/ms-playwright
+	elif [ -d /root/.cache/ms-playwright ]; then
+		PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
+	fi
+fi
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
 	export PLAYWRIGHT_BROWSERS_PATH
+	mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" 2>/dev/null || true
+	# 首次启动或 Playwright 升级时，自动确保持久化目录里有匹配当前版本的唯一一份 Chromium，
+	# 装完顺手清掉旧修订版目录，防止多版本并存占盘。
+	if command -v playwright >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+		_pw_root=$(npm root -g 2>/dev/null || true)
+		_pw_bin=$(node -e "try{console.log(require('${_pw_root}/playwright').chromium.executablePath())}catch(e){}" 2>/dev/null || true)
+		if [ -n "$_pw_bin" ] && [ ! -x "$_pw_bin" ]; then
+			echo "[artex] 持久化目录缺少匹配 Chromium ($_pw_bin)，正在安装到 $PLAYWRIGHT_BROWSERS_PATH ..."
+			PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 playwright install chromium || true
+		fi
+		if [ -n "$_pw_bin" ] && [ -x "$_pw_bin" ]; then
+			# 提取当前修订目录名（如 chromium-1259），清理同目录下过期的旧 chromium-* / chromium_headless_shell-*
+			_keep_rev=$(printf '%s' "$_pw_bin" | sed -n 's|.*/\(chromium-[0-9][0-9]*\)/.*|\1|p')
+			_keep_shell=""
+			[ -n "$_keep_rev" ] && _keep_shell="chromium_headless_shell-${_keep_rev#chromium-}"
+			if [ -n "$_keep_rev" ]; then
+				for _old in "$PLAYWRIGHT_BROWSERS_PATH"/chromium-* "$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*; do
+					[ -d "$_old" ] || continue
+					_b=$(basename "$_old")
+					if [ "$_b" != "$_keep_rev" ] && [ "$_b" != "$_keep_shell" ]; then
+						echo "[artex] 清理旧版浏览器目录: $_old"
+						rm -rf "$_old" 2>/dev/null || true
+					fi
+				done
+			fi
+		fi
+	fi
 fi
-if [ -z "${PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD:-}" ]; then
-	PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-	export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
-fi
+PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+export PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD
 if [ -z "${PIP_NO_CACHE_DIR:-}" ]; then
 	PIP_NO_CACHE_DIR=1
 	export PIP_NO_CACHE_DIR

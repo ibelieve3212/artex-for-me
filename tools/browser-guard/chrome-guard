@@ -9,21 +9,30 @@ set -e
 
 # 1) CloakBrowser 补丁版 Chromium：取最新版本目录
 REAL=""
-for d in /root/.cloakbrowser/chromium-*/chrome /root/.cloakbrowser/*/chrome; do
+for d in /state/home/.cloakbrowser/chromium-*/chrome /state/home/.cloakbrowser/*/chrome \
+         /root/.cloakbrowser/chromium-*/chrome /root/.cloakbrowser/*/chrome; do
   [ -x "$d" ] && REAL="$d"
 done
 
-# 2) 退回落 Playwright 自带的 chromium
+# 2) 优先查 PLAYWRIGHT_BROWSERS_PATH 指定的持久化目录
+if [ -z "$REAL" ] && [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
+  for d in "$PLAYWRIGHT_BROWSERS_PATH"/chromium-*/chrome-linux*/chrome; do
+    [ -x "$d" ] && REAL="$d"
+  done
+fi
+
+# 3) 退回默认位置（宿主机持久化卷 /state/cache/ms-playwright → /ms-playwright → /root/.cache）
 if [ -z "$REAL" ]; then
-  for d in /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome \
-           /ms-playwright/chromium-*/chrome-linux*/chrome; do
+  for d in /state/cache/ms-playwright/chromium-*/chrome-linux*/chrome \
+           /ms-playwright/chromium-*/chrome-linux*/chrome \
+           /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome; do
     [ -x "$d" ] && REAL="$d"
   done
 fi
 
 if [ -z "$REAL" ]; then
   echo "[chrome-guard] 找不到可用的浏览器二进制" >&2
-  echo "[chrome-guard] 找过: /root/.cloakbrowser/*/chrome, /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome" >&2
+  echo "[chrome-guard] 找过: ${PLAYWRIGHT_BROWSERS_PATH:-/state/cache/ms-playwright}, /ms-playwright, /root/.cache/ms-playwright" >&2
   exit 127
 fi
 

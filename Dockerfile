@@ -23,18 +23,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
 # @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
 # @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
-# 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
-# 同时预装同版本的 Python playwright + requests + httpx，避免运行时 agent 自行
-# `pip install playwright && playwright install chromium` 拉下第二份 714MB 浏览器。
-ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright \
-    PIP_NO_CACHE_DIR=1
+# 镜像层只装 Chromium 所需的系统共享库（install-deps）与同版本 Python playwright，
+# 不把 ~350MB 浏览器二进制打进镜像层——由 start.sh 统一落到宿主机持久化目录
+# （如 /state/cache/ms-playwright），避免镜像与宿主机存两份、同时让镜像大幅瘦身。
+ENV PIP_NO_CACHE_DIR=1
 RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
     && playwright-cli --help \
-    && playwright install --with-deps chromium \
+    && playwright install-deps chromium \
     && PW_VER=$(node -e "console.log(require('$(npm root -g)/playwright/package.json').version)" 2>/dev/null || true) \
     && { [ -n "$PW_VER" ] && pip install --no-cache-dir "playwright==${PW_VER}" requests httpx || pip install --no-cache-dir playwright requests httpx; } \
     && rm -rf /var/lib/apt/lists/*
-# 运行期禁止隐式重下浏览器：共享 broker 已就绪在 127.0.0.1:9222，直接复用镜像自带的 chromium。
+# 运行期禁止 worker 隐式重下浏览器：start.sh 启动时确保持久化目录有且仅有一份匹配版本。
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 WORKDIR /app
 # 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）

@@ -127,6 +127,8 @@ services:
       ARTEX_CALLBACK_ADDR: ${CALLBACK_ADDR:?请在 .env 设置 CALLBACK_ADDR，形如 203.0.113.10:9787}
       HOME: /state/home
       XDG_CACHE_HOME: /state/cache
+      # 浏览器二进制持久化到宿主机 ./state/cache/ms-playwright（整机唯一一份，不占镜像与可写层）。
+      PLAYWRIGHT_BROWSERS_PATH: /state/cache/ms-playwright
       # 禁止 pip 落本地下载缓存：worker 临时 pip install 重型包（如 torch/easyocr）时，
       # 会在 /state/cache/pip 里额外再留一份数 GB 的 wheel 缓存，极易把宿主机盘打爆。
       PIP_NO_CACHE_DIR: "1"
