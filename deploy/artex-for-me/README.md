@@ -184,24 +184,51 @@ PG 的 `shm_size: 512m` 不能省：并行查询要按 `shared_buffers` 比例�
 
 ## 6. 升级到新镜像
 
+`.env` 里 `IMAGE_TAG=latest`，CI 每次推 main 都会把 `latest` 指到新构建，所以升级不需要改 `.env`：
+
 ```bash
 cd artex-for-me
-cp -a .env .env.bak.$(date +%Y%m%d%H%M%S)     # 出问题能回滚
-sed -i 's|^IMAGE_TAG=.*|IMAGE_TAG=sha-xxxxxxx|' .env
-docker compose pull app
+docker compose pull app                        # 拉新镜像，旧镜像变 <none>
 docker compose up -d --no-deps app             # 只重建 app，不动 PG 与 warp
+docker image prune -f                          # 收掉旧的悬空镜像
 ```
 
-重建后等 40 秒左右，再按第 4 节验证 `version` 是否等于新标签。
-失败回滚：
+重建后等 40 秒左右，再按第 4 节验证 `version` 是否等于新提交的 sha（`/api/health` 自报的
+version 就是镜像 label 里的 revision）。
+
+失败回滚：把 `IMAGE_TAG` 改成上一版 `sha-xxxxxxx` 再 `docker compose up -d --no-deps app`。
+
+### 两个会踩的坑
+
+**1. `--no-deps` 不能省。** 不加它，compose 会连带重启 postgres 与 warp；warp 重启会换 netns，
+app 必须跟着重建，整个栈会断一次。
+
+**2. 绝对不要用 `docker compose restart`。** 实测过一次：`docker compose restart` 把三个容器
+一起重启，warp 拿到了新 netns，app 还挂在旧的上 ——
+
+```
+docker exec artex-for-me curl 127.0.0.1:8787/api/health   →  200   （容器内通）
+宿主    curl 127.0.0.1:9787/api/health                →  000   （exit=56）
+docker exec artex-fm-wg ss -ltn | grep 8787          →  无      （netns 里没监听）
+```
+
+宿主 `docker-proxy` 明明在 `9787` 上 LISTEN，转过去目标 netns 里没人应答，TCP 就被 reset，
+浏览器打开是空白，看起来像「数据没读到」，其实数据库和 KB 都好好的。
+
+必须重启全部时，用 `down` + `up`（会按依赖顺序重建）：
 
 ```bash
-cp -a .env.bak.<时间戳> .env
-docker compose up -d --no-deps app
+docker compose down && docker compose up -d
 ```
 
-**`--no-deps` 不能省**：不加它 compose 会连带重启 postgres 与 warp，warp 重启会重建 netns，
-app 必须跟着重建，整个栈会断一次。
+或者分两步：
+
+```bash
+docker compose up -d --force-recreate postgres warp   # 等 PG healthy
+docker compose up -d --no-deps --force-recreate app   # 再起 app
+```
+
+判据：warp 容器里 `ss -ltn` 能看到 `*:8787` 和 `*:8788`，才算 netns 对接成功。
 
 ---
 
