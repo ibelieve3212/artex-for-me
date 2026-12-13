@@ -136,30 +136,29 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 }
 
 // dispatchLimitForPressure scales a dispatcher's per-batch claim ceiling and
-// active worker target based on current host pressure, ensuring smooth queueing
-// instead of memory/CPU runaway under 1000+ workers.
+// active worker target based on current host/container pressure, ensuring smooth
+// queueing instead of memory/CPU runaway — both for single large pools (1000+
+// workers) and many concurrent small-pool tasks (e.g. 40 tasks × 3 workers).
 func dispatchLimitForPressure(want, activeWorkers, totalWorkers int, level SystemPressureLevel) (claimLimit int, pause bool) {
 	switch level {
 	case PressureCritical:
-		// Under critical pressure (>=90% CPU or RAM), stop launching brand-new
-		// workers above 25% of pool capacity (min 32) and drain existing ones smoothly.
-		floor := max(totalWorkers/4, 32)
-		if activeWorkers >= floor {
+		// Under critical pressure (>=90% CPU or container RAM), stop launching
+		// brand-new intents across all tasks so running workers can drain and
+		// free memory/CPU instead of piling on into cgroup OOM.
+		return 0, true
+	case PressureElevated:
+		// Under elevated pressure (>=75% CPU or >=80% RAM), cap active workers
+		// per task to half of pool capacity (min 1) and pace batch claims.
+		target := max(totalWorkers/2, 1)
+		if activeWorkers >= target {
 			return 0, true
 		}
-		remain := floor - activeWorkers
+		remain := target - activeWorkers
 		if want > remain {
 			want = remain
 		}
-		if want > 16 {
-			want = 16
-		}
-		return want, false
-	case PressureElevated:
-		// Under elevated pressure (>=75% CPU or >=80% RAM), pace batch claims to
-		// at most 64 intents per round so ramp-up stays smooth.
-		if want > 64 {
-			want = 64
+		if want > 32 {
+			want = 32
 		}
 		return want, false
 	default:

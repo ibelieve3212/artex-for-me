@@ -119,15 +119,17 @@ var workspaceKeepDirs = map[string]bool{"artifacts": true, "releases": true}
 // 它们不是产出（产出在 artifacts / releases），留着只是占盘，而且原包还在、
 // 一条命令就能重新解一遍。命中即整片删除，但走的是同一个静默期。
 var workspaceScratchNames = map[string]bool{
-	"rootfs":  true,
-	"extract": true,
-	"cft":     true,
-	"patches": true,
-	"build":   true,
-	"dist":    true,
-	"_build":  true,
-	"tmp":     true,
-	".tmp":    true,
+	"rootfs":    true,
+	"extract":   true,
+	"cft":       true,
+	"patches":   true,
+	"build":     true,
+	"dist":      true,
+	"_build":    true,
+	"tmp":       true,
+	".tmp":      true,
+	"downloads": true,
+	"download":  true,
 }
 
 // workspaceWorkNames 是 agent 的干活目录。它比纯缓存更接近产出 ——

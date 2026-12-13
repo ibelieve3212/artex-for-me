@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	sysSampleInterval = 5 * time.Second
-	sysSampleKeep     = 12 // 12 × 5s = 60s
+	sysSampleInterval = 2 * time.Second
+	sysSampleKeep     = 30 // 30 × 2s = 60s
 )
 
 // ResourceSample 是单个时间点的一组读数（给趋势线用）。

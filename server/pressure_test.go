@@ -58,17 +58,29 @@ func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {
 		t.Fatalf("Critical pressure should quarter lane cap (32->8), got %d", got)
 	}
 
-	// Critical dispatch pacing: pause once activeWorkers >= 25% of 1000 (250).
+	// Critical dispatch pacing: pause brand-new claims for both large (1000) and small (3) pools.
 	if limit, paused := dispatchLimitForPressure(200, 300, 1000, PressureCritical); !paused || limit != 0 {
 		t.Fatalf("expected critical dispatch pause when active=300/1000, got limit=%d paused=%v", limit, paused)
 	}
-	// Below floor (100/1000): allow small paced batch <= 16.
-	if limit, paused := dispatchLimitForPressure(200, 100, 1000, PressureCritical); paused || limit != 16 {
-		t.Fatalf("expected paced batch 16 under critical below floor, got limit=%d paused=%v", limit, paused)
+	if limit, paused := dispatchLimitForPressure(2, 1, 3, PressureCritical); !paused || limit != 0 {
+		t.Fatalf("expected critical dispatch pause for small pool active=1/3, got limit=%d paused=%v", limit, paused)
 	}
-	// Elevated: cap batch to 64.
-	if limit, paused := dispatchLimitForPressure(256, 200, 1000, PressureElevated); paused || limit != 64 {
-		t.Fatalf("expected elevated batch cap 64, got limit=%d paused=%v", limit, paused)
+	if limit, paused := dispatchLimitForPressure(3, 0, 3, PressureCritical); !paused || limit != 0 {
+		t.Fatalf("expected critical dispatch pause even when active=0/3, got limit=%d paused=%v", limit, paused)
+	}
+	// Elevated: cap active workers to half of pool (min 1) and pace batch <= 32.
+	if limit, paused := dispatchLimitForPressure(256, 200, 1000, PressureElevated); paused || limit != 32 {
+		t.Fatalf("expected elevated batch cap 32 for 200/1000, got limit=%d paused=%v", limit, paused)
+	}
+	if limit, paused := dispatchLimitForPressure(256, 500, 1000, PressureElevated); !paused || limit != 0 {
+		t.Fatalf("expected elevated pause once active reaches half pool (500/1000), got limit=%d paused=%v", limit, paused)
+	}
+	// Small pool (workers=3) under Elevated: target=1, pause when active>=1, allow 1 when active=0.
+	if limit, paused := dispatchLimitForPressure(2, 1, 3, PressureElevated); !paused || limit != 0 {
+		t.Fatalf("expected elevated pause for small pool active=1/3, got limit=%d paused=%v", limit, paused)
+	}
+	if limit, paused := dispatchLimitForPressure(3, 0, 3, PressureElevated); paused || limit != 1 {
+		t.Fatalf("expected elevated allow 1 for small pool active=0/3, got limit=%d paused=%v", limit, paused)
 	}
 
 	// Recover to Normal -> full lane capacity restored.

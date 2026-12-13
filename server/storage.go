@@ -193,13 +193,14 @@ func (s *Server) storageWindow(ignoreIdle bool) (hours, repoHours float64, cache
 		now.Add(-hoursToDuration(repoHours))
 }
 
-// storageIntentSets 读出每个任务的「已结束意图」与「在跑意图」。
+// storageIntentSets 读出每个任务的「已结束意图」与「在跑意图」目录集合。
 //
-// 已结束意图是这一页唯一允许动的范围；在跑意图只用来算 running 标记，
-// 以及告诉用户「这个任务在跑，但它有 N 个已结束的意图可以清」。
-func (s *Server) storageIntentSets() (terminal map[int64]map[string]bool, active map[int64]int, err error) {
+// 已结束意图以及 agent 自建的非规范子目录（例如 tasks/79/irelease、tasks/79/igitfull）
+// 里的派生目录都可以按静默期回收；只有正在跑（open/running）的数字意图目录 `i<id>`
+// 以及 artifacts / releases 证据目录受绝对保护。
+func (s *Server) storageIntentSets() (terminal map[int64]map[string]bool, active map[int64]map[string]bool, err error) {
 	terminal = map[int64]map[string]bool{}
-	active = map[int64]int{}
+	active = map[int64]map[string]bool{}
 
 	rows, err := s.m.pg.Query(`
 		SELECT t.id, n.id
@@ -229,21 +230,24 @@ func (s *Server) storageIntentSets() (terminal map[int64]map[string]bool, active
 	}
 
 	actRows, err := s.m.pg.Query(`
-		SELECT t.id, count(*)
+		SELECT t.id, n.id
 		FROM exploration_nodes n
 		JOIN tasks t ON t.exploration_id = n.exploration_id
-		WHERE t.deleted_at IS NULL AND n.kind='intent' AND n.state IN ('open','running')
-		GROUP BY t.id`)
+		WHERE t.deleted_at IS NULL AND n.kind='intent' AND n.state IN ('open','running')`)
 	if err != nil {
 		return nil, nil, err
 	}
 	for actRows.Next() {
-		var taskID int64
-		var n int
-		if err := actRows.Scan(&taskID, &n); err != nil {
+		var taskID, intentID int64
+		if err := actRows.Scan(&taskID, &intentID); err != nil {
 			continue
 		}
-		active[taskID] = n
+		set := active[taskID]
+		if set == nil {
+			set = map[string]bool{}
+			active[taskID] = set
+		}
+		set["i"+strconv.FormatInt(intentID, 10)] = true
 	}
 	actRows.Close()
 	if err := actRows.Err(); err != nil {
@@ -252,26 +256,49 @@ func (s *Server) storageIntentSets() (terminal map[int64]map[string]bool, active
 	return terminal, active, nil
 }
 
-// filterTerminalItems 只保留落在已结束意图目录下的可回收项。
-//
-// 任务根目录（planner 的工作区）与 open/running 意图一律剔除 —— 自动清理从来
-// 不碰它们，这一页也不能碰。路径形如 tasks/<task>/i<intent>/...，取第一段比对。
-func filterTerminalItems(root string, items []workspaceReclaimItem, terminal map[string]bool) []workspaceReclaimItem {
-	if len(terminal) == 0 {
-		return nil
-	}
+// isCanonicalIntentDir 判断目录名是否为标准数字意图目录（i<纯数字>）。
+func isCanonicalIntentDir(name string) bool {
+	return len(name) > 1 && name[0] == 'i' && isAllDigits(name[1:])
+}
+
+// filterReclaimableItems 过滤出任务目录下允许回收的项目：
+//   - 标准数字意图目录 `i<id>`：必须在 terminal 集合里（排除 open/running 与未知数字意图）；
+//   - agent 自行创建的非规范工作子目录（如 irelease/、igitfull/、i-custom-diff/）：
+//     不在 active 集合且不在证据保留目录（artifacts/releases/output）内，允许按静默期回收其中的派生子目录/压缩包。
+func filterReclaimableItems(root string, items []workspaceReclaimItem, terminal, active map[string]bool) []workspaceReclaimItem {
 	out := make([]workspaceReclaimItem, 0, len(items))
 	for _, it := range items {
 		rel, err := filepath.Rel(root, it.Path)
 		if err != nil {
 			continue
 		}
-		first := strings.Split(rel, string(os.PathSeparator))[0]
-		if terminal[first] {
-			out = append(out, it)
+		parts := strings.Split(rel, string(os.PathSeparator))
+		if len(parts) < 2 {
+			// 任务根目录直接下的顶层文件/目录（planner 根工作区）不动。
+			continue
 		}
+		first := parts[0]
+		if workspaceKeepDirs[first] || first == "output" {
+			continue
+		}
+		if active[first] {
+			continue
+		}
+		if isCanonicalIntentDir(first) {
+			if terminal[first] {
+				out = append(out, it)
+			}
+			continue
+		}
+		// 非规范自建子目录（如 irelease/downloads、igitfull/repos）：只要不是活跃意图且已过静默期即可回收。
+		out = append(out, it)
 	}
 	return out
+}
+
+// filterTerminalItems 保留旧签名供兼容，等价于仅匹配 terminal 集合。
+func filterTerminalItems(root string, items []workspaceReclaimItem, terminal map[string]bool) []workspaceReclaimItem {
+	return filterReclaimableItems(root, items, terminal, nil)
 }
 
 // storageWalkWorkers 是遍历任务目录的并发度。单个 walk 的瓶颈是 stat 调用，
@@ -385,13 +412,14 @@ func (s *Server) scanStorage() (storageOverview, error) {
 
 			taskID := strconv.FormatInt(sd.id, 10)
 			term := terminal[sd.id]
+			act := active[sd.id]
 			row := storageTaskRow{
 				TaskID:        taskID,
 				Name:          sd.name,
 				Status:        sd.status,
-				ActiveIntents: active[sd.id],
+				ActiveIntents: len(act),
 				DoneIntents:   len(term),
-				Running:       active[sd.id] > 0,
+				Running:       len(act) > 0,
 				Reclaimable: map[string]int64{
 					reclaimSource: 0, reclaimArchive: 0, reclaimCache: 0,
 					reclaimScratch: 0, reclaimCoreDump: 0,
@@ -400,11 +428,11 @@ func (s *Server) scanStorage() (storageOverview, error) {
 			dir := filepath.Join(s.m.dir, "tasks", taskID)
 			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
 				// 整个任务目录扫一遍拿到总占用与最后写入（页面要展示），
-				// 但可回收只取已结束意图那一部分 —— 见 filterTerminalItems。
+				// 可回收项覆盖已结束意图 + 非规范自建子目录（排除活跃意图和证据目录）。
 				sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
 				row.TotalBytes = sc.Total
 				row.LastWrite = sc.LastWrite
-				for _, it := range filterTerminalItems(dir, sc.Items, term) {
+				for _, it := range filterReclaimableItems(dir, sc.Items, term, act) {
 					row.Reclaimable[it.Category] += it.Bytes
 					row.ReclaimBytes += it.Bytes
 				}
@@ -588,7 +616,7 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 		minutes = 24 * 60
 	}
 
-	terminal, _, err := s.storageIntentSets()
+	terminal, active, err := s.storageIntentSets()
 	if err != nil {
 		writeErr(w, 500, "读取意图状态失败: "+err.Error())
 		return
@@ -596,19 +624,41 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 	cutoff := time.Now().Add(-time.Duration(minutes) * time.Minute)
 	report := storageQuickCleanReport{DryRun: body.DryRun, Paths: []string{}, Minutes: minutes}
 
-	for taskID, intents := range terminal {
-		for intentDir := range intents {
-			root := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), intentDir)
-			if info, statErr := os.Stat(root); statErr != nil || !info.IsDir() {
+	tasksRoot := filepath.Join(s.m.dir, "tasks")
+	taskEntries, _ := os.ReadDir(tasksRoot)
+	for _, te := range taskEntries {
+		if !te.IsDir() || !isAllDigits(te.Name()) {
+			continue
+		}
+		taskID, _ := strconv.ParseInt(te.Name(), 10, 64)
+		term := terminal[taskID]
+		act := active[taskID]
+		taskDir := filepath.Join(tasksRoot, te.Name())
+		subEntries, _ := os.ReadDir(taskDir)
+		for _, se := range subEntries {
+			if !se.IsDir() {
 				continue
 			}
-			// 只看意图目录下三层：clones/<repo>、extract/<name>、work/ 这些都在这一层内。
+			subName := se.Name()
+			// 保护证据目录与正在跑的意图；标准数字意图只允许动已结束的，
+			// 非规范自建子目录（如 irelease / igitfull）走静默期保护。
+			if workspaceKeepDirs[subName] || subName == "output" || act[subName] {
+				continue
+			}
+			if isCanonicalIntentDir(subName) && !term[subName] {
+				continue
+			}
+			root := filepath.Join(taskDir, subName)
+			// 只看工作子目录下三层：clones/<repo>、downloads/、repos/、extract/<name>、work/ 都在此层内。
 			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 				if walkErr != nil || !d.IsDir() {
 					return nil
 				}
 				if p == root {
 					return nil
+				}
+				if workspaceKeepDirs[d.Name()] {
+					return filepath.SkipDir
 				}
 				rel, relErr := filepath.Rel(root, p)
 				if relErr != nil {
@@ -708,7 +758,7 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, _, cacheCutoff, repoCutoff := s.storageWindow(body.IgnoreIdle)
-	terminal, _, err := s.storageIntentSets()
+	terminal, active, err := s.storageIntentSets()
 	if err != nil {
 		writeErr(w, 500, "读取意图状态失败: "+err.Error())
 		return
@@ -729,11 +779,7 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 		}
 		id, _ := strconv.ParseInt(taskID, 10, 64)
 		term := terminal[id]
-		if len(term) == 0 {
-			entry.Skipped = "没有已结束的意图（正在跑的意图一律不动）"
-			report.Tasks = append(report.Tasks, entry)
-			continue
-		}
+		act := active[id]
 		dir := filepath.Join(s.m.dir, "tasks", taskID)
 		if info, statErr := os.Stat(dir); statErr != nil || !info.IsDir() {
 			entry.Skipped = "工作区不存在"
@@ -743,7 +789,7 @@ func (s *Server) storageReclaim(w http.ResponseWriter, r *http.Request) {
 
 		sc := scanWorkspaceDir(dir, cacheCutoff, repoCutoff)
 		var items []workspaceReclaimItem
-		for _, it := range filterTerminalItems(dir, sc.Items, term) {
+		for _, it := range filterReclaimableItems(dir, sc.Items, term, act) {
 			if len(want) > 0 && !want[it.Category] {
 				continue
 			}

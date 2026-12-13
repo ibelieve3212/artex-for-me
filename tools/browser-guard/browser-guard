@@ -38,6 +38,10 @@
   BROWSER_GUARD_FOREIGN_AGE  reap 收掉「非共享浏览器」（profile 不是上面那个）
                           的年龄阈值，默认 30；设 0 表示本轮就收
   BROWSER_GUARD_XVFB_AGE     reap 收掉孤儿 Xvfb（PPID=1 且存活超阈值）的秒数，默认 300
+  BROWSER_GUARD_ORPHAN_AGE   reap 收掉脱离监管的任务孤儿（PPID=1 且 cwd 在 tasks/ 下）
+                             的年龄阈值（秒），默认 1800；设 0 关闭
+  BROWSER_GUARD_MEM_PRESSURE 容器 cgroup 内存占比超过此百分比时，主动按 RSS 从大到小
+                             收割 PPID=1 任务孤儿，默认 85；设 0 关闭
 """
 
 import errno
@@ -66,6 +70,10 @@ MIN_AGE = float(os.environ.get("BROWSER_GUARD_MIN_AGE", "20"))
 BROKER_PROFILE = os.environ.get("BROWSER_GUARD_PROFILE", os.path.join(SLOT_DIR, "profile"))
 FOREIGN_AGE = float(os.environ.get("BROWSER_GUARD_FOREIGN_AGE", "30"))
 XVFB_ORPHAN_AGE = float(os.environ.get("BROWSER_GUARD_XVFB_AGE", "300"))
+TASK_ORPHAN_AGE = float(os.environ.get("BROWSER_GUARD_ORPHAN_AGE", "1800"))
+MEM_PRESSURE_PCT = float(os.environ.get("BROWSER_GUARD_MEM_PRESSURE", "85"))
+TASK_ORPHAN_MIN_AGE = 30.0
+TASK_DIR_PREFIX = os.environ.get("BROWSER_GUARD_TASKS_DIR", "/app/data/tasks/")
 
 # 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
 # 「现在没空槽」，而不是「浏览器坏了」。
@@ -604,6 +612,138 @@ def reap_orphan_xvfb(uptime, hz, dry=False):
         log("已清理 %d 个孤儿 Xvfb" % killed)
 
 
+def _cgroup_mem_pct():
+    """读取当前容器 cgroup v2/v1 内存工作集占比（0-100），无限额时返回 None。"""
+    def _read_int(path):
+        try:
+            with open(path) as f:
+                s = f.read().strip()
+            if not s or s == "max":
+                return None
+            return int(s)
+        except (OSError, ValueError):
+            return None
+
+    def _read_stat_field(path, key):
+        try:
+            with open(path) as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) == 2 and parts[0] == key:
+                        return int(parts[1])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    max_reasonable = 1 << 50
+    # cgroup v2
+    lim = _read_int("/sys/fs/cgroup/memory.max")
+    if lim and lim < max_reasonable:
+        cur = _read_int("/sys/fs/cgroup/memory.current")
+        if cur is not None:
+            inact = _read_stat_field("/sys/fs/cgroup/memory.stat", "inactive_file")
+            used = max(0, cur - inact)
+            return used * 100.0 / lim
+    # cgroup v1
+    lim = _read_int("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if lim and lim < max_reasonable:
+        cur = _read_int("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+        if cur is not None:
+            inact = _read_stat_field("/sys/fs/cgroup/memory/memory.stat", "total_inactive_file")
+            used = max(0, cur - inact)
+            return used * 100.0 / lim
+    return None
+
+
+def reap_task_orphans(uptime, hz, dry=False):
+    """运行期收割脱离父进程（PPID=1）且属于任务工作区的孤儿进程（如 nohup 后台脚本/tor）。
+
+    两条触发条件：
+      1. 存活超过 TASK_ORPHAN_AGE（默认 30 分钟）的孤儿直接清理；
+      2. 容器 cgroup 内存占比 >= MEM_PRESSURE_PCT（默认 85%）时，按 RSS 从大到小
+         优先收割存活 >= 30s 的任务孤儿，避免把 artex 主进程顶进 OOM。
+    """
+    mem_pct = _cgroup_mem_pct() if MEM_PRESSURE_PCT > 0 else None
+    high_mem = mem_pct is not None and mem_pct >= MEM_PRESSURE_PCT
+    if TASK_ORPHAN_AGE <= 0 and not high_mem:
+        return
+
+    orphans = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1:
+            continue
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                stat = f.read().decode("utf-8", "replace")
+            rp = stat.rfind(")")
+            fields = stat[rp + 2:].split()
+            if len(fields) < 20:
+                continue
+            ppid = int(fields[1])
+            if ppid != 1:
+                continue
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                raw_cmd = f.read()
+            cmd = raw_cmd.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            if not cmd:
+                continue
+            # 永不碰 artex 本体、broker 及其共享浏览器
+            if (BROKER_PROFILE in cmd or "broker.sh" in cmd or
+                    "chrome_crashpad_handler" in cmd or cmd.startswith("./artex") or
+                    cmd.startswith("/app/artex")):
+                continue
+            cwd = ""
+            try:
+                cwd = os.readlink("/proc/%d/cwd" % pid)
+            except OSError:
+                pass
+            is_task_proc = (cwd.startswith(TASK_DIR_PREFIX) or
+                            TASK_DIR_PREFIX in cmd or
+                            cmd.startswith("tor "))
+            if not is_task_proc:
+                continue
+            rss_kb = 0
+            with open("/proc/%d/status" % pid, "rb") as f:
+                for line in f.read().decode("utf-8", "replace").splitlines():
+                    if line.startswith("VmRSS:"):
+                        rss_kb = int(line.split()[1])
+                        break
+            age = uptime - (int(fields[19]) / hz) if uptime else 0.0
+            orphans.append((rss_kb, age, pid, cmd[:80]))
+        except OSError:
+            continue
+
+    if not orphans:
+        return
+
+    # 按 RSS 降序排列，高内存压力时先杀最占内存的孤儿
+    orphans.sort(reverse=True)
+    killed = 0
+    for rss_kb, age, pid, cmd_short in orphans:
+        reason = None
+        if TASK_ORPHAN_AGE > 0 and age >= TASK_ORPHAN_AGE:
+            reason = "超龄 %.0fs >= %.0fs" % (age, TASK_ORPHAN_AGE)
+        elif high_mem and age >= TASK_ORPHAN_MIN_AGE:
+            reason = "容器内存 %.1f%% >= %.0f%%" % (mem_pct, MEM_PRESSURE_PCT)
+        if not reason:
+            continue
+        print("  %s 任务孤儿 pid=%d RSS=%.1fMB（%s）cmd=%r"
+              % ("将杀" if dry else "杀", pid, rss_kb / 1024.0, reason, cmd_short))
+        if dry:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed += 1
+        except OSError:
+            pass
+    if killed:
+        log("已清理 %d 个任务孤儿进程（cgroup mem=%s）"
+            % (killed, "%.1f%%" % mem_pct if mem_pct is not None else "n/a"))
+
+
 def cmd_reap(argv):
     dry = "--dry-run" in argv
     # 用 /proc/uptime 把 starttime(jiffies) 换算成「存活了多少秒」
@@ -615,6 +755,7 @@ def cmd_reap(argv):
     hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
     reap_orphan_xvfb(uptime, hz, dry=dry)
+    reap_task_orphans(uptime, hz, dry=dry)
 
     groups = scan_browsers()
     if not groups:

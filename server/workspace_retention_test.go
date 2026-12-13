@@ -612,3 +612,31 @@ func TestOrphanTaskDirs(t *testing.T) {
 		t.Fatalf("孤儿目录判定错了：%v（期望只有 2）", names)
 	}
 }
+
+func TestFilterReclaimableItemsCoversCustomSubdirsAndProtectsActive(t *testing.T) {
+	root := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, root, old,
+		"i100/downloads/release.zip",     // terminal canonical intent
+		"i200/repos/app/main.go",         // active canonical intent (must protect)
+		"irelease/downloads/big.deb",     // agent custom subdir (reclaimable)
+		"igitfull/repos/proj/main.go",    // agent custom subdir (reclaimable)
+		"artifacts/downloads/keep.zip",   // evidence dir (must protect)
+		"output/downloads/keep2.zip",     // output dir (must protect)
+		"downloads/root_level.bin",       // task root level (must protect)
+	)
+
+	sc := scanWorkspaceDir(root, time.Now().Add(-6*time.Hour), time.Now().Add(-24*time.Hour))
+	got := filterReclaimableItems(root, sc.Items, map[string]bool{"i100": true}, map[string]bool{"i200": true})
+
+	var rels []string
+	for _, it := range got {
+		rel, _ := filepath.Rel(root, it.Path)
+		rels = append(rels, filepath.ToSlash(rel))
+	}
+	sort.Strings(rels)
+	want := "i100/downloads,igitfull/repos,irelease/downloads"
+	if strings.Join(rels, ",") != want {
+		t.Fatalf("filterReclaimableItems = %v, want %s", rels, want)
+	}
+}

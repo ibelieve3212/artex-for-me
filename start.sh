@@ -49,8 +49,9 @@ fi
 
 # 根据容器 cgroup 内存限额自动设置 GOMEMLIMIT（仅在用户未显式配置时生效）。
 # 为什么必须做：Go 默认按 100% GOGC 扩容，在 2G–4G 容器里还要与共享 Chromium、
-# worker 子进程共用内存；没有软上限时 Go 堆很容易冲到 700MB+，把整容器顶进 OOM。
-# 取 cgroup 限额的 45%（最低 256MiB），让 Go 运行时在撞墙前主动 GC 腾出余量。
+# worker 子进程共用内存；没有软上限时 Go 堆很容易冲到 700–900MB，把整容器顶进 OOM。
+# 小内存容器（<=2.5GiB）取 30%（2G → 614MiB），其余容器取 45%（最低 256MiB），
+# 让 Go 运行时在撞墙前主动 GC，给 Chromium 与并发子进程留出安全缓冲。
 if [ -z "${GOMEMLIMIT:-}" ]; then
 	_cg_lim=""
 	if [ -r /sys/fs/cgroup/memory.max ]; then
@@ -63,17 +64,24 @@ if [ -z "${GOMEMLIMIT:-}" ]; then
 	esac
 	# 过滤掉 cgroup v1 无限制哨兵（~2^63）与异常小值（< 512MiB）
 	if [ -n "$_cg_lim" ] && [ "$_cg_lim" -ge 536870912 ] && [ "$_cg_lim" -lt 1125899906842624 ]; then
-		_go_lim_mb=$(( (_cg_lim / 1048576) * 45 / 100 ))
+		_cg_mb=$(( _cg_lim / 1048576 ))
+		if [ "$_cg_mb" -le 2560 ]; then
+			_go_lim_mb=$(( _cg_mb * 30 / 100 ))
+		else
+			_go_lim_mb=$(( _cg_mb * 45 / 100 ))
+		fi
 		[ "$_go_lim_mb" -lt 256 ] && _go_lim_mb=256
 		GOMEMLIMIT="${_go_lim_mb}MiB"
 		export GOMEMLIMIT
-		echo "[artex] 自动设置 GOMEMLIMIT=${GOMEMLIMIT} (cgroup limit=$((_cg_lim / 1048576))MiB)"
+		echo "[artex] 自动设置 GOMEMLIMIT=${GOMEMLIMIT} (cgroup limit=${_cg_mb}MiB)"
 	fi
 fi
 
 # 清理 artex 异常退出/OOM 后被过继给 PID 1 的孤儿任务进程。
-# 后台扫描脚本、tor --RunAsDaemon、残留 Xvfb、绕过 CDP 的 Playwright 进程在 artex 崩掉
-# 后不会自动消失，而是挂在 PID 1 下越攒越多，导致下一次 OOM 来得更快。
+# 后台扫描脚本（cd /app/data/tasks/... && python3 scan.py）、tor --RunAsDaemon、
+# 残留 Xvfb、绕过 CDP 的 Playwright 进程在 artex 崩掉后不会自动消失，而是挂在 PID 1
+# 下越攒越多。注意这类脚本的 cmdline 往往只是 "python3 scan.py"，路径在 /proc/<pid>/cwd
+# 里，因此必须同时检查 cwd 和 cmdline。
 # 只在容器环境（PID 1 是本脚本）执行，避免误伤非容器宿主机上的其他服务。
 reap_orphans() {
 	[ "$$" -eq 1 ] || return 0
@@ -88,13 +96,19 @@ reap_orphans() {
 		case "$_cmd" in
 			*"/tools/browser-guard/broker.sh"*|*"/run/browser-guard/profile"*|*"chrome_crashpad_handler"*) continue ;;
 		esac
-		# 仅收割明确属于 artex 任务残留的孤儿：
-		#   1) 命令行指向 /app/data/tasks/（任务工作区脚本、tor DataDirectory 等）
-		#   2) 绕过共享 CDP 自启的 Playwright 浏览器/驱动、Xvfb、xvfb-run
-		#   3) 挂死的 openssl s_client / x509 / tail -f 孤儿（PPID=1）
+		_cwd=$(readlink "$_p/cwd" 2>/dev/null || true)
 		_ppid=$(awk '{print $4}' "$_p/stat" 2>/dev/null || echo 0)
+		# 1) 工作目录位于任务工作区（/app/data/tasks/）下的任何残留进程
+		case "$_cwd" in
+			"/app/data/tasks/"*)
+				kill -KILL "$_pid" 2>/dev/null || true
+				continue
+				;;
+		esac
+		# 2) 命令行指向任务目录、绕过共享 CDP 的 Playwright、Xvfb、独立 tor 守护进程
+		# 3) 挂死的 openssl / tail -f 孤儿（PPID=1）
 		case "$_cmd" in
-			*"/app/data/tasks/"*|*"playwright_chromiumdev_profile"*|*"playwright/driver"*|"Xvfb "*|*"/usr/bin/xvfb-run"*)
+			*"/app/data/tasks/"*|*"playwright_chromiumdev_profile"*|*"playwright/driver"*|"Xvfb "*|*"/usr/bin/xvfb-run"*|"tor "*)
 				kill -KILL "$_pid" 2>/dev/null || true
 				;;
 			"openssl "*|"tail -n 0 -f "*)
