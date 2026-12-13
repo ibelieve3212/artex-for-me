@@ -51,12 +51,12 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
 	mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" 2>/dev/null || true
 	# 首次启动或 Playwright 升级时，自动确保持久化目录里有匹配当前版本的唯一一份 Chromium，
 	# 装完顺手清掉旧修订版目录，防止多版本并存占盘。
-	if command -v playwright >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+	if command -v node >/dev/null 2>&1; then
 		_pw_root=$(npm root -g 2>/dev/null || true)
 		_pw_bin=$(node -e "try{console.log(require('${_pw_root}/playwright').chromium.executablePath())}catch(e){}" 2>/dev/null || true)
 		if [ -n "$_pw_bin" ] && [ ! -x "$_pw_bin" ]; then
 			echo "[artex] 持久化目录缺少匹配 Chromium ($_pw_bin)，正在安装到 $PLAYWRIGHT_BROWSERS_PATH ..."
-			PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 playwright install chromium || true
+			PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 node "${_pw_root}/playwright/cli.js" install chromium || true
 		fi
 		if [ -n "$_pw_bin" ] && [ -x "$_pw_bin" ]; then
 			# 提取当前修订目录名（如 chromium-1259），清理同目录下过期的旧 chromium-* / chromium_headless_shell-*
