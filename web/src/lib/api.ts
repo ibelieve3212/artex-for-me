@@ -153,17 +153,55 @@ function authClearToken(): void {
   document.cookie = "artex_token=; path=/; max-age=0";
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+// Default per-request timeout so a transiently stalled or restarting backend cannot
+// pile up hung fetches and exhaust the browser's 6-connection-per-origin HTTP/1.1 pool.
+const DEFAULT_HTTP_TIMEOUT_MS = 30_000;
+
+function mergeAbortSignal(userSignal?: AbortSignal | null, timeoutMs = DEFAULT_HTTP_TIMEOUT_MS): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("请求超时，请检查后端服务状态", "TimeoutError"));
+  }, timeoutMs);
+  const onUserAbort = () => controller.abort(userSignal?.reason);
+  if (userSignal) {
+    if (userSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(userSignal.reason);
+    } else {
+      userSignal.addEventListener("abort", onUserAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (userSignal) userSignal.removeEventListener("abort", onUserAbort);
+    },
+  };
+}
+
+export async function http<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
-  const r = await fetch(`/api${path}`, {
-    ...init,
-    headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers as Record<string, string> | undefined),
-    },
-  });
+  const { timeoutMs, signal: userSignal, ...restInit } = init ?? {};
+  const { signal, cleanup } = mergeAbortSignal(userSignal, timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS);
+  let r: Response;
+  try {
+    r = await fetch(`/api${path}`, {
+      ...restInit,
+      signal,
+      headers: {
+        ...(restInit.body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(restInit.headers as Record<string, string> | undefined),
+      },
+    });
+  } finally {
+    cleanup();
+  }
   // 服务端在 token 用了一定天数后会在任何一次验证通过的响应里顺手发一张新的
   // （滑动续期）。接住并落盘，活跃会话就不会被 7 天硬过期打断。
   const refreshed = r.headers.get("X-Refresh-Token");
@@ -1415,7 +1453,11 @@ export const api = {
     if (opts.dryRun !== false) q.set("dry_run", "1");
     else q.set("dry_run", "0");
     if (opts.overwrite) q.set("overwrite", "1");
-    return post<KbImportResult>(`/kb/import?${q.toString()}`, payload);
+    return http<KbImportResult>(`/kb/import?${q.toString()}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 120_000,
+    });
   },
   kbSearch: (p: KbSearchParams = {}) => {
     const qs = new URLSearchParams();

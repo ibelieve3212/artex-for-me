@@ -143,6 +143,14 @@ func sampleOnce() {
 		snap.Memory.Used = vm.Used
 		snap.Memory.Percent = round1(vm.UsedPercent)
 	}
+	// In container environments (Docker mem_limit), gopsutil reads host RAM while
+	// the kernel OOM-kills at the cgroup limit. Prefer the tighter container limit
+	// so dashboard display and adaptive backpressure react before cgroup OOM.
+	if cgUsed, cgLim, ok := containerMemoryStats(); ok && (snap.Memory.Total == 0 || cgLim < snap.Memory.Total) {
+		snap.Memory.Total = cgLim
+		snap.Memory.Used = cgUsed
+		snap.Memory.Percent = round1(float64(cgUsed) * 100 / float64(cgLim))
+	}
 
 	sysInfo.mu.RLock()
 	dp := sysInfo.diskPath

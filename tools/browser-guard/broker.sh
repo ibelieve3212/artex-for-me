@@ -55,7 +55,7 @@ delay=2
 # /tmp/playwright_chromiumdev_profile-*，绕过了 CDP 共享，各带一组
 # renderer/GPU 抢 CPU。reap 会按 profile 认出它们并收掉（见 browser-guard
 # 的规则 0）。以前 reap 只在测试脚本里跑过，线上等于没装。
-GC_INTERVAL=${BROWSER_GUARD_GC_INTERVAL:-60}
+GC_INTERVAL=${BROWSER_GUARD_GC_INTERVAL:-30}
 (
 	while :; do
 		sleep "$GC_INTERVAL"

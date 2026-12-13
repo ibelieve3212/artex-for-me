@@ -1,8 +1,62 @@
 "use client";
 
 import * as React from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { type Components, type Options as ReactMarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
+
+// `remark-gfm` enables GFM autolink-literal (`micromark-extension-gfm-autolink-literal`
+// and `mdast-util-gfm-autolink-literal`), whose `transformGfmAutolinkLiterals` regex
+// scan + tokenizer trigger quadratic O(N^2) backtracking on long dot/underscore-heavy
+// strings (HTTP dumps, stack traces, base64/JWT payloads, PoC logs), freezing the
+// browser main thread for seconds on large finding reports.
+//
+// Strip both the micromark text constructs and the mdast `literalAutolink` fromMarkdown
+// extension while preserving every other GFM feature (tables, strikethrough, task lists,
+// footnotes). Standard Markdown links `[label](url)` and `<https://...>` are unaffected.
+function remarkGfmFast(this: { data: () => Record<string, unknown> }) {
+  (remarkGfm as unknown as (this: unknown) => void).call(this);
+  const data = this.data();
+  const exts = data.micromarkExtensions as Array<{ text?: Record<number, unknown> }> | undefined;
+  if (Array.isArray(exts)) {
+    for (const ext of exts) {
+      const text = ext?.text;
+      if (!text || typeof text !== "object") continue;
+      for (const key of Object.keys(text)) {
+        const code = Number(key);
+        const val = text[code];
+        if (Array.isArray(val)) {
+          const filtered = val.filter((c) => !isGfmAutolinkConstruct(c));
+          if (filtered.length === 0) delete text[code];
+          else text[code] = filtered;
+        } else if (isGfmAutolinkConstruct(val)) {
+          delete text[code];
+        }
+      }
+    }
+  }
+  const fromExts = data.fromMarkdownExtensions as Array<unknown> | undefined;
+  if (Array.isArray(fromExts)) {
+    data.fromMarkdownExtensions = fromExts.map((entry) =>
+      Array.isArray(entry) ? entry.filter((e) => !isGfmAutolinkFromMarkdown(e)) : entry,
+    );
+  }
+}
+
+function isGfmAutolinkFromMarkdown(ext: unknown): boolean {
+  if (!ext || typeof ext !== "object") return false;
+  const enter = (ext as { enter?: Record<string, unknown> }).enter;
+  return Boolean(enter && "literalAutolink" in enter);
+}
+
+function isGfmAutolinkConstruct(c: unknown): boolean {
+  if (!c || typeof c !== "object") return false;
+  const name = (c as { name?: unknown }).name;
+  return name === "emailAutolink" || name === "wwwAutolink" || name === "protocolAutolink";
+}
+
+const REMARK_PLUGINS: NonNullable<ReactMarkdownOptions["remarkPlugins"]> = [
+  remarkGfmFast as unknown as typeof remarkGfm,
+];
 
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
@@ -48,12 +102,12 @@ const components: Components = {
   td: ({ node, ...p }) => <td className="border border-border px-2 py-1 align-top" {...p} />,
 };
 
-export function Markdown({ text }: { text: string }) {
+export const Markdown = React.memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="min-w-0 space-y-1.5 text-sm [&>*:first-child]:mt-0">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -36,7 +36,8 @@
   BROWSER_GUARD_MIN_AGE   reap 只处理存活超过这么多秒的进程组，默认 20
   BROWSER_GUARD_PROFILE   共享 broker 的 profile 目录，默认 <BROWSER_GUARD_DIR>/profile
   BROWSER_GUARD_FOREIGN_AGE  reap 收掉「非共享浏览器」（profile 不是上面那个）
-                          的年龄阈值，默认 60；设 0 表示本轮就收
+                          的年龄阈值，默认 30；设 0 表示本轮就收
+  BROWSER_GUARD_XVFB_AGE     reap 收掉孤儿 Xvfb（PPID=1 且存活超阈值）的秒数，默认 300
 """
 
 import errno
@@ -63,7 +64,8 @@ MIN_AGE = float(os.environ.get("BROWSER_GUARD_MIN_AGE", "20"))
 # 「自己 launch 的」——绕过了 CDP 共享，每个 150-200MB，还会带一整组
 # renderer/GPU 子进程抢 CPU。reap 到 FOREIGN_AGE 秒就把它们当泄漏收掉。
 BROKER_PROFILE = os.environ.get("BROWSER_GUARD_PROFILE", os.path.join(SLOT_DIR, "profile"))
-FOREIGN_AGE = float(os.environ.get("BROWSER_GUARD_FOREIGN_AGE", "60"))
+FOREIGN_AGE = float(os.environ.get("BROWSER_GUARD_FOREIGN_AGE", "30"))
+XVFB_ORPHAN_AGE = float(os.environ.get("BROWSER_GUARD_XVFB_AGE", "300"))
 
 # 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
 # 「现在没空槽」，而不是「浏览器坏了」。
@@ -561,12 +563,49 @@ def cmd_stop(_argv):
         return 0
 
 
+def reap_orphan_xvfb(uptime, hz, dry=False):
+    """收掉长期挂在 PID 1 下的无主 Xvfb（常见于 agent 跑完 xvfb-run 或后台 Xvfb 后没清理）。"""
+    if XVFB_ORPHAN_AGE <= 0:
+        return
+    killed = 0
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                cmdline = f.read().split(b"\0")
+            with open("/proc/%d/stat" % pid, "rb") as f:
+                stat = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        argv0 = os.path.basename(cmdline[0].decode("utf-8", "replace")) if cmdline and cmdline[0] else ""
+        if argv0 != "Xvfb":
+            continue
+        rp = stat.rfind(")")
+        fields = stat[rp + 2:].split()
+        if len(fields) < 20:
+            continue
+        ppid = int(fields[1])
+        if ppid != 1:
+            continue
+        age = uptime - (int(fields[19]) / hz) if uptime else 0.0
+        if age < XVFB_ORPHAN_AGE:
+            continue
+        print("  %s 孤儿 Xvfb pid=%d（存活 %.0fs >= %.0fs）"
+              % ("将杀" if dry else "杀", pid, age, XVFB_ORPHAN_AGE))
+        if not dry:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                killed += 1
+            except OSError:
+                pass
+    if killed:
+        log("已清理 %d 个孤儿 Xvfb" % killed)
+
+
 def cmd_reap(argv):
     dry = "--dry-run" in argv
-    groups = scan_browsers()
-    if not groups:
-        print("没有浏览器进程")
-        return 0
     # 用 /proc/uptime 把 starttime(jiffies) 换算成「存活了多少秒」
     try:
         with open("/proc/uptime") as f:
@@ -574,6 +613,13 @@ def cmd_reap(argv):
     except OSError:
         uptime = 0.0
     hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    reap_orphan_xvfb(uptime, hz, dry=dry)
+
+    groups = scan_browsers()
+    if not groups:
+        print("没有浏览器进程")
+        return 0
 
     rows = []
     for pgid, g in groups.items():

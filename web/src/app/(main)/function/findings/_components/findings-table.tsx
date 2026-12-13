@@ -56,6 +56,30 @@ export const FINDING_STATUSES: FindingStatus[] = [
 
 export const UNASSIGNED_TASK = "__unassigned__";
 
+// 证据默认展示上限（字符数）：防止单条几十/数百 KB 原始报文直接塞进 DOM 导致展开瞬间排版卡顿。
+const EVIDENCE_PREVIEW_LIMIT = 4096;
+
+function EvidenceBlock({ evidence }: { evidence: string }) {
+  const [full, setFull] = React.useState(false);
+  const truncated = !full && evidence.length > EVIDENCE_PREVIEW_LIMIT;
+  const shown = truncated ? evidence.slice(0, EVIDENCE_PREVIEW_LIMIT) : evidence;
+  return (
+    <div className="flex flex-col gap-1">
+      <pre className="max-h-96 overflow-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap break-all">
+        {shown}
+        {truncated ? "\n…（已折叠其余内容）" : ""}
+      </pre>
+      {evidence.length > EVIDENCE_PREVIEW_LIMIT && (
+        <div>
+          <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => setFull((v) => !v)}>
+            {full ? "收起证据" : `展开全部证据（共 ${evidence.length.toLocaleString()} 字符）`}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // 行内编辑缓冲:当前展开行的名称/类别/严重等级。
 export interface FindingEdit {
   name: string;
@@ -394,9 +418,7 @@ export function FindingsTable({
                           </span>
                         )}
                       </div>
-                      <pre className="overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs whitespace-pre-wrap">
-                        {f.evidence}
-                      </pre>
+                      <EvidenceBlock evidence={f.evidence || ""} />
 
                       {/* 详细报告(Markdown):展开时按 finding_id 懒加载,免进详情页即可查看。 */}
                       {f.finding_id && (

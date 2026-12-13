@@ -46,6 +46,64 @@ if [ -z "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d /root/.cache/ms-playwright ]; 
 	PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright
 	export PLAYWRIGHT_BROWSERS_PATH
 fi
+
+# 根据容器 cgroup 内存限额自动设置 GOMEMLIMIT（仅在用户未显式配置时生效）。
+# 为什么必须做：Go 默认按 100% GOGC 扩容，在 2G–4G 容器里还要与共享 Chromium、
+# worker 子进程共用内存；没有软上限时 Go 堆很容易冲到 700MB+，把整容器顶进 OOM。
+# 取 cgroup 限额的 45%（最低 256MiB），让 Go 运行时在撞墙前主动 GC 腾出余量。
+if [ -z "${GOMEMLIMIT:-}" ]; then
+	_cg_lim=""
+	if [ -r /sys/fs/cgroup/memory.max ]; then
+		_cg_lim=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || true)
+	elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]; then
+		_cg_lim=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || true)
+	fi
+	case "$_cg_lim" in
+		''|*[!0-9]*) _cg_lim="" ;;
+	esac
+	# 过滤掉 cgroup v1 无限制哨兵（~2^63）与异常小值（< 512MiB）
+	if [ -n "$_cg_lim" ] && [ "$_cg_lim" -ge 536870912 ] && [ "$_cg_lim" -lt 1125899906842624 ]; then
+		_go_lim_mb=$(( (_cg_lim / 1048576) * 45 / 100 ))
+		[ "$_go_lim_mb" -lt 256 ] && _go_lim_mb=256
+		GOMEMLIMIT="${_go_lim_mb}MiB"
+		export GOMEMLIMIT
+		echo "[artex] 自动设置 GOMEMLIMIT=${GOMEMLIMIT} (cgroup limit=$((_cg_lim / 1048576))MiB)"
+	fi
+fi
+
+# 清理 artex 异常退出/OOM 后被过继给 PID 1 的孤儿任务进程。
+# 后台扫描脚本、tor --RunAsDaemon、残留 Xvfb、绕过 CDP 的 Playwright 进程在 artex 崩掉
+# 后不会自动消失，而是挂在 PID 1 下越攒越多，导致下一次 OOM 来得更快。
+# 只在容器环境（PID 1 是本脚本）执行，避免误伤非容器宿主机上的其他服务。
+reap_orphans() {
+	[ "$$" -eq 1 ] || return 0
+	for _p in /proc/[0-9]*; do
+		_pid=${_p#/proc/}
+		[ "$_pid" -eq 1 ] && continue
+		[ "$broker" -ne 0 ] && [ "$_pid" -eq "$broker" ] && continue
+		[ -r "$_p/stat" ] && [ -r "$_p/cmdline" ] || continue
+		_cmd=$(tr '\0' ' ' < "$_p/cmdline" 2>/dev/null || true)
+		[ -n "$_cmd" ] || continue
+		# 保留共享浏览器 broker 及其子进程（profile 在 /run/browser-guard/profile）
+		case "$_cmd" in
+			*"/tools/browser-guard/broker.sh"*|*"/run/browser-guard/profile"*|*"chrome_crashpad_handler"*) continue ;;
+		esac
+		# 仅收割明确属于 artex 任务残留的孤儿：
+		#   1) 命令行指向 /app/data/tasks/（任务工作区脚本、tor DataDirectory 等）
+		#   2) 绕过共享 CDP 自启的 Playwright 浏览器/驱动、Xvfb、xvfb-run
+		#   3) 挂死的 openssl s_client / x509 / tail -f 孤儿（PPID=1）
+		_ppid=$(awk '{print $4}' "$_p/stat" 2>/dev/null || echo 0)
+		case "$_cmd" in
+			*"/app/data/tasks/"*|*"playwright_chromiumdev_profile"*|*"playwright/driver"*|"Xvfb "*|*"/usr/bin/xvfb-run"*)
+				kill -KILL "$_pid" 2>/dev/null || true
+				;;
+			"openssl "*|"tail -n 0 -f "*)
+				[ "$_ppid" -eq 1 ] && kill -KILL "$_pid" 2>/dev/null || true
+				;;
+		esac
+	done
+}
+
 if [ -x "$BROKER" ]; then
 	"$BROKER" &
 	broker=$!
@@ -100,7 +158,8 @@ while :; do
 			delay=1
 			;;
 		*)
-			echo "[artex] 异常退出 (code=$code)，${delay}s 后重启" >&2
+			echo "[artex] 异常退出 (code=$code)，清理残留孤儿进程并在 ${delay}s 后重启" >&2
+			reap_orphans
 			sleep "$delay"
 			delay=$((delay * 2))
 			[ "$delay" -gt "$MAX_DELAY" ] && delay=$MAX_DELAY

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,6 +120,49 @@ func TestGuardPolicy1000WorkersFIFONoThunderingHerd(t *testing.T) {
 	st := lane.Stats()
 	if st.InUse != 0 || st.Waiting != 0 {
 		t.Fatalf("leaked slot/waiter after drain: inUse=%d waiting=%d", st.InUse, st.Waiting)
+	}
+}
+
+func TestContainerMemoryStatsCgroupV2AndV1(t *testing.T) {
+	dir := t.TempDir()
+
+	// cgroup v2: 2 GiB limit, 1.9 GiB current, 100 MiB inactive_file => ~1.8 GiB used.
+	v2Max := filepath.Join(dir, "memory.max")
+	v2Cur := filepath.Join(dir, "memory.current")
+	v2Stat := filepath.Join(dir, "memory.stat")
+	_ = os.WriteFile(v2Max, []byte("2147483648\n"), 0644)
+	_ = os.WriteFile(v2Cur, []byte("2040109465\n"), 0644)
+	_ = os.WriteFile(v2Stat, []byte("anon 1700000000\ninactive_file 104857600\n"), 0644)
+
+	used, lim, ok := readContainerMemoryFrom(v2Max, v2Cur, v2Stat, "", "", "")
+	if !ok {
+		t.Fatal("expected cgroup v2 stats to parse")
+	}
+	if lim != 2147483648 {
+		t.Fatalf("unexpected limit %d", lim)
+	}
+	if used != 2040109465-104857600 {
+		t.Fatalf("expected working-set used %d, got %d", 2040109465-104857600, used)
+	}
+
+	// cgroup v2 unlimited ("max") falls back to v1.
+	_ = os.WriteFile(v2Max, []byte("max\n"), 0644)
+	v1Lim := filepath.Join(dir, "memory.limit_in_bytes")
+	v1Use := filepath.Join(dir, "memory.usage_in_bytes")
+	v1Stat := filepath.Join(dir, "v1.stat")
+	_ = os.WriteFile(v1Lim, []byte("4294967296\n"), 0644)
+	_ = os.WriteFile(v1Use, []byte("3221225472\n"), 0644)
+	_ = os.WriteFile(v1Stat, []byte("total_inactive_file 268435456\n"), 0644)
+
+	used, lim, ok = readContainerMemoryFrom(v2Max, v2Cur, v2Stat, v1Lim, v1Use, v1Stat)
+	if !ok || lim != 4294967296 || used != 3221225472-268435456 {
+		t.Fatalf("unexpected v1 fallback: ok=%v used=%d lim=%d", ok, used, lim)
+	}
+
+	// cgroup v1 unlimited (~2^63-4096) returns ok=false.
+	_ = os.WriteFile(v1Lim, []byte("9223372036854771712\n"), 0644)
+	if _, _, ok = readContainerMemoryFrom(v2Max, v2Cur, v2Stat, v1Lim, v1Use, v1Stat); ok {
+		t.Fatal("expected unlimited v1 sentinel to return ok=false")
 	}
 }
 
