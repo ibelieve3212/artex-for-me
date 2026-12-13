@@ -31,8 +31,8 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright \
 RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
-    && PW_VER=$(node -e "console.log(require('$(npm root -g)/playwright/package.json').version)" 2>/dev/null || echo "") \
-    && pip install --no-cache-dir ${PW_VER:+playwright==${PW_VER}} ${PW_VER:-playwright} requests httpx \
+    && PW_VER=$(node -e "console.log(require('$(npm root -g)/playwright/package.json').version)" 2>/dev/null || true) \
+    && { [ -n "$PW_VER" ] && pip install --no-cache-dir "playwright==${PW_VER}" requests httpx || pip install --no-cache-dir playwright requests httpx; } \
     && rm -rf /var/lib/apt/lists/*
 # 运行期禁止隐式重下浏览器：共享 broker 已就绪在 127.0.0.1:9222，直接复用镜像自带的 chromium。
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
