@@ -72,6 +72,15 @@ func (p bgPolicy) admits(global, perSession int) bool {
 	return global < p.maxGlobal && perSession < p.maxPerSession
 }
 
+// bgKey 用「会话 Manager 指针 + 任务 ID」联合定位一条后台任务。
+// 不同会话各自有独立的 actool.Manager，任务编号都从 task_1 开始；若只拿 id
+// 当全局 map key，后来的会话会覆盖先前的条目，导致 total/perMgr 计数永久泄漏、
+// 最终把整个进程的后台额度卡死在上限。
+type bgKey struct {
+	mgr *actool.Manager
+	id  string
+}
+
 // bgEntry 是一条被监管的后台任务。
 type bgEntry struct {
 	mgr      *actool.Manager
@@ -85,7 +94,7 @@ type bgEntry struct {
 type bgSupervisor struct {
 	policy  bgPolicy
 	mu      sync.Mutex
-	byID    map[string]*bgEntry
+	byKey   map[bgKey]*bgEntry
 	perMgr  map[*actool.Manager]int
 	total   int
 	started bool
@@ -93,7 +102,7 @@ type bgSupervisor struct {
 
 var bgSup = &bgSupervisor{
 	policy: defaultBGPolicy(),
-	byID:   map[string]*bgEntry{},
+	byKey:  map[bgKey]*bgEntry{},
 	perMgr: map[*actool.Manager]int{},
 }
 
@@ -101,11 +110,17 @@ var bgSup = &bgSupervisor{
 func (s *bgSupervisor) adopt(mgr *actool.Manager, id, cmd string, explicit bool) (time.Duration, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// 准入前先清理已结束的条目，避免刚结束的任务在 2s sweep 间隔内误占额度。
+	s.reapTerminalLocked()
+	key := bgKey{mgr: mgr, id: id}
+	if existing, ok := s.byKey[key]; ok {
+		return time.Until(existing.deadline), true
+	}
 	if !s.policy.admits(s.total, s.perMgr[mgr]) {
 		return 0, false
 	}
 	life := s.policy.lifetime(cmd, explicit)
-	s.byID[id] = &bgEntry{mgr: mgr, id: id, cmd: cmd, deadline: time.Now().Add(life)}
+	s.byKey[key] = &bgEntry{mgr: mgr, id: id, cmd: cmd, deadline: time.Now().Add(life)}
 	s.perMgr[mgr]++
 	s.total++
 	if !s.started {
@@ -115,12 +130,12 @@ func (s *bgSupervisor) adopt(mgr *actool.Manager, id, cmd string, explicit bool)
 	return life, true
 }
 
-func (s *bgSupervisor) dropLocked(id string) {
-	e, ok := s.byID[id]
+func (s *bgSupervisor) dropLocked(key bgKey) {
+	e, ok := s.byKey[key]
 	if !ok {
 		return
 	}
-	delete(s.byID, id)
+	delete(s.byKey, key)
 	if n := s.perMgr[e.mgr]; n <= 1 {
 		delete(s.perMgr, e.mgr)
 	} else {
@@ -128,6 +143,15 @@ func (s *bgSupervisor) dropLocked(id string) {
 	}
 	if s.total > 0 {
 		s.total--
+	}
+}
+
+func (s *bgSupervisor) reapTerminalLocked() {
+	for key, e := range s.byKey {
+		info, ok := e.mgr.Get(e.id)
+		if !ok || info.Status.Terminal() {
+			s.dropLocked(key)
+		}
 	}
 }
 
@@ -143,15 +167,15 @@ func (s *bgSupervisor) sweep() {
 	var expired []*bgEntry
 	now := time.Now()
 	s.mu.Lock()
-	for id, e := range s.byID {
-		info, ok := e.mgr.Get(id)
+	for key, e := range s.byKey {
+		info, ok := e.mgr.Get(e.id)
 		if !ok || info.Status.Terminal() {
-			s.dropLocked(id)
+			s.dropLocked(key)
 			continue
 		}
 		if now.After(e.deadline) {
 			expired = append(expired, e)
-			s.dropLocked(id) // 先释放额度，kill 放在锁外做
+			s.dropLocked(key) // 先释放额度，kill 放在锁外做
 		}
 	}
 	s.mu.Unlock()

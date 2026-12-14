@@ -99,7 +99,7 @@ export default function StoragePage() {
   // 自动清理与意图收敛的可调参数。初值从 overview 带回来，保存后以后端返回值为准。
   const [cacheHours, setCacheHours] = React.useState<string>("6");
   const [minFreeMB, setMinFreeMB] = React.useState<string>("5000");
-  const [cleanupDelay, setCleanupDelay] = React.useState<string>("120");
+  const [cleanupDelay, setCleanupDelay] = React.useState<string>("1800");
   const [workerTxDays, setWorkerTxDays] = React.useState<string>("0");
   const [savingSettings, setSavingSettings] = React.useState(false);
   // 手动快速清理：不选任务、不等倒计时，直接清已结束意图里的派生目录。
@@ -150,7 +150,7 @@ export default function StoragePage() {
     seeded.current = true;
     setCacheHours(String(ov.cache_hours ?? 6));
     setMinFreeMB(String(ov.min_free_mb ?? 5000));
-    setCleanupDelay(String(ov.cleanup_delay_seconds ?? 120));
+    setCleanupDelay(String(ov.cleanup_delay_seconds ?? 1800));
     setWorkerTxDays(String(ov.worker_transcript_retention_days ?? 0));
     setCleanupDelete(ov.cleanup_mode === "delete");
   }, [ov]);

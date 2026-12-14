@@ -40,7 +40,7 @@ const (
 	settingCleanupDelay        = "tasks.cleanup_delay_seconds"
 	settingRecordRetentionDays = "tasks.record_retention_days"
 	defaultCleanupMode         = "record" // 默认只记录、不删除；观察够了再切 delete
-	defaultCleanupDelaySeconds = 120
+	defaultCleanupDelaySeconds = 1800     // 默认 30 分钟，给接力 worker 留足读取上一轮脚本/日志的窗口
 	defaultRecordRetentionDays = 30
 	cleanupModeRecord          = "record"
 	cleanupModeDelete          = "delete"
