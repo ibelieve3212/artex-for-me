@@ -38,20 +38,35 @@ export function PressureBadge() {
 
   const reasons = res?.pressure?.reasons ?? [];
   const isCritical = level === "critical";
+  // 只有内存/磁盘吃紧才会真正降速；CPU 高只是本地命令并发降档，派发与 LLM 并发不受影响。
+  const hasMem = reasons.some((r) => r.includes("内存"));
   const hasDisk = reasons.some((r) => r.includes("磁盘"));
+  const resourceTight = hasMem || hasDisk;
+  const cpuOnly = !isCritical && !resourceTight;
   const href = hasDisk ? "/storage" : "/dashboard";
-  const label = isCritical ? "过载保护·暂停派发" : "高负载·已降速";
-  const detail = reasons.length > 0 ? reasons.join(" / ") : label;
+  const detail = reasons.length > 0 ? reasons.join(" / ") : level;
+  const label = isCritical
+    ? "过载保护·暂停派发"
+    : resourceTight
+      ? "资源紧张·已降速"
+      : "CPU 高负载·命令并发降档";
+  const title = isCritical
+    ? `${label}（${detail}）—— 内存/磁盘进入危险区，已暂停领取新意图，点击查看详情`
+    : resourceTight
+      ? `${label}（${detail}）—— 本地命令并发降半，意图派发不受影响，点击查看详情`
+      : `CPU 高负载（${detail}）—— 不影响意图派发与 LLM 并发，仅把本地 bash 命令并发降到 3/4，点击查看详情`;
+
+  const tone = isCritical
+    ? "bg-destructive text-destructive-foreground"
+    : resourceTight
+      ? "bg-amber-500/15 text-amber-700 ring-1 ring-amber-500/40 dark:text-amber-300"
+      : "bg-muted text-muted-foreground ring-1 ring-border";
 
   return (
     <Link
       href={href}
-      title={`${label}（${detail}）—— 点击查看详情`}
-      className={
-        isCritical
-          ? "inline-flex items-center gap-1.5 rounded-full bg-destructive px-2.5 py-1 font-medium text-destructive-foreground text-xs transition-opacity hover:opacity-90"
-          : "inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-2.5 py-1 font-medium text-amber-700 text-xs ring-1 ring-amber-500/40 transition-opacity hover:opacity-90 dark:text-amber-300"
-      }
+      title={title}
+      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium text-xs transition-opacity hover:opacity-90 ${tone}`}
     >
       {isCritical ? (
         <span className="relative flex size-1.5">
@@ -64,7 +79,7 @@ export function PressureBadge() {
         {label}
         {reasons.length > 0 ? ` · ${reasons[0]}` : ""}
       </span>
-      <span className="md:hidden">{isCritical ? "过载保护" : "高负载"}</span>
+      <span className="md:hidden">{isCritical ? "过载保护" : resourceTight ? "资源紧张" : "CPU 高"}</span>
     </Link>
   );
 }
