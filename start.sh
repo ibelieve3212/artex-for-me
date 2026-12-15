@@ -134,17 +134,17 @@ reap_orphans() {
 		esac
 		_cwd=$(readlink "$_p/cwd" 2>/dev/null || true)
 		_ppid=$(awk '{print $4}' "$_p/stat" 2>/dev/null || echo 0)
-		# 1) 工作目录位于任务工作区（/app/data/tasks/）下的任何残留进程
+		# 1) 工作目录位于任务工作区或会话工作区（/app/data/tasks/、/app/data/sessions/）的残留进程
 		case "$_cwd" in
-			"/app/data/tasks/"*)
+			"/app/data/tasks/"*|"/app/data/sessions/"*|"/tmp/tor"*)
 				kill -KILL "$_pid" 2>/dev/null || true
 				continue
 				;;
 		esac
-		# 2) 命令行指向任务目录、绕过共享 CDP 的 Playwright、Xvfb、独立 tor 守护进程
+		# 2) 命令行指向任务/会话目录、绕过共享 CDP 的 Playwright、Xvfb、独立 tor 守护进程
 		# 3) 挂死的 openssl / tail -f 孤儿（PPID=1）
 		case "$_cmd" in
-			*"/app/data/tasks/"*|*"playwright_chromiumdev_profile"*|*"playwright/driver"*|"Xvfb "*|*"/usr/bin/xvfb-run"*|"tor "*)
+			*"/app/data/tasks/"*|*"/app/data/sessions/"*|*"playwright_chromiumdev_profile"*|*"playwright/driver"*|"Xvfb "*|*"/usr/bin/xvfb-run"*|"tor "*|*"/usr/bin/tor "*)
 				kill -KILL "$_pid" 2>/dev/null || true
 				;;
 			"openssl "*|"tail -n 0 -f "*)

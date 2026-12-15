@@ -38,8 +38,12 @@
   BROWSER_GUARD_FOREIGN_AGE  reap 收掉「非共享浏览器」（profile 不是上面那个）
                           的年龄阈值，默认 30；设 0 表示本轮就收
   BROWSER_GUARD_XVFB_AGE     reap 收掉孤儿 Xvfb（PPID=1 且存活超阈值）的秒数，默认 300
-  BROWSER_GUARD_ORPHAN_AGE   reap 收掉脱离监管的任务孤儿（PPID=1 且 cwd 在 tasks/ 下）
+  BROWSER_GUARD_ORPHAN_AGE   reap 收掉脱离监管的任务孤儿（PPID=1 且 cwd 在任务/会话目录下）
                              的年龄阈值（秒），默认 1800；设 0 关闭
+  BROWSER_GUARD_ORPHAN_DIRS  孤儿判定的目录前缀（逗号分隔），默认
+                             /app/data/tasks/,/app/data/sessions/,/tmp/tor
+  BROWSER_GUARD_ORPHAN_HARD_AGE  timeout/git/dbus-daemon/upowerd 这类「命令自己会退出却卡住」
+                             的孤儿硬超龄阈值（秒），默认 3600；设 0 关闭
   BROWSER_GUARD_MEM_PRESSURE 容器 cgroup 内存占比超过此百分比时，主动按 RSS 从大到小
                              收割 PPID=1 任务孤儿，默认 85；设 0 关闭
 """
@@ -73,7 +77,17 @@ XVFB_ORPHAN_AGE = float(os.environ.get("BROWSER_GUARD_XVFB_AGE", "300"))
 TASK_ORPHAN_AGE = float(os.environ.get("BROWSER_GUARD_ORPHAN_AGE", "1800"))
 MEM_PRESSURE_PCT = float(os.environ.get("BROWSER_GUARD_MEM_PRESSURE", "85"))
 TASK_ORPHAN_MIN_AGE = 30.0
-TASK_DIR_PREFIX = os.environ.get("BROWSER_GUARD_TASKS_DIR", "/app/data/tasks/")
+# 孤儿归属目录：任务工作区、会话目录（chat 会 clone 到 sessions/conv-*/repos）、tor 数据目录。
+# 只按目录前缀判定，非这些目录下的 PPID=1 进程一律不动，避免误杀容器自身的服务。
+ORPHAN_DIR_PREFIXES = [
+    p.strip() for p in os.environ.get(
+        "BROWSER_GUARD_ORPHAN_DIRS",
+        "/app/data/tasks/,/app/data/sessions/,/tmp/tor",
+    ).split(",") if p.strip()
+]
+# timeout/git/dbus-daemon/upowerd 本应在秒级/分钟级自行退出，活过这个阈值说明父进程消失后
+# 它们卡住了（实测有 timeout 280 的 git clone 活了 9 小时），直接按硬超龄回收。
+ORPHAN_HARD_AGE = float(os.environ.get("BROWSER_GUARD_ORPHAN_HARD_AGE", "3600"))
 
 # 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
 # 「现在没空槽」，而不是「浏览器坏了」。
@@ -700,10 +714,14 @@ def reap_task_orphans(uptime, hz, dry=False):
                 cwd = os.readlink("/proc/%d/cwd" % pid)
             except OSError:
                 pass
-            is_task_proc = (cwd.startswith(TASK_DIR_PREFIX) or
-                            TASK_DIR_PREFIX in cmd or
+            is_task_proc = (any(cwd.startswith(p) or p in cmd for p in ORPHAN_DIR_PREFIXES) or
                             cmd.startswith("tor "))
-            if not is_task_proc:
+            is_hard_orphan = (cmd.startswith("timeout ") or
+                              cmd.startswith("git ") or
+                              cmd.startswith("dbus-daemon ") or
+                              cmd.startswith("upowerd") or
+                              cmd.startswith("/usr/libexec/upowerd"))
+            if not is_task_proc and not is_hard_orphan:
                 continue
             rss_kb = 0
             with open("/proc/%d/status" % pid, "rb") as f:
@@ -712,7 +730,7 @@ def reap_task_orphans(uptime, hz, dry=False):
                         rss_kb = int(line.split()[1])
                         break
             age = uptime - (int(fields[19]) / hz) if uptime else 0.0
-            orphans.append((rss_kb, age, pid, cmd[:80]))
+            orphans.append((rss_kb, age, pid, cmd[:80], is_task_proc, is_hard_orphan))
         except OSError:
             continue
 
@@ -722,10 +740,12 @@ def reap_task_orphans(uptime, hz, dry=False):
     # 按 RSS 降序排列，高内存压力时先杀最占内存的孤儿
     orphans.sort(reverse=True)
     killed = 0
-    for rss_kb, age, pid, cmd_short in orphans:
+    for rss_kb, age, pid, cmd_short, is_task_proc, is_hard_orphan in orphans:
         reason = None
-        if TASK_ORPHAN_AGE > 0 and age >= TASK_ORPHAN_AGE:
+        if is_task_proc and TASK_ORPHAN_AGE > 0 and age >= TASK_ORPHAN_AGE:
             reason = "超龄 %.0fs >= %.0fs" % (age, TASK_ORPHAN_AGE)
+        elif is_hard_orphan and ORPHAN_HARD_AGE > 0 and age >= ORPHAN_HARD_AGE:
+            reason = "硬超龄孤儿 %.0fs >= %.0fs" % (age, ORPHAN_HARD_AGE)
         elif high_mem and age >= TASK_ORPHAN_MIN_AGE:
             reason = "容器内存 %.1f%% >= %.0f%%" % (mem_pct, MEM_PRESSURE_PCT)
         if not reason:
