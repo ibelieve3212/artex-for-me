@@ -143,7 +143,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.beginTaskDelete(id) {
-		writeErr(w, http.StatusConflict, "任务正在删除")
+		writeErr(w, http.StatusConflict, "该任务正在删除中（上一次删除仍在收尾），请稍后刷新确认")
 		return
 	}
 	deleted := false

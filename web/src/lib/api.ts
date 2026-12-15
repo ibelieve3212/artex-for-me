@@ -606,7 +606,14 @@ export const api = {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
-  deleteTask: (id: string | number, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
+  // 删除任务要等 planner/worker 收尾、删文件、删库，单任务常需 1–3 分钟；
+  // 用默认 30s 超时会被浏览器 abort 记成失败，重试再撞上「任务正在删除」的 409。
+  deleteTask: (id: string | number, options: DeleteTaskOptions) =>
+    http<DeleteTaskResult>(`/tasks/${id}`, {
+      method: "DELETE",
+      body: JSON.stringify(options),
+      timeoutMs: 600_000,
+    }),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>

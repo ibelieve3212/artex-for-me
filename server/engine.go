@@ -256,6 +256,27 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 	}()
 }
 
+// taskDeleteGoroutineWait bounds how long StopTask waits for a task's long-lived
+// goroutines to exit. Workers can be blocked on a slow LLM response; an unbounded
+// wait would hold the delete barrier forever, and every later delete attempt for
+// that task would only report "任务正在删除".
+const taskDeleteGoroutineWait = 30 * time.Second
+
+// waitGroupWithin waits for wg up to d, returning false when it times out.
+func waitGroupWithin(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
 // StopTask permanently stops every long-lived goroutine and removes all Engine
 // state for a successfully deleted task. The delete barrier remains installed
 // until cleanup finishes, so no new task operation can race the teardown.
@@ -272,7 +293,11 @@ func (e *Engine) StopTask(taskID string) {
 	}
 	e.runtimeMu.Unlock()
 	if rt != nil {
-		rt.wg.Wait()
+		// 有界等待：卡在慢 LLM 响应上的 worker 不能把删除屏障永久钉住。
+		// 超时后继续收尾（任务行已删，残留协程的写回会因屏障/外键失败，不影响一致性）。
+		if !waitGroupWithin(&rt.wg, taskDeleteGoroutineWait) {
+			log.Printf("[task-delete] task %s 仍有任务协程未退出（%v），继续完成删除收尾", taskID, taskDeleteGoroutineWait)
+		}
 	}
 
 	e.execMu.Lock()
