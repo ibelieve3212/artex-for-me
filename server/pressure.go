@@ -15,9 +15,13 @@ import (
 type SystemPressureLevel int32
 
 const (
-	PressureNormal   SystemPressureLevel = 0 // CPU < 75%, Mem < 80%, Disk < 85%
-	PressureElevated SystemPressureLevel = 1 // CPU >= 75%, Mem >= 80%, or Disk >= 85% / free < 5GiB
-	PressureCritical SystemPressureLevel = 2 // CPU >= 90%, Mem >= 90%, or Disk >= 92% / free < 3GiB
+	PressureNormal   SystemPressureLevel = 0 // CPU < 85%, Mem < 80%, Disk < 85%
+	PressureElevated SystemPressureLevel = 1 // CPU >= 85%, Mem >= 80%, or Disk >= 85% / free < 5GiB
+	// PressureCritical 只由内存/磁盘触发：这两项会直接导致 cgroup OOM 或写满磁盘。
+	// CPU 高只代表机器忙（吞吐变慢），不会杀死进程 —— 若让 CPU 单独升到 critical，
+	// 4 核小机器上跑几十个 agent 时 CPU 长期 95%+ 会把意图派发永久锁死在暂停态，
+	// 实测把网关并发从 50+ 压到 ~20。
+	PressureCritical SystemPressureLevel = 2
 )
 
 const (
@@ -25,6 +29,16 @@ const (
 	diskCriticalFreeBytes = 3 << 30 // 3 GiB
 	diskRecoverFreeBytes  = 6 << 30 // 6 GiB
 	diskEmergencyCooldown = 60 * time.Second
+
+	// CPU 触发/回落线。85% 才算真饱和；70% 以下才认为恢复。
+	cpuElevatedPct = 85.0
+	cpuRecoverPct  = 70.0
+
+	// 压力状态防抖：升级要连续 N 次采样一致，降级还要额外满足最小停留时间，
+	// 否则 2s 采样会在阈值附近每轮翻转（实测 21 小时翻转 4000+ 次）。
+	pressureEscalateSamples = 2
+	pressureRecoverSamples  = 3
+	pressureRecoverDwell    = 20 * time.Second
 )
 
 func (l SystemPressureLevel) String() string {
@@ -55,6 +69,12 @@ type adaptivePressure struct {
 	reasons           []string
 	diskEmergencyHook func(critical bool)
 	lastDiskEmergency time.Time
+
+	// 防抖状态：连续 pressureEscalateSamples / pressureRecoverSamples 次采样
+	// 指向同一目标等级才真正切换，避免在阈值附近每 2 秒翻转一次。
+	pendingLevel SystemPressureLevel
+	pendingCount int
+	lastChange   time.Time
 }
 
 var sysPressure adaptivePressure
@@ -109,32 +129,66 @@ func evaluatePressure(prev SystemPressureLevel, cpuPct, memPct float64) SystemPr
 }
 
 // evaluatePressureWithDisk evaluates CPU, container/host RAM, and disk saturation
-// with hysteresis so disk-full spikes also trigger emergency cleanup and pause
-// new intent dispatch before the filesystem hits 100%.
+// with hysteresis so a full disk or a container about to hit its cgroup limit pauses
+// new intent dispatch before the kernel starts killing processes.
+//
+// CPU 单独不会升到 critical：高 CPU 只是吞吐变慢，不会 OOM 也不会毁盘，
+// 用它来暂停派发会在小机器高负载时把整个系统锁死（实测网关并发从 50+ 掉到 ~20）。
 func evaluatePressureWithDisk(prev SystemPressureLevel, cpuPct, memPct, diskPct float64, diskTotal, diskFree uint64) SystemPressureLevel {
 	diskLowCritical := diskTotal > 0 && (diskPct >= 92 || diskFree < diskCriticalFreeBytes)
 	diskLowElevated := diskTotal > 0 && (diskPct >= 85 || diskFree < diskElevatedFreeBytes)
 	diskStayCritical := diskTotal > 0 && (diskPct >= 88 || diskFree < 4<<30)
 	diskStayElevated := diskTotal > 0 && (diskPct >= 80 || diskFree < diskRecoverFreeBytes)
 
-	// Escalation thresholds
-	if cpuPct >= 90 || memPct >= 90 || diskLowCritical {
+	// Critical：内存/磁盘进入危险区（会 OOM / 会写满盘）。
+	if memPct >= 90 || diskLowCritical {
 		return PressureCritical
 	}
-	if cpuPct >= 75 || memPct >= 80 || diskLowElevated {
-		if prev == PressureCritical && (cpuPct >= 82 || memPct >= 85 || diskStayCritical) {
-			return PressureCritical
-		}
+	if prev == PressureCritical && (memPct >= 85 || diskStayCritical) {
+		return PressureCritical
+	}
+	// Elevated：CPU 真饱和、内存偏高或磁盘吃紧。
+	if cpuPct >= cpuElevatedPct || memPct >= 80 || diskLowElevated {
 		return PressureElevated
 	}
-	// Hysteresis band for recovery from Elevated/Critical → Normal
-	if prev == PressureElevated && (cpuPct >= 65 || memPct >= 72 || diskStayElevated) {
+	// Hysteresis band for recovery → Normal
+	if prev == PressureElevated && (cpuPct >= cpuRecoverPct || memPct >= 72 || diskStayElevated) {
 		return PressureElevated
 	}
-	if prev == PressureCritical && (cpuPct >= 65 || memPct >= 72 || diskStayElevated) {
+	if prev == PressureCritical && (cpuPct >= cpuRecoverPct || memPct >= 72 || diskStayElevated) {
 		return PressureElevated
 	}
 	return PressureNormal
+}
+
+// resolveLevel applies sample debounce + minimum dwell on top of the raw evaluation
+// so 2s sampling noise near a threshold does not flap the scheduler.
+func (p *adaptivePressure) resolveLevel(raw SystemPressureLevel) SystemPressureLevel {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	cur := SystemPressureLevel(p.level.Load())
+	if raw == cur {
+		p.pendingLevel, p.pendingCount = cur, 0
+		return cur
+	}
+	if raw == p.pendingLevel {
+		p.pendingCount++
+	} else {
+		p.pendingLevel, p.pendingCount = raw, 1
+	}
+	need := pressureEscalateSamples
+	if raw < cur {
+		need = pressureRecoverSamples
+		if time.Since(p.lastChange) < pressureRecoverDwell {
+			return cur // 刚升级过，先稳定一会儿再降级
+		}
+	}
+	if p.pendingCount < need {
+		return cur
+	}
+	p.pendingLevel, p.pendingCount = cur, 0
+	p.lastChange = time.Now()
+	return raw
 }
 
 // pressureReasons formats concise human-readable causes for non-normal pressure.
@@ -143,7 +197,7 @@ func pressureReasons(snap SystemResources, level SystemPressureLevel) []string {
 		return nil
 	}
 	var reasons []string
-	if snap.CPU.Percent >= 75 {
+	if snap.CPU.Percent >= cpuRecoverPct {
 		reasons = append(reasons, fmt.Sprintf("CPU %.0f%%", snap.CPU.Percent))
 	}
 	if snap.Memory.Percent >= 80 {
@@ -158,11 +212,15 @@ func pressureReasons(snap SystemResources, level SystemPressureLevel) []string {
 // Update ingests a fresh resource snapshot and updates registered command lanes.
 func (p *adaptivePressure) Update(snap SystemResources) {
 	prev := p.Level()
-	next := evaluatePressureWithDisk(prev, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, snap.Disk.Total, snap.Disk.Free)
+	raw := evaluatePressureWithDisk(prev, snap.CPU.Percent, snap.Memory.Percent, snap.Disk.Percent, snap.Disk.Total, snap.Disk.Free)
+	next := p.resolveLevel(raw)
 	p.level.Store(int32(next))
 
+	memTight := snap.Memory.Percent >= 80
 	diskCritical := snap.Disk.Total > 0 && (snap.Disk.Percent >= 92 || snap.Disk.Free < diskCriticalFreeBytes)
 	diskTight := diskCritical || (snap.Disk.Total > 0 && (snap.Disk.Percent >= 85 || snap.Disk.Free < diskElevatedFreeBytes))
+	// CPU 单独驱动的 elevated 只用轻度限流（保留 3/4 本地命令额度）；内存/磁盘吃紧才砍半。
+	cpuOnly := !memTight && !diskTight
 	reasons := pressureReasons(snap, next)
 
 	p.mu.Lock()
@@ -198,6 +256,9 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 			lane.SetPressureCap(0)
 		case PressureElevated:
 			capN := baseMax / 2
+			if cpuOnly {
+				capN = baseMax * 3 / 4
+			}
 			if capN < 2 {
 				capN = 2
 			}
@@ -212,28 +273,19 @@ func (p *adaptivePressure) Update(snap SystemResources) {
 	}
 }
 
-// dispatchLimitForPressure scales a dispatcher's per-batch claim ceiling and
-// active worker target based on current host/container pressure, ensuring smooth
-// queueing instead of memory/CPU runaway — both for single large pools (1000+
-// workers) and many concurrent small-pool tasks (e.g. 40 tasks × 3 workers).
+// dispatchLimitForPressure scales a dispatcher's per-batch claim ceiling based on
+// current host/container pressure.
+//
+// 只有 critical（内存/磁盘危险）才暂停派发。elevated 只放缓单批领取节奏 ——
+// 之前在 elevated 下把单任务在跑意图数压到 max(totalWorkers/2,1)，对 workers=3
+// 的小池等于每任务只留 1 条在跑，把几十个任务的网关并发从 50+ 压到 ~20。
 func dispatchLimitForPressure(want, activeWorkers, totalWorkers int, level SystemPressureLevel) (claimLimit int, pause bool) {
 	switch level {
 	case PressureCritical:
-		// Under critical pressure (>=90% CPU or container RAM), stop launching
-		// brand-new intents across all tasks so running workers can drain and
-		// free memory/CPU instead of piling on into cgroup OOM.
+		// 容器内存 / 磁盘进入危险区：停止领取新意图，让在跑的 worker 平滑收尾，
+		// 避免继续堆积 context 把 cgroup 顶进 OOM 或把盘写满。
 		return 0, true
 	case PressureElevated:
-		// Under elevated pressure (>=75% CPU or >=80% RAM), cap active workers
-		// per task to half of pool capacity (min 1) and pace batch claims.
-		target := max(totalWorkers/2, 1)
-		if activeWorkers >= target {
-			return 0, true
-		}
-		remain := target - activeWorkers
-		if want > remain {
-			want = remain
-		}
 		if want > 32 {
 			want = 32
 		}

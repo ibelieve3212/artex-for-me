@@ -17,19 +17,29 @@ func TestEvaluatePressureHysteresis(t *testing.T) {
 	if got := evaluatePressure(PressureNormal, 40, 50); got != PressureNormal {
 		t.Fatalf("expected Normal, got %v", got)
 	}
-	// Escalate to Elevated at CPU 78%.
-	if got := evaluatePressure(PressureNormal, 78, 50); got != PressureElevated {
+	// Escalate to Elevated at CPU 88% (CPU trigger line is 85%).
+	if got := evaluatePressure(PressureNormal, 88, 50); got != PressureElevated {
 		t.Fatalf("expected Elevated, got %v", got)
+	}
+	// CPU alone must NEVER reach Critical: on a 4-core box running dozens of agents the
+	// host CPU sits at 95%+ permanently, and Critical pauses all intent dispatch.
+	for _, cpu := range []float64{90, 95, 99.5} {
+		if got := evaluatePressure(PressureNormal, cpu, 50); got != PressureElevated {
+			t.Fatalf("CPU-only %.1f%% must be Elevated (never Critical), got %v", cpu, got)
+		}
+		if got := evaluatePressure(PressureCritical, cpu, 50); got != PressureElevated {
+			t.Fatalf("CPU-only %.1f%% must de-escalate Critical->Elevated, got %v", cpu, got)
+		}
 	}
 	// Hysteresis: CPU drops to 70% stays Elevated (doesn't flap).
 	if got := evaluatePressure(PressureElevated, 70, 50); got != PressureElevated {
 		t.Fatalf("expected hysteresis Elevated at 70%%, got %v", got)
 	}
-	// Drops below 65% recovers to Normal.
+	// Drops below 70% recovers to Normal.
 	if got := evaluatePressure(PressureElevated, 60, 50); got != PressureNormal {
 		t.Fatalf("expected Normal recovery at 60%%, got %v", got)
 	}
-	// Escalate to Critical at Mem 92%.
+	// Escalate to Critical at Mem 92% (memory CAN kill the container).
 	if got := evaluatePressure(PressureElevated, 50, 92); got != PressureCritical {
 		t.Fatalf("expected Critical at Mem 92%%, got %v", got)
 	}
@@ -60,18 +70,32 @@ func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {
 	lane := guard.NewPolicy(32, 0, false)
 	p.RegisterLane(lane)
 
-	var snap SystemResources
-	snap.CPU.Percent = 82
-	snap.Memory.Percent = 60
-	p.Update(snap)
-	if got := lane.Stats().EffectiveMax; got != 16 {
-		t.Fatalf("Elevated pressure should halve lane cap (32->16), got %d", got)
+	apply := func(snap SystemResources, times int) {
+		for i := 0; i < times; i++ {
+			p.Update(snap)
+		}
 	}
 
-	snap.CPU.Percent = 94
-	p.Update(snap)
+	var snap SystemResources
+	snap.CPU.Percent = 88
+	snap.Memory.Percent = 60
+
+	// 防抖：单次采样不升级，连续 2 次采样一致才升级。
+	apply(snap, 1)
+	if got := lane.Stats().EffectiveMax; got != 32 {
+		t.Fatalf("single sample must not escalate yet, effectiveMax=%d", got)
+	}
+	apply(snap, 1)
+	// CPU-only elevated 只轻度限流（32 -> 24），不是砍半。
+	if got := lane.Stats().EffectiveMax; got != 24 {
+		t.Fatalf("CPU-only Elevated should trim lane to 3/4 (24), got %d", got)
+	}
+
+	// 内存 92% 才进 Critical：本地命令额度砍到 1/4（32 -> 8）。
+	snap.Memory.Percent = 92
+	apply(snap, 2)
 	if got := lane.Stats().EffectiveMax; got != 8 {
-		t.Fatalf("Critical pressure should quarter lane cap (32->8), got %d", got)
+		t.Fatalf("Critical (memory) should quarter lane cap (32->8), got %d", got)
 	}
 
 	// Critical dispatch pacing: pause brand-new claims for both large (1000) and small (3) pools.
@@ -84,25 +108,35 @@ func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {
 	if limit, paused := dispatchLimitForPressure(3, 0, 3, PressureCritical); !paused || limit != 0 {
 		t.Fatalf("expected critical dispatch pause even when active=0/3, got limit=%d paused=%v", limit, paused)
 	}
-	// Elevated: cap active workers to half of pool (min 1) and pace batch <= 32.
-	if limit, paused := dispatchLimitForPressure(256, 200, 1000, PressureElevated); paused || limit != 32 {
-		t.Fatalf("expected elevated batch cap 32 for 200/1000, got limit=%d paused=%v", limit, paused)
+	// Elevated 只放缓单批节奏，绝不暂停：否则 workers=3 的小池每任务只剩 1 条在跑，
+	// 几十个任务的网关并发会被压到个位数（线上实测 50+ -> ~20 的元凶）。
+	for _, c := range []struct{ want, active, total int }{
+		{256, 200, 1000},
+		{256, 500, 1000},
+		{2, 1, 3},
+		{3, 0, 3},
+	} {
+		limit, paused := dispatchLimitForPressure(c.want, c.active, c.total, PressureElevated)
+		if paused || limit <= 0 {
+			t.Fatalf("elevated must never pause dispatch (want=%d active=%d total=%d): limit=%d paused=%v",
+				c.want, c.active, c.total, limit, paused)
+		}
 	}
-	if limit, paused := dispatchLimitForPressure(256, 500, 1000, PressureElevated); !paused || limit != 0 {
-		t.Fatalf("expected elevated pause once active reaches half pool (500/1000), got limit=%d paused=%v", limit, paused)
-	}
-	// Small pool (workers=3) under Elevated: target=1, pause when active>=1, allow 1 when active=0.
-	if limit, paused := dispatchLimitForPressure(2, 1, 3, PressureElevated); !paused || limit != 0 {
-		t.Fatalf("expected elevated pause for small pool active=1/3, got limit=%d paused=%v", limit, paused)
-	}
-	if limit, paused := dispatchLimitForPressure(3, 0, 3, PressureElevated); paused || limit != 1 {
-		t.Fatalf("expected elevated allow 1 for small pool active=0/3, got limit=%d paused=%v", limit, paused)
+	if limit, _ := dispatchLimitForPressure(256, 200, 1000, PressureElevated); limit != 32 {
+		t.Fatalf("elevated batch cap should be 32, got %d", limit)
 	}
 
-	// Recover to Normal -> full lane capacity restored.
+	// 恢复：需要 3 次一致采样，且越过最小停留时间。
 	snap.CPU.Percent = 30
 	snap.Memory.Percent = 40
-	p.Update(snap)
+	p.mu.Lock()
+	p.lastChange = time.Now().Add(-time.Minute)
+	p.mu.Unlock()
+	apply(snap, 2)
+	if got := lane.Stats().EffectiveMax; got != 8 {
+		t.Fatalf("recovery needs 3 stable samples; after 2 lane should still be 8, got %d", got)
+	}
+	apply(snap, 1)
 	if got := lane.Stats().EffectiveMax; got != 32 {
 		t.Fatalf("Normal recovery should restore lane cap to 32, got %d", got)
 	}
@@ -123,7 +157,7 @@ func TestAdaptivePressureThrottlesLaneAndDispatch(t *testing.T) {
 	snap.Disk.Total = 60 << 30
 	snap.Disk.Free = 2 << 30
 	snap.Disk.Percent = 96
-	p.Update(snap)
+	apply(snap, 2)
 	if lvl, reasons := p.Snapshot(); lvl != "critical" || len(reasons) == 0 {
 		t.Fatalf("expected critical snapshot with disk reason, got lvl=%q reasons=%v", lvl, reasons)
 	}
