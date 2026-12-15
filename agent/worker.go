@@ -277,6 +277,12 @@ func artifactSpec(dir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本任务工作目录 " + dir + "**（相对路径即写在这里，也可用该绝对路径）——**不要写 /tmp、不要用其它绝对路径**。批量 `git clone` 仓库或下载压缩包/发布包扫描时，优先用浅克隆（`--depth=1`）并**逐个处理完立刻 `rm -rf` 删除原仓库/原包**（仅保留提取出的轻量文本结果），禁止在磁盘上囤积大量仓库或安装包。长耗时命令优先直接前台运行或使用工具自带 `run_in_background`，尽量避免 `nohup ... &` 脱离监管。"
 }
 
+// browserUsagePolicy 是代码固定的浏览器使用纪律：HTTP 能拿到的内容不要开浏览器。
+// 共享 Chromium 常驻 400–800MB，每个页面又是一个独立 renderer（50–100MB），
+// 而 curl/curl_cffi 只要几十 MB；worker 并发几十个时这条直接决定内存水位。
+// 与提示词正文无关、不可被 DB 覆盖。
+const browserUsagePolicy = "\n\n**HTTP 优先 · 浏览器慎用**：能用 curl / httpx / curl_cffi（镜像已预装，可模仿 Chrome TLS 指纹）直接拿到的内容，**不要开浏览器**；只有必须执行 JS、渲染 SPA、或处理 Cloudflare Turnstile/验证码时，才连共享浏览器（CDP http://127.0.0.1:9222，或 playwright-cli 的 cdpEndpoint）。**禁止自己 launch 新浏览器**（会再多一份 200–700MB 的进程树）；用完立即 close 页面或 context——每个页面约占 50–100MB，共享浏览器总预算只有几百 MB。"
+
 // workerArtifactSpec is the worker's 段 [C]: its per-intent run dir is pre-created
 // by the engine (ensureRunDir), so it just writes relative paths there — no manual
 // mkdir, no cross-worker name collisions.
@@ -378,7 +384,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string, intranet bool) stri
 	// 落马优先 + 会话登记铁律排在 meta 铁律之前：它们约束的是「这轮怎么算完成」，
 	// 属于交付形状，比自检提醒更靠前。
 	return body + workerTrafficBlock(caCert != "") + workerShellOpportunityRule + workerSessionLedgerRule +
-		chainskel.WorkerMetaRules + workerArtifactSpec(runDir) + armorBlock("worker") + tail
+		browserUsagePolicy + chainskel.WorkerMetaRules + workerArtifactSpec(runDir) + armorBlock("worker") + tail
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:

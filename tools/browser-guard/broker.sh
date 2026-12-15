@@ -64,12 +64,17 @@ delay=2
 # renderer/GPU 抢 CPU。reap 会按 profile 认出它们并收掉（见 browser-guard
 # 的规则 0）。以前 reap 只在测试脚本里跑过，线上等于没装。
 GC_INTERVAL=${BROWSER_GUARD_GC_INTERVAL:-30}
+# 空闲关停标记：browser-guard idle 在「连续 N 分钟无页面」时写 idle-until 并停掉浏览器，
+# 这里读到就等标记到期再重拉，避免刚停就起、白折腾。
+GUARD_DIR=${BROWSER_GUARD_DIR:-/run/browser-guard}
+IDLE_FILE=$GUARD_DIR/idle-until
 (
 	while :; do
 		sleep "$GC_INTERVAL"
 		[ "$stopping" -eq 1 ] && break
 		"$GUARD" gc >/dev/null 2>&1 || true
 		"$GUARD" reap >/dev/null 2>&1 || true
+		"$GUARD" idle >/dev/null 2>&1 || true
 	done
 ) &
 gcpid=$!
@@ -78,6 +83,15 @@ trap 'cleanup; kill -TERM "$gcpid" 2>/dev/null' INT TERM
 
 while :; do
 	[ "$stopping" -eq 1 ] && break
+	if [ -r "$IDLE_FILE" ]; then
+		_until=$(cat "$IDLE_FILE" 2>/dev/null || echo 0)
+		case "$_until" in ''|*[!0-9]*) _until=0 ;; esac
+		if [ "$_until" -gt "$(date +%s)" ]; then
+			sleep 5
+			continue
+		fi
+		rm -f "$IDLE_FILE" 2>/dev/null || true
+	fi
 	echo "[broker] 启动共享浏览器: $BIN (port=$PORT)"
 	"$GUARD" serve "$BIN" &
 	child=$!

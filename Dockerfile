@@ -31,7 +31,7 @@ RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@late
     && playwright-cli --help \
     && playwright install-deps chromium \
     && PW_VER=$(node -e "console.log(require('$(npm root -g)/playwright/package.json').version)" 2>/dev/null || true) \
-    && { [ -n "$PW_VER" ] && pip install --no-cache-dir "playwright==${PW_VER}" requests httpx || pip install --no-cache-dir playwright requests httpx; } \
+    && { [ -n "$PW_VER" ] && pip install --no-cache-dir "playwright==${PW_VER}" requests httpx curl_cffi || pip install --no-cache-dir playwright requests httpx curl_cffi; } \
     && rm -rf /var/lib/apt/lists/*
 # 运行期禁止 worker 隐式重下浏览器：start.sh 启动时确保持久化目录有且仅有一份匹配版本。
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1

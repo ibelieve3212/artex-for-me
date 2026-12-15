@@ -356,7 +356,7 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	//   chainskel.PlannerMetaRules —— L2 meta 铁律（13 条反问纪律）
 	//   plannerHoneypotRules       —— 蜜罐处置纪律
 	// 不含每轮变量，跨轮缓存命中率不受影响。
-	return body + artifactSpec(workDir) + chainskel.PlannerMetaRules + plannerHoneypotRules
+	return body + artifactSpec(workDir) + browserUsagePolicy + chainskel.PlannerMetaRules + plannerHoneypotRules
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

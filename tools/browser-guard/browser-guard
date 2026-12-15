@@ -23,6 +23,7 @@
   browser-guard gc [--ttl 900] [--max-pages 8]  # 回收泄漏的 page（看护循环定时跑）
   browser-guard run /path/to/chrome --headless ...   # 抢槽后 exec，抢不到就等/拒
   browser-guard status                               # 看每个槽是忙还是空
+  browser-guard idle                                 # 空闲检查：长时间无页面则停掉共享浏览器（看护循环定时调）
   browser-guard reap [--dry-run]                     # 收掉非共享浏览器、孤儿 renderer 与超预算的浏览器组
 
 环境变量：
@@ -46,6 +47,8 @@
                              的孤儿硬超龄阈值（秒），默认 3600；设 0 关闭
   BROWSER_GUARD_MEM_PRESSURE 容器 cgroup 内存占比超过此百分比时，主动按 RSS 从大到小
                              收割 PPID=1 任务孤儿，默认 85；设 0 关闭
+  BROWSER_GUARD_IDLE_MINUTES 连续多少分钟没有任何页面就停掉共享浏览器，默认 45；设 0 关闭
+  BROWSER_GUARD_IDLE_SLEEP   停掉后至少暂停多少秒再允许重拉（最坏恢复延迟），默认 30
 """
 
 import errno
@@ -88,6 +91,12 @@ ORPHAN_DIR_PREFIXES = [
 # timeout/git/dbus-daemon/upowerd 本应在秒级/分钟级自行退出，活过这个阈值说明父进程消失后
 # 它们卡住了（实测有 timeout 280 的 git clone 活了 9 小时），直接按硬超龄回收。
 ORPHAN_HARD_AGE = float(os.environ.get("BROWSER_GUARD_ORPHAN_HARD_AGE", "3600"))
+
+# 空闲关停：连续这么多分钟没有任何页面时，把共享浏览器整个停掉（chrome 常驻约
+# 400–800MB）。broker.sh 会按 idle-until 暂停 IDLE_SLEEP 秒再拉起，所以最坏恢复
+# 延迟就是 IDLE_SLEEP。设 IDLE_MINUTES=0 关闭该机制。
+IDLE_MINUTES = float(os.environ.get("BROWSER_GUARD_IDLE_MINUTES", "45"))
+IDLE_SLEEP = float(os.environ.get("BROWSER_GUARD_IDLE_SLEEP", "30"))
 
 # 退出码 75 = EX_TEMPFAIL。调用方（agent/技能）看到它应当理解为
 # 「现在没空槽」，而不是「浏览器坏了」。
@@ -296,7 +305,12 @@ def cmd_serve(argv):
         "--disable-dev-shm-usage",
         # 渲染进程限 1：一个页面炸掉不至于把整机内存拖垮
         "--renderer-process-limit=1",
-        "--js-flags=--max-old-space-size=512",
+        # 共享浏览器同时服务几十个 worker，单个 page 的 V8 堆不需要更大；512MB 在
+        # 2GB 容器里是纯浪费，256MB 对页面/挑战足够。
+        "--js-flags=--max-old-space-size=256",
+        "--disable-software-rasterizer",
+        "--mute-audio",
+        "--disable-extensions",
         "--no-sandbox",
         "about:blank",
     ] + argv[1:]
@@ -461,6 +475,78 @@ def broker_pgid(port):
     return None
 
 
+def cmd_idle(_argv):
+    """空闲关停：连续 IDLE_MINUTES 分钟没有任何页面时停掉共享浏览器。
+
+    chrome 常驻 400–800MB，纯 HTTP 阶段完全用不到它。停掉后写 idle-until，
+    broker.sh 读到就暂停 IDLE_SLEEP 秒再重拉，所以最坏恢复延迟就是这个值。
+    """
+    if IDLE_MINUTES <= 0:
+        return 0
+    port = int(os.environ.get("BROWSER_GUARD_PORT", "9222"))
+    ensure_dir()
+    state_path = os.path.join(SLOT_DIR, "idle-state.json")
+    idle_file = os.path.join(SLOT_DIR, "idle-until")
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+
+    if not cdp_alive(port):
+        # 浏览器没在跑：清掉空闲计时，避免下次启动立刻被判定为空闲。
+        try:
+            os.remove(state_path)
+        except OSError:
+            pass
+        return 0
+
+    try:
+        ws, pages = _all_page_targets(port)
+    except Exception:
+        return 0
+    try:
+        ws.close()
+    except Exception:
+        pass
+
+    real = [t for t in pages if (t.get("url") or "").strip() not in ("", "about:blank")]
+    now = time.time()
+    if real:
+        try:
+            os.remove(state_path)
+        except OSError:
+            pass
+        return 0
+
+    empty_since = state.get("empty_since")
+    if not empty_since:
+        try:
+            with open(state_path, "w") as f:
+                json.dump({"empty_since": now}, f)
+        except OSError:
+            pass
+        return 0
+    try:
+        idle_for = now - float(empty_since)
+    except (TypeError, ValueError):
+        idle_for = 0
+    if idle_for < IDLE_MINUTES * 60:
+        return 0
+
+    try:
+        with open(idle_file, "w") as f:
+            f.write(str(int(now + IDLE_SLEEP)))
+    except OSError:
+        pass
+    try:
+        os.remove(state_path)
+    except OSError:
+        pass
+    log("空闲 %.0f 分钟无页面，停掉共享浏览器（%d 秒后可再拉起）" % (idle_for / 60.0, int(IDLE_SLEEP)))
+    return cmd_stop([])
+
+
 def cmd_gc(argv):
     """回收泄漏的 page / target。
 
@@ -478,7 +564,7 @@ def cmd_gc(argv):
       3. 浏览器进程树 RSS 超预算时继续关最老的，直到回到预算内
     """
     port = int(os.environ.get("BROWSER_GUARD_PORT", "9222"))
-    ttl = int(os.environ.get("BROWSER_GUARD_PAGE_TTL", "900"))
+    ttl = int(os.environ.get("BROWSER_GUARD_PAGE_TTL", "600"))
     max_pages = int(os.environ.get("BROWSER_GUARD_MAX_PAGES", "8"))
     dry = "--dry-run" in argv
     for i, a in enumerate(argv):
@@ -862,6 +948,8 @@ def main():
         return cmd_stop(rest)
     if sub == "gc":
         return cmd_gc(rest)
+    if sub == "idle":
+        return cmd_idle(rest)
     print("未知子命令: %s" % sub)
     return 2
 
