@@ -305,9 +305,9 @@ def cmd_serve(argv):
         "--disable-dev-shm-usage",
         # 渲染进程限 1：一个页面炸掉不至于把整机内存拖垮
         "--renderer-process-limit=1",
-        # 共享浏览器同时服务几十个 worker，单个 page 的 V8 堆不需要更大；512MB 在
-        # 2GB 容器里是纯浪费，256MB 对页面/挑战足够。
-        "--js-flags=--max-old-space-size=256",
+        # 共享浏览器同时服务几十个 worker，单个 renderer 的 V8 堆设 384MB：
+        # 256MB 在重页面实测会触发 V8 javascript OOM，512MB 在 2GB 容器里偏松，384MB 折中最稳。
+        "--js-flags=--max-old-space-size=%d" % int(os.environ.get("BROWSER_GUARD_JS_HEAP_MB", "384")),
         "--disable-software-rasterizer",
         "--mute-audio",
         "--disable-extensions",

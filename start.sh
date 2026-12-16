@@ -18,6 +18,9 @@
 # 由 artex 自己在启动时完成，脚本保持傻瓜化。
 set -u
 
+# 禁止进程崩溃（如 Chromium V8 OOM）在 /app/core 吐出几百 MB~GB 的 core dump 撑爆容器可写层。
+ulimit -c 0 2>/dev/null || true
+
 cd "$(dirname "$0")" || exit 1
 
 BIN=./artex
@@ -59,6 +62,14 @@ if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]; then
 			PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 node "${_pw_root}/playwright/cli.js" install chromium || true
 		fi
 		if [ -n "$_pw_bin" ] && [ -x "$_pw_bin" ]; then
+			# 把持久化目录里的 Chromium 暴露到 PATH（/usr/local/bin），
+			# 让 worker 执行 which chromium/google-chrome 时直接命中，
+			# 避免它以为没装浏览器而跑 apt install chromium 撑爆容器可写层。
+			if [ -d /usr/local/bin ] && [ -w /usr/local/bin ]; then
+				for _alias in chromium chromium-browser google-chrome chrome; do
+					ln -sf "$_pw_bin" "/usr/local/bin/$_alias" 2>/dev/null || true
+				done
+			fi
 			# 提取当前修订目录名（如 chromium-1259），清理同目录下过期的旧 chromium-* / chromium_headless_shell-*
 			_keep_rev=$(printf '%s' "$_pw_bin" | sed -n 's|.*/\(chromium-[0-9][0-9]*\)/.*|\1|p')
 			_keep_shell=""

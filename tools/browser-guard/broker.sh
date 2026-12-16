@@ -92,6 +92,10 @@ while :; do
 		fi
 		rm -f "$IDLE_FILE" 2>/dev/null || true
 	fi
+	# 重启前清理共享 profile 的 HTTP/JS 缓存（Cache / Code Cache / GPUCache），
+	# 保留 Cookie 与本地状态，避免 /run/browser-guard/profile 在容器可写层滚到几百 MB。
+	_prof=${BROWSER_GUARD_PROFILE:-$GUARD_DIR/profile}
+	rm -rf "$_prof/Default/Cache" "$_prof/Default/Code Cache" "$_prof/Default/GPUCache" "$_prof/ShaderCache" "$_prof/GrShaderCache" "$_prof/GraphiteDawnCache" 2>/dev/null || true
 	echo "[broker] 启动共享浏览器: $BIN (port=$PORT)"
 	"$GUARD" serve "$BIN" &
 	child=$!
