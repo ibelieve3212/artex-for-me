@@ -109,6 +109,70 @@ func TestWriteIntentRecordRoundTrip(t *testing.T) {
 	}
 }
 
+// TestRemovePathKeepingData：delete 模式收敛时，下载的表格 / JSON 等目标数据
+// 保留在原路径下（别的 worker 还能读原文），缓存目录与源码副本整棵照删。
+func TestRemovePathKeepingData(t *testing.T) {
+	dir := t.TempDir()
+	mkFiles(t, dir, 0,
+		"users.csv",
+		"downloads/export.json",
+		"downloads/old.zip",
+		"work/report.csv",
+		"work/poc.py",
+		"repos/app/package.json",
+		"node_modules/pkg/package.json",
+		"cloned-repo/.git/config",
+		"cloned-repo/data.json",
+	)
+	freed, kept, err := removePathKeepingData(dir)
+	if err != nil {
+		t.Fatalf("removePathKeepingData: %v", err)
+	}
+	if kept != 3 {
+		t.Errorf("应保留 3 个数据文件，实际 %d", kept)
+	}
+	if freed <= 0 {
+		t.Error("应报告释放字节数")
+	}
+	for _, p := range []string{"users.csv", "downloads/export.json", "work/report.csv"} {
+		if !exists(filepath.Join(dir, p)) {
+			t.Errorf("目标数据被误删: %s", p)
+		}
+	}
+	for _, p := range []string{"downloads/old.zip", "work/poc.py", "repos", "node_modules", "cloned-repo"} {
+		if exists(filepath.Join(dir, p)) {
+			t.Errorf("应被删掉的内容还在: %s", p)
+		}
+	}
+}
+
+// TestBuildIntentRecordListsDerivedDataFiles：派生目录里的数据文件要进文件清单，
+// 记录里才有路径让其他 worker 找到原文。
+func TestBuildIntentRecordListsDerivedDataFiles(t *testing.T) {
+	dataDir := t.TempDir()
+	intent := filepath.Join(dataDir, "tasks", "7", "i70")
+	mkFiles(t, intent, 48*time.Hour, "downloads/users.csv", "downloads/tool.zip")
+
+	m := &Manager{dir: dataDir}
+	doc, err := m.buildIntentRecord(convergeCandidate{taskID: 7, intentID: 70, state: "done", completed: time.Now()})
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if doc.Workspace != intent {
+		t.Errorf("workspace 字段不对: %q", doc.Workspace)
+	}
+	byPath := map[string]recordFile{}
+	for _, f := range doc.Files {
+		byPath[f.Path] = f
+	}
+	if f, ok := byPath["downloads/users.csv"]; !ok || f.Content == "" {
+		t.Errorf("派生目录里的数据文件应登记且带内容: %+v", f)
+	}
+	if _, ok := byPath["downloads/tool.zip"]; ok {
+		t.Error("压缩包不是目标数据，不该逐条登记")
+	}
+}
+
 // TestWorkspaceHeldOpen：有进程 cwd 落在目录里时必须判真。
 func TestWorkspaceHeldOpen(t *testing.T) {
 	if runtime.GOOS != "linux" {

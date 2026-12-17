@@ -692,6 +692,30 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 					return nil
 				}
 				if dirIdleSince(p, cutoff) {
+					cat, _ := classifyWorkspaceDir(d.Name(), false)
+					if cat == reclaimScratch && dirContainsDataFiles(p) {
+						// 目录里有下载的表格/JSON等目标数据：不能整片删，
+						// 只回收数据文件之外的缓存内容，数据留在原路径。
+						items := scanScratchPreservingData(p, cat, cutoff)
+						var sz int64
+						for _, it := range items {
+							sz += it.Bytes
+						}
+						if !body.DryRun {
+							applyWorkspaceReclaim(items)
+						}
+						if len(items) > 0 {
+							report.Dirs++
+							report.Freed += sz
+							for _, it := range items {
+								if len(report.Paths) >= storageReclaimPathLimit {
+									break
+								}
+								report.Paths = append(report.Paths, it.Path)
+							}
+						}
+						return filepath.SkipDir
+					}
 					sz := pathSize(p)
 					if !body.DryRun {
 						if err := os.RemoveAll(p); err != nil {
@@ -728,6 +752,27 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 										continue
 									}
 								}
+								if dirContainsDataFiles(cp) && !isRebuildableDirName(child.Name()) && !isSourceCopyDir(cp) {
+									items := scanScratchPreservingData(cp, reclaimScratch, cutoff)
+									var sz int64
+									for _, it := range items {
+										sz += it.Bytes
+									}
+									if !body.DryRun {
+										applyWorkspaceReclaim(items)
+									}
+									if len(items) > 0 {
+										report.Dirs++
+										report.Freed += sz
+										for _, it := range items {
+											if len(report.Paths) >= storageReclaimPathLimit {
+												break
+											}
+											report.Paths = append(report.Paths, it.Path)
+										}
+									}
+									continue
+								}
 								if !body.DryRun {
 									if err := os.RemoveAll(cp); err != nil {
 										log.Printf("[storage] 快速清理 %s 失败: %v", cp, err)
@@ -740,6 +785,9 @@ func (s *Server) storageQuickClean(w http.ResponseWriter, r *http.Request) {
 									report.Paths = append(report.Paths, cp)
 								}
 							} else {
+								if isWorkspaceDataFile(child.Name()) {
+									continue // 目标数据：不删
+								}
 								cInfo, ierr := child.Info()
 								if ierr != nil || !cInfo.Mode().IsRegular() {
 									continue

@@ -1067,7 +1067,7 @@ func IntentRecallTool(search func(context.Context, string, int) ([]db.IntentReco
 			return jsonResult(map[string]any{
 				"count": len(out),
 				"hits":  out,
-				"hint":  "record_path 是工作区删除前的 JSON 清单（含可复用脚本全文）；需要细节就按路径打开。",
+				"hint":  "record_path 是工作区收敛时的 JSON 清单（含可复用脚本全文）；目标数据文件（表格 / JSON 等）不会被清理，按 workspace + files[].path 可直接读原文；需要细节就按路径打开。",
 			})
 		})
 }

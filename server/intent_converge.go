@@ -178,13 +178,16 @@ type intentRecordDoc struct {
 	Summary       string          `json:"summary"`
 	CompletedAt   time.Time       `json:"completed_at"`
 	GeneratedAt   time.Time       `json:"generated_at"`
-	Facts         []recordFact    `json:"facts,omitempty"`
-	Findings      []recordFinding `json:"findings,omitempty"`
-	Files         []recordFile    `json:"files,omitempty"`
-	Derived       []recordDerived `json:"derived,omitempty"`
-	Totals        recordTotals    `json:"totals"`
-	Degraded      bool            `json:"degraded"`
-	Note          string          `json:"note,omitempty"`
+	// Workspace 是意图工作区的绝对路径。工作区被收敛删除后，目标数据文件
+	// （表格 / JSON 等）仍保留在这里，按 files[].path 拼上它就是原文路径。
+	Workspace string          `json:"workspace,omitempty"`
+	Facts     []recordFact    `json:"facts,omitempty"`
+	Findings  []recordFinding `json:"findings,omitempty"`
+	Files     []recordFile    `json:"files,omitempty"`
+	Derived   []recordDerived `json:"derived,omitempty"`
+	Totals    recordTotals    `json:"totals"`
+	Degraded  bool            `json:"degraded"`
+	Note      string          `json:"note,omitempty"`
 }
 
 const recordSchemaVersion = 1
@@ -258,6 +261,7 @@ func (m *Manager) buildIntentRecord(cand convergeCandidate) (intentRecordDoc, er
 		doc.Note = "工作区不存在，只保留了结论部分"
 		return doc, nil
 	}
+	doc.Workspace = dir
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -268,12 +272,15 @@ func (m *Manager) buildIntentRecord(cand convergeCandidate) (intentRecordDoc, er
 		rel := entry.Name()
 		if entry.IsDir() {
 			if cat := derivedCategory(entry.Name()); cat != "" {
-				// 派生目录：只记聚合。它马上会被删掉，逐文件登记毫无意义。
+				// 派生目录：缓存/源码副本只记聚合。但里面可能混着要保留的目标数据
+				// （下载的表格 / JSON 等）：它们不删，逐条登记进文件清单，
+				// 别的 worker 才能按记录里的路径找到原文。
 				size := pathSize(abs)
 				doc.Derived = append(doc.Derived, recordDerived{
 					Path: rel, Category: cat, Size: size, Files: countFiles(abs),
 				})
 				doc.Totals.Derived += size
+				collectDataFiles(dir, abs, &doc)
 				continue
 			}
 			collectRecordFiles(dir, abs, &doc)
@@ -374,6 +381,101 @@ func collectRecordFiles(base, root string, doc *intentRecordDoc) {
 	})
 }
 
+// collectDataFiles 递归登记派生目录里要保留的目标数据文件（表格 / JSON 等）。
+// 这些文件不会随工作区删除，记录里登记后别的 worker 才能按路径找到原文。
+func collectDataFiles(base, root string, doc *intentRecordDoc) {
+	if len(doc.Files) >= recordDetailLimit {
+		return
+	}
+	budget := recordContentBudget
+	for _, f := range doc.Files {
+		budget -= int64(len(f.Content))
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && (isRebuildableDirName(d.Name()) || isSourceCopyDir(p)) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if len(doc.Files) >= recordDetailLimit {
+			return filepath.SkipAll
+		}
+		if !isWorkspaceDataFile(d.Name()) {
+			return nil
+		}
+		rel, relErr := filepath.Rel(base, p)
+		if relErr != nil {
+			rel = p
+		}
+		f, ok := describeRecordFile(p, filepath.ToSlash(rel))
+		if !ok {
+			return nil
+		}
+		if budget <= 0 {
+			f.Content = ""
+			f.Truncated = true
+		} else {
+			budget -= int64(len(f.Content))
+		}
+		doc.Files = append(doc.Files, f)
+		return nil
+	})
+}
+
+// removePathKeepingData 删除 p 下除「目标数据文件」以外的一切，返回释放的字节数
+// 和保留下来的数据文件数。
+//
+// 下载/导出的表格、JSON、数据库等数据不是一条命令能重建的缓存 —— 删了其他
+// worker 就再也拿不到原文。它们留在原路径下，记录里的相对路径依然有效。
+// 源码副本 / 缓存目录（node_modules、repos、带 .git 的克隆）整棵照删：
+// 里面的 json 是依赖清单，不是目标数据。
+func removePathKeepingData(p string) (freed int64, kept int, err error) {
+	info, statErr := os.Lstat(p)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return 0, 0, nil
+		}
+		return 0, 0, statErr
+	}
+	if !info.IsDir() {
+		if isWorkspaceDataFile(info.Name()) {
+			return 0, 1, nil
+		}
+		if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
+			return 0, 0, rmErr
+		}
+		return info.Size(), 0, nil
+	}
+	if isRebuildableDirName(info.Name()) || isSourceCopyDir(p) {
+		sz := pathSize(p)
+		if rmErr := os.RemoveAll(p); rmErr != nil {
+			return 0, 0, rmErr
+		}
+		return sz, 0, nil
+	}
+	entries, readErr := os.ReadDir(p)
+	if readErr != nil {
+		return 0, 0, readErr
+	}
+	for _, e := range entries {
+		f, k, subErr := removePathKeepingData(filepath.Join(p, e.Name()))
+		freed += f
+		kept += k
+		if subErr != nil && err == nil {
+			err = subErr
+		}
+	}
+	if kept == 0 {
+		// 子树里没有要保留的数据：剩下的空壳目录一起删掉。
+		_ = os.RemoveAll(p)
+	}
+	return freed, kept, err
+}
+
 // describeRecordFile 生成一个文件的记录条目，按大小决定内容留多少。
 func describeRecordFile(abs, rel string) (recordFile, bool) {
 	info, err := os.Stat(abs)
@@ -402,6 +504,12 @@ func describeRecordFile(abs, rel string) (recordFile, bool) {
 
 	switch {
 	case f.Kind == "script" && info.Size() <= recordScriptMaxBytes:
+		if body, readErr := os.ReadFile(abs); readErr == nil {
+			f.Content = string(body)
+		}
+	case f.Kind == "text" && isWorkspaceDataFile(info.Name()) && info.Size() <= recordScriptMaxBytes:
+		// 目标数据（表格 / JSON 等）给到和脚本一样的 2MB 全文上限：
+		// 它们不是靠「一条命令重建」的缓存，原文值得进记录。
 		if body, readErr := os.ReadFile(abs); readErr == nil {
 			f.Content = string(body)
 		}
@@ -715,8 +823,8 @@ func (m *Manager) convergeOnce(ctx context.Context, maxRecords int) (records int
 					if workspaceHeldOpen(dir) {
 						row.Error = "仍有进程的工作目录在这里，本轮跳过删除"
 					} else {
-						sz := pathSize(dir)
-						if rmErr := os.RemoveAll(dir); rmErr != nil {
+						sz, _, rmErr := removePathKeepingData(dir)
+						if rmErr != nil {
 							row.Error = "删除失败: " + rmErr.Error()
 						} else {
 							row.Deleted = true
@@ -922,7 +1030,7 @@ func (m *Manager) convergeTaskRootsOnce(ctx context.Context, limit int) (records
 			} else {
 				ok := true
 				for _, p := range entries {
-					if rmErr := os.RemoveAll(p); rmErr != nil {
+					if _, _, rmErr := removePathKeepingData(p); rmErr != nil {
 						ok = false
 						row.Error = "部分删除失败: " + rmErr.Error()
 					}
@@ -1039,7 +1147,7 @@ func (m *Manager) purgeRecordedWorkspaces(ctx context.Context, limit int) (delet
 				}
 				ok := true
 				for _, p := range entries {
-					if rmErr := os.RemoveAll(p); rmErr != nil {
+					if _, _, rmErr := removePathKeepingData(p); rmErr != nil {
 						ok = false
 						_ = m.pg.SetIntentRecordError(ctx, it.id, "补删失败: "+rmErr.Error())
 					}
@@ -1065,8 +1173,8 @@ func (m *Manager) purgeRecordedWorkspaces(ctx context.Context, limit int) (delet
 				_ = m.pg.SetIntentRecordError(ctx, it.id, "仍有进程的工作目录在这里，本轮跳过补删")
 				continue
 			}
-			sz := pathSize(dir)
-			if rmErr := os.RemoveAll(dir); rmErr != nil {
+			sz, _, rmErr := removePathKeepingData(dir)
+			if rmErr != nil {
 				_ = m.pg.SetIntentRecordError(ctx, it.id, "补删失败: "+rmErr.Error())
 				continue
 			}

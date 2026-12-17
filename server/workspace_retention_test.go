@@ -159,7 +159,70 @@ func TestPruneWorkspaceDirRemovesArchives(t *testing.T) {
 	}
 }
 
-// TestRetentionWindow 固定紧急模式的取舍：磁盘充裕走正常窗口，
+// TestPruneWorkspaceDirKeepsDataFiles 钉住「下载的表格 / JSON 等目标数据不清理」：
+// downloads/ 里的 csv、json 必须留下，压缩包照删；work/ 里的数据文件也要留住，
+// 其余可重建内容照常回收。
+func TestPruneWorkspaceDirKeepsDataFiles(t *testing.T) {
+	root := t.TempDir()
+	old := 48 * time.Hour
+	mkFiles(t, root, old,
+		"downloads/users.csv",
+		"downloads/export.json",
+		"downloads/old-pkg.zip",
+		"work/report.json",
+		"work/poc.py",
+		"downloads/node_modules/pkg/package.json",
+	)
+
+	cacheCutoff := time.Now().Add(-6 * time.Hour)
+	if _, err := pruneWorkspaceDir(root, cacheCutoff, time.Now().Add(-24*time.Hour)); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	for _, kept := range []string{
+		"downloads/users.csv",
+		"downloads/export.json",
+		"work/report.json",
+	} {
+		if !exists(filepath.Join(root, kept)) {
+			t.Errorf("目标数据文件被误删: %s", kept)
+		}
+	}
+	for _, gone := range []string{
+		"downloads/old-pkg.zip",
+		"work/poc.py",
+		"downloads/node_modules",
+	} {
+		if exists(filepath.Join(root, gone)) {
+			t.Errorf("应被回收的内容还在: %s", gone)
+		}
+	}
+}
+
+// TestPruneWorkspaceDirDataInDownloadsWithSibling 集合目录里部分子项活跃时，
+// 已静默的含数据子目录也要逐项回收：数据留下，其他清掉。
+func TestPruneWorkspaceDirDataInDownloadsWithSibling(t *testing.T) {
+	root := t.TempDir()
+	mkFiles(t, root, 2*time.Hour,
+		"downloads/dump/users.csv",
+		"downloads/dump/tool.zip",
+	)
+	mkFiles(t, root, 0, "downloads/fresh/data.json")
+
+	cutoff := time.Now().Add(-30 * time.Minute)
+	sc := scanWorkspaceDir(root, cutoff, cutoff)
+	applyWorkspaceReclaim(sc.Items)
+
+	for _, kept := range []string{"downloads/dump/users.csv", "downloads/fresh/data.json"} {
+		if !exists(filepath.Join(root, kept)) {
+			t.Errorf("目标数据文件被误删: %s", kept)
+		}
+	}
+	if exists(filepath.Join(root, "downloads/dump/tool.zip")) {
+		t.Error("过期压缩包没被回收")
+	}
+}
+
+
 // 低于阈值缩短到 emergencyWindow，阈值设 0 或读不到剩余空间时不动。
 func TestRetentionWindow(t *testing.T) {
 	cases := []struct {

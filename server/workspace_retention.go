@@ -131,6 +131,120 @@ var workspaceArchiveSuffixes = []string{
 // 注意这条保护对目录同样生效：artifacts/rootfs 这种同名目录也不动。
 var workspaceKeepDirs = map[string]bool{"artifacts": true, "releases": true}
 
+// workspaceDataSuffixes 是「目标数据」文件：下载/导出的表格、结构化数据、数据库等。
+// 它们不是一条命令就能重建的缓存 —— 删了其他 worker 就再也拿不到原文。
+// 自动清理、手动快速清理和意图收敛的 delete 模式都不能碰它们。
+var workspaceDataSuffixes = []string{
+	".csv", ".tsv", ".xlsx", ".xls", ".ods",
+	".json", ".jsonl", ".ndjson",
+	".xml", ".sqlite", ".sqlite3", ".db", ".parquet",
+}
+
+// isWorkspaceDataFile 判断文件名是否是必须保留的目标数据（大小写不敏感）。
+func isWorkspaceDataFile(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suf := range workspaceDataSuffixes {
+		if strings.HasSuffix(lower, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// isRebuildableDirName 判断目录名是否是「整棵可重建」的源码副本/缓存目录。
+// 这些目录里的 *.json（package.json 之类）是依赖清单，不是目标数据，
+// 不能因为里面有几个 json 就把整棵目录留下来。
+func isRebuildableDirName(name string) bool {
+	return workspaceCacheNames[name] || workspaceRepoNames[name] || strings.HasSuffix(name, "_layers")
+}
+
+// isSourceCopyDir 判断目录是不是一份源码副本（git 克隆下来的）。
+// 源码里的 json/csv 是项目自带的文件，不是下载到的目标数据。
+func isSourceCopyDir(p string) bool {
+	_, err := os.Stat(filepath.Join(p, ".git"))
+	return err == nil
+}
+
+// dirContainsDataFiles 判断子树里有没有要保留的目标数据文件。
+// 检查时跳过源码副本和缓存目录：它们整棵可重建，里面的 json 不算证据。
+func dirContainsDataFiles(root string) bool {
+	if isSourceCopyDir(root) {
+		return false
+	}
+	found := false
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if p != root && (isRebuildableDirName(d.Name()) || isSourceCopyDir(p)) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if isWorkspaceDataFile(d.Name()) {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// scanScratchPreservingData 对「含数据文件的派生目录」逐项生成可回收清单：
+// 数据文件（以及包着它们的目录）保留，其余可重建内容照常回收。
+// 目录本身不删 —— 数据文件还在里面，别的 worker 要按原路径读。
+func scanScratchPreservingData(root, category string, cutoff time.Time) []workspaceReclaimItem {
+	var items []workspaceReclaimItem
+	var walk func(dir string)
+	walk = func(dir string) {
+		children, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, ch := range children {
+			cp := filepath.Join(dir, ch.Name())
+			name := ch.Name()
+			if ch.IsDir() {
+				if workspaceKeepDirs[name] {
+					continue // 证据目录整棵保留
+				}
+				if isRebuildableDirName(name) || isSourceCopyDir(cp) {
+					// 嵌套的源码副本 / 缓存目录：整棵可重建，直接进清单
+					if idle, size, _ := dirIdleAndSize(cp, cutoff); idle {
+						items = append(items, workspaceReclaimItem{Path: cp, Category: category, Bytes: size})
+					}
+					continue
+				}
+				if dirContainsDataFiles(cp) {
+					walk(cp)
+					continue
+				}
+				if idle, size, _ := dirIdleAndSize(cp, cutoff); idle {
+					items = append(items, workspaceReclaimItem{Path: cp, Category: category, Bytes: size})
+				}
+				continue
+			}
+			if isWorkspaceDataFile(name) {
+				continue
+			}
+			info, ierr := ch.Info()
+			if ierr != nil || !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+				continue
+			}
+			cat := category
+			if isWorkspaceArchive(name) {
+				cat = reclaimArchive
+			} else if isCoreDump(name, info) {
+				cat = reclaimCoreDump
+			}
+			items = append(items, workspaceReclaimItem{Path: cp, Category: cat, Bytes: info.Size(), File: true})
+		}
+	}
+	walk(root)
+	return items
+}
+
 // workspaceScratchNames 是干活时摊开一地的「零件」目录：解包出来的 rootfs、
 // 拆开的安装包、补丁工作区、构建产物、临时目录。
 //
@@ -948,9 +1062,15 @@ func scanWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) workspaceS
 			scan.LastWrite = last
 		}
 		if idle {
-			scan.Items = append(scan.Items, workspaceReclaimItem{
-				Path: p, Category: category, Bytes: size,
-			})
+			if category == reclaimScratch && dirContainsDataFiles(p) {
+				// 目录里有下载的表格 / JSON 等目标数据：不能整片删，
+				// 只回收数据文件之外的缓存内容。
+				scan.Items = append(scan.Items, scanScratchPreservingData(p, category, cutoff)...)
+			} else {
+				scan.Items = append(scan.Items, workspaceReclaimItem{
+					Path: p, Category: category, Bytes: size,
+				})
+			}
 		} else if isWorkspaceContainerDir(name) {
 			// 集合型目录（work/、repos/、clones/、downloads/）里正在写第 N 个子项时，
 			// 其余已过静默期的独立子目录/文件照常按子项粒度回收，避免整棵树永远清不掉。
@@ -972,10 +1092,17 @@ func scanWorkspaceDir(root string, cacheCutoff, repoCutoff time.Time) workspaceS
 								continue
 							}
 						}
+						if category == reclaimScratch && !isRebuildableDirName(cname) && !isSourceCopyDir(cp) && dirContainsDataFiles(cp) {
+							scan.Items = append(scan.Items, scanScratchPreservingData(cp, category, cutoff)...)
+							continue
+						}
 						scan.Items = append(scan.Items, workspaceReclaimItem{
 							Path: cp, Category: category, Bytes: cSize,
 						})
 					} else {
+						if isWorkspaceDataFile(cname) {
+							continue // 目标数据：不管在不在集合目录里都保留
+						}
 						cInfo, ierr := child.Info()
 						if ierr != nil || !cInfo.Mode().IsRegular() || cInfo.ModTime().After(cutoff) {
 							continue
