@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http"
@@ -530,5 +531,47 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
 	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "after restart context" {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
+	}
+}
+
+func TestSideFlushBackoffAndLogThrottle(t *testing.T) {
+	s := &Server{side: &sideQuestionState{
+		pending: map[string]sidequestion.Snapshot{},
+		latest:  map[string]sidequestion.Snapshot{},
+		seen:    map[string][2]int64{},
+		runs:    map[string]sideRun{},
+	}}
+	if !s.sideFlushReady() {
+		t.Fatal("fresh state should be ready")
+	}
+	s.finishSideFlush(true)
+	if s.side.flushBackoff != time.Second {
+		t.Fatalf("first backoff=%v want 1s", s.side.flushBackoff)
+	}
+	if s.sideFlushReady() {
+		t.Fatal("should not be ready during backoff")
+	}
+	for i := 0; i < 10; i++ {
+		s.finishSideFlush(true)
+	}
+	if s.side.flushBackoff != sideFlushMaxBackoff {
+		t.Fatalf("backoff cap=%v want %v", s.side.flushBackoff, sideFlushMaxBackoff)
+	}
+	s.finishSideFlush(false)
+	if s.side.flushBackoff != 0 || !s.sideFlushReady() {
+		t.Fatal("success should reset backoff")
+	}
+	s.logSideFlushErr(errors.New("context deadline exceeded"))
+	if s.side.flushLogMuted != 0 || s.side.flushLogAt.IsZero() {
+		t.Fatal("first error should be logged immediately")
+	}
+	s.logSideFlushErr(errors.New("context deadline exceeded"))
+	s.logSideFlushErr(errors.New("context deadline exceeded"))
+	if s.side.flushLogMuted != 2 {
+		t.Fatalf("muted=%d want 2", s.side.flushLogMuted)
+	}
+	s.side.flushRetryAt = time.Now().Add(-time.Millisecond)
+	if !s.sideFlushReady() {
+		t.Fatal("expired backoff should be ready")
 	}
 }

@@ -38,7 +38,29 @@ type sideQuestionState struct {
 	runs         map[string]sideRun
 	done         chan struct{}
 	outputTokens int
+
+	// 旁路快照写库（flushSideSnapshots）的失败退避与日志节流状态，受 mu 保护。
+	// PG 被磁盘 IO 拖慢时单条写库经常超过 3s，原先每个 250ms tick 都重试并打一行日志，
+	// 实测 6 小时刷出 888 条 checkpoint persistence 错误。改成失败后指数退避重试、
+	// 同类日志按窗口合并。
+	flushBackoff  time.Duration
+	flushRetryAt  time.Time
+	flushLogAt    time.Time
+	flushLogMuted int
 }
+
+const (
+	// sideFlushPerWriteTimeout 是单条旁路快照写库的超时。
+	// 3s 在 PG checkpoint 耗时上百秒、CPU 被打满时太紧；放宽到 10s。
+	sideFlushPerWriteTimeout = 10 * time.Second
+	// sideFlushBudget 是单轮 flush 的总时间预算：避免持 commands 锁期间被多条慢写
+	// 无限拉长，超预算的条目放回 pending 等下一轮。
+	sideFlushBudget = 15 * time.Second
+	// sideFlushMaxBackoff 是 flush 失败后的最大退避间隔。
+	sideFlushMaxBackoff = 10 * time.Second
+	// sideFlushLogInterval 是 checkpoint persistence 失败日志的节流窗口。
+	sideFlushLogInterval = 30 * time.Second
+)
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
 	b, _ := json.Marshal([]any{cfg.Format, cfg.BaseURL, cfg.Model, cfg.ThinkingType, cfg.ReasoningEffort, cfg.Stream, cfg.MaxTokensField, cfg.SessionHeaderKey})
@@ -81,7 +103,9 @@ func (s *Server) initSideQuestions() {
 		for {
 			select {
 			case <-tick.C:
-				s.flushSideSnapshots()
+				if s.sideFlushReady() {
+					s.flushSideSnapshots()
+				}
 			case <-s.ctx.Done():
 				s.flushSideSnapshots()
 				return
@@ -100,8 +124,29 @@ func (s *Server) flushSideSnapshots() {
 	pending := s.side.pending
 	s.side.pending = map[string]sidequestion.Snapshot{}
 	s.side.mu.Unlock()
+	if len(pending) == 0 {
+		// 没有待写快照：清掉上一轮失败留下的退避，下一份快照到达时立即写。
+		s.side.mu.Lock()
+		s.side.flushBackoff = 0
+		s.side.flushRetryAt = time.Time{}
+		s.side.mu.Unlock()
+		return
+	}
+	deadline := time.Now().Add(sideFlushBudget)
+	hadErr := false
 	for key, snap := range pending {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			// 预算用完：剩余条目放回 pending，下一轮再写。
+			hadErr = true
+			s.requeueSideSnapshot(key, snap)
+			continue
+		}
+		timeout := sideFlushPerWriteTimeout
+		if remaining < timeout {
+			timeout = remaining
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		err := s.m.pg.Work().SaveSideSnapshot(ctx, snap)
 		cancel()
 		s.side.mu.Lock()
@@ -109,14 +154,73 @@ func (s *Server) flushSideSnapshots() {
 			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
 				delete(s.side.latest, key)
 			}
-		} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
-			s.side.pending[key] = snap
+		} else {
+			hadErr = true
+			if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
+				s.side.pending[key] = snap
+			}
 		}
 		s.side.mu.Unlock()
 		if err != nil && !errors.Is(err, db.ErrSideParentGone) {
-			log.Printf("[btw] checkpoint persistence: %v", err)
+			s.logSideFlushErr(err)
 		}
 	}
+	s.finishSideFlush(hadErr)
+}
+
+// requeueSideSnapshot 把没能写成功的快照放回 pending，保留版本更新的那一份。
+func (s *Server) requeueSideSnapshot(key string, snap sidequestion.Snapshot) {
+	s.side.mu.Lock()
+	defer s.side.mu.Unlock()
+	if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
+		s.side.pending[key] = snap
+	}
+}
+
+// sideFlushReady 判断退避是否已到期。ticker 用；drain 等显式调用不受退避限制。
+func (s *Server) sideFlushReady() bool {
+	s.side.mu.Lock()
+	defer s.side.mu.Unlock()
+	return s.side.flushRetryAt.IsZero() || !time.Now().Before(s.side.flushRetryAt)
+}
+
+// finishSideFlush 按本轮是否失败更新退避：失败 1s→2s→…→10s，成功清零。
+func (s *Server) finishSideFlush(hadErr bool) {
+	s.side.mu.Lock()
+	defer s.side.mu.Unlock()
+	if !hadErr {
+		s.side.flushBackoff = 0
+		s.side.flushRetryAt = time.Time{}
+		return
+	}
+	if s.side.flushBackoff <= 0 {
+		s.side.flushBackoff = time.Second
+	} else {
+		s.side.flushBackoff *= 2
+	}
+	if s.side.flushBackoff > sideFlushMaxBackoff {
+		s.side.flushBackoff = sideFlushMaxBackoff
+	}
+	s.side.flushRetryAt = time.Now().Add(s.side.flushBackoff)
+}
+
+// logSideFlushErr 按 sideFlushLogInterval 节流 checkpoint persistence 失败日志，
+// 窗口内被省略的次数在下一条日志里一并报出。
+func (s *Server) logSideFlushErr(err error) {
+	s.side.mu.Lock()
+	defer s.side.mu.Unlock()
+	now := time.Now()
+	if s.side.flushLogAt.IsZero() || now.Sub(s.side.flushLogAt) >= sideFlushLogInterval {
+		if s.side.flushLogMuted > 0 {
+			log.Printf("[btw] checkpoint persistence: %v（窗口内另有 %d 次同类失败已省略）", err, s.side.flushLogMuted)
+			s.side.flushLogMuted = 0
+		} else {
+			log.Printf("[btw] checkpoint persistence: %v", err)
+		}
+		s.side.flushLogAt = now
+		return
+	}
+	s.side.flushLogMuted++
 }
 
 func (s *Server) sideSnapshot(ctx context.Context, p sidequestion.Parent) (*sidequestion.Snapshot, error) {
@@ -453,7 +557,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	lastSave := time.Now()
 	persist := func() (bool, error) {
 		e.Sequence++
-		writeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		writeCtx, stop := context.WithTimeout(context.Background(), sideFlushPerWriteTimeout)
 		defer stop()
 		ok, err := s.m.pg.UpdateSideRequest(writeCtx, e)
 		if err != nil {
