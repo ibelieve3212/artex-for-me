@@ -1559,7 +1559,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(token_metrics.output_tokens,0),
 		       COALESCE(token_metrics.cache_read_tokens,0),
 		       COALESCE(token_metrics.cache_write_tokens,0),
-		       COALESCE(latest_activity.created_at,0),
+		       COALESCE(latest_activity.created_at_epoch,0),
 		       COALESCE(goal_metrics.total,0),
 		       COALESCE(goal_metrics.met,0),
 		       COALESCE(intent_metrics.running,0),
@@ -1577,10 +1577,12 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			WHERE exploration_id=task.exploration_id AND kind='result'
 		) token_metrics ON true
 		LEFT JOIN LATERAL (
-			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at
+			-- 别名不能叫 created_at：PG 的 ORDER BY 会优先绑定 SELECT 别名（即表达式），
+			-- 导致 idx_act_latest 的排序失效，退化成扫全量 activity 再 top-N 排序（实测 12s → 12ms）。
+			SELECT EXTRACT(EPOCH FROM created_at)::bigint AS created_at_epoch
 			FROM activity
 			WHERE exploration_id=task.exploration_id
-			ORDER BY created_at DESC
+			ORDER BY activity.created_at DESC
 			LIMIT 1
 		) latest_activity ON true
 		LEFT JOIN LATERAL (

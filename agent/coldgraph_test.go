@@ -133,6 +133,48 @@ func TestGrouping_LoneColdChildStaysSingleton(t *testing.T) {
 	}
 }
 
+// 超大连通分量按 Max 切块：单块成员数 ≤ Max，且总成员数不丢。
+func TestGrouping_SplitsOversizedComponent(t *testing.T) {
+	const total = 95
+	var nodes []cgNode
+	var edges []cgEdge
+	for id := int64(1); id <= total; id++ {
+		nodes = append(nodes, fact(id))
+		if id > 1 {
+			edges = append(edges, yields(id-1, id))
+		}
+	}
+	g := newColdGraph(nodes, edges)
+	structCold := g.structuralCold(g.hotSet())
+	stamps := map[int64]*int64{}
+	for id := int64(1); id <= total; id++ {
+		stamps[id] = ptr(1)
+	}
+	elig := g.eligibleCold(structCold, stamps, 100, defaultColdParams())
+	blocks := g.group(elig, defaultColdParams())
+	if len(blocks) != 3 { // 95 / 40 → 3 块（32+32+31）
+		t.Fatalf("expected 3 split blocks, got %d", len(blocks))
+	}
+	seen := map[int64]bool{}
+	for _, b := range blocks {
+		if len(b.Members) > defaultColdParams().Max {
+			t.Fatalf("block too large: %d > %d", len(b.Members), defaultColdParams().Max)
+		}
+		if len(b.Members) < defaultColdParams().K {
+			t.Fatalf("degenerate chunk: %v", b.Members)
+		}
+		for _, m := range b.Members {
+			if seen[m] {
+				t.Fatalf("member %d appears in more than one block", m)
+			}
+			seen[m] = true
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("expected all %d members covered, got %d", total, len(seen))
+	}
+}
+
 // §5.3: signature is stable under reordering and changes when a member's
 // content_version bumps.
 func TestSignature_StableAndVersionSensitive(t *testing.T) {

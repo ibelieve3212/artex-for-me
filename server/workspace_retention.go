@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"io/fs"
 	"log"
 	"math"
@@ -68,6 +69,12 @@ const (
 	// settingWorkerTranscriptDays 控制过期的 worker 一次性明细 JSONL（exp*-worker-i*.jsonl）
 	// 的保留天数。0 = 关闭（默认关闭，不删任何 transcript）；main/planner/conv 永不自动删。
 	settingWorkerTranscriptDays = "tasks.worker_transcript_retention_days"
+
+	// settingSideSnapshotHours 控制已终态意图的旁路会话快照（side_question_sessions）
+	// 在意图结束多少小时后清理（仅限从未有过旁路提问记录的会话；有提问的保留）。
+	// 0 = 关闭。默认 24 小时。
+	settingSideSnapshotHours          = "tasks.side_snapshot_retention_hours"
+	defaultSideSnapshotRetentionHours = 24
 
 	// 每 5 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
 	// 频率更高才能在脚本狂 clone 时及时把已完成子目录滚掉。
@@ -574,6 +581,9 @@ func (m *Manager) startWorkspaceRetention() {
 			log.Printf("[workspace-retention] 已清理 %d 个孤儿任务目录，释放 %.1f MB",
 				on, float64(ofreed)/1048576)
 		}
+		// 已终态意图的旁路会话快照（从未有过旁路提问的）：side_question_sessions 的
+		// 完整会话 JSONB 线上可占数 GB，意图收工后没人再续写，清掉给 PG 减负。
+		m.purgeTerminalSideSnapshots(context.Background())
 	}
 	sysPressure.RegisterDiskEmergencyHook(func(critical bool) {
 		clean(true, critical)
@@ -586,6 +596,41 @@ func (m *Manager) startWorkspaceRetention() {
 			clean(false, false)
 		}
 	}()
+}
+
+// sideSnapshotRetentionHours 读取已终态意图旁路快照的保留小时数（0 = 关闭）。
+// 读不到 / 非法时回落默认 24 小时。
+func (m *Manager) sideSnapshotRetentionHours() int {
+	if m == nil || m.pg == nil {
+		return defaultSideSnapshotRetentionHours
+	}
+	v, ok, err := m.pg.GetSetting(settingSideSnapshotHours)
+	if err != nil || !ok {
+		return defaultSideSnapshotRetentionHours
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return defaultSideSnapshotRetentionHours
+	}
+	return n
+}
+
+// purgeTerminalSideSnapshots 清理已终态意图且从未有过旁路提问的会话快照，
+// 释放 side_question_sessions 里堆积的 JSONB（线上可占数 GB）。返回清理行数。
+func (m *Manager) purgeTerminalSideSnapshots(ctx context.Context) int64 {
+	hours := m.sideSnapshotRetentionHours()
+	if hours <= 0 || m == nil || m.pg == nil {
+		return 0
+	}
+	n, err := m.pg.PruneTerminalSideSnapshots(ctx, time.Now().Add(-time.Duration(hours)*time.Hour))
+	if err != nil {
+		log.Printf("[workspace-retention] 清理终态意图旁路快照失败: %v", err)
+		return 0
+	}
+	if n > 0 {
+		log.Printf("[workspace-retention] 已清理 %d 个终态意图的旁路会话快照（保留 %dh 以上、且从未有过旁路提问的）", n, hours)
+	}
+	return n
 }
 
 // workerTranscriptRetentionDays 读取过期 worker 原始明细的保留天数（0 = 永久保留，默认 0）。

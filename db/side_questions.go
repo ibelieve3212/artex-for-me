@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Autumn-27/artex/sidequestion"
 	"github.com/google/uuid"
@@ -280,6 +281,26 @@ AND EXISTS(SELECT 1 FROM side_question_requests r WHERE r.id=$4 AND r.session_ke
 		return ErrSideParentGone
 	}
 	return err
+}
+
+// PruneTerminalSideSnapshots 删除已终态意图的旁路会话快照 —— 仅限该 session_key 下
+// 从未有过任何旁路提问记录的行。意图终态后 worker 不会再续写对话，这些完整会话 JSONB
+// （平均几十~几百 KB/行，线上累计数 GB）留着只会拖慢 PG 的 checkpoint/autovacuum；
+// 有过提问历史的会话保留不动（历史记录仍可回看）。
+func (d *DB) PruneTerminalSideSnapshots(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.ExecContext(ctx, `
+DELETE FROM side_question_sessions s
+USING exploration_nodes n
+WHERE s.intent_id = n.id
+  AND s.exploration_id = n.exploration_id
+  AND n.kind = 'intent'
+  AND n.state IN ('done','blocked','exhausted','stopped')
+  AND COALESCE(n.completed_at, n.updated_at) < $1
+  AND NOT EXISTS (SELECT 1 FROM side_question_requests r WHERE r.session_key = s.session_key)`, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func (d *DB) InterruptSideRequests(ctx context.Context) error {

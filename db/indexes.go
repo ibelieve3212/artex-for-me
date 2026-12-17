@@ -83,6 +83,14 @@ ON task_scope(task_id)`,
 ON llm_records(task_id) WHERE task_id IS NOT NULL`,
 	},
 	{
+		// activity.node_id 外键 ON DELETE SET NULL：删除单个意图节点时 PG 要按 node_id
+		// 找引用行；没有这个索引只能扫整张 activity（百万行级）。任务级删除走
+		// exploration_id 索引，这条覆盖 CancelIntent / SoftDelete 等单节点路径。
+		name: "idx_act_node_id",
+		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_act_node_id
+ON activity(node_id) WHERE node_id IS NOT NULL`,
+	},
+	{
 		// notification_deliveries 按 sent_at 统计当日投递
 		name: "idx_notif_deliveries_sent_at",
 		ddl: `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_notif_deliveries_sent_at

@@ -38,11 +38,12 @@ type cgEdge struct {
 
 // coldParams are the tunable thresholds (cold-digest §7).
 type coldParams struct {
-	R int // debounce: a node must be continuously inactive ≥R planner rounds (§7 R=6)
-	K int // min block size to fold; K=2 skips only degenerate singletons (§7 K=2)
+	R   int // debounce: a node must be continuously inactive ≥R planner rounds (§7 R=6)
+	K   int // min block size to fold; K=2 skips only degenerate singletons (§7 K=2)
+	Max int // 单块成员上限；超大连通分量按序切分，避免一次压缩输入几万 token 导致空响应/超时
 }
 
-func defaultColdParams() coldParams { return coldParams{R: 6, K: 2} }
+func defaultColdParams() coldParams { return coldParams{R: 6, K: 2, Max: 40} }
 
 // coldGraph is an in-memory adjacency view over real exploration edges. The
 // derived view layer (kind=digest nodes, rel=covers edges) is filtered out at
@@ -241,40 +242,74 @@ func (g *coldGraph) group(set map[int64]bool, p coldParams) []block {
 		}
 	}
 	// Emit surviving components as blocks, each with its external-parent anchors.
+	// 超过 Max 的连通分量按成员 id 顺序切成均衡的若干块（每块 ≤Max）：一个 200+ 节点
+	// 的超大连通块一次压缩输入可达 6 万 token，上游常返回空正文，拆分后既省 token
+	// 也大幅降低 empty body/超时概率。
 	comps = uf.components()
+	maxMembers := p.Max
+	if maxMembers <= 0 {
+		maxMembers = 40
+	}
 	var blocks []block
 	for _, ids := range comps {
 		if len(ids) < p.K {
 			continue
 		}
 		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-		memberSet := make(map[int64]bool, len(ids))
-		for _, m := range ids {
-			memberSet[m] = true
-		}
-		anchorSet := map[int64]bool{}
-		for _, m := range ids {
-			for _, par := range g.parents[m] {
-				if memberSet[par] {
-					continue
-				}
-				pn, ok := g.nodes[par]
-				if !ok || pn.Kind == db.KindDigest {
-					continue
-				}
-				anchorSet[par] = true
+		for _, chunk := range splitBlockChunks(ids, maxMembers) {
+			if len(chunk) < p.K {
+				continue
 			}
+			memberSet := make(map[int64]bool, len(chunk))
+			for _, m := range chunk {
+				memberSet[m] = true
+			}
+			anchorSet := map[int64]bool{}
+			for _, m := range chunk {
+				for _, par := range g.parents[m] {
+					if memberSet[par] {
+						continue
+					}
+					pn, ok := g.nodes[par]
+					if !ok || pn.Kind == db.KindDigest {
+						continue
+					}
+					anchorSet[par] = true
+				}
+			}
+			anchors := make([]int64, 0, len(anchorSet))
+			for a := range anchorSet {
+				anchors = append(anchors, a)
+			}
+			sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
+			blocks = append(blocks, block{Members: chunk, Anchors: anchors})
 		}
-		anchors := make([]int64, 0, len(anchorSet))
-		for a := range anchorSet {
-			anchors = append(anchors, a)
-		}
-		sort.Slice(anchors, func(i, j int) bool { return anchors[i] < anchors[j] })
-		blocks = append(blocks, block{Members: ids, Anchors: anchors})
 	}
 	// Deterministic order: by smallest member id.
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i].Members[0] < blocks[j].Members[0] })
 	return blocks
+}
+
+// splitBlockChunks 把已排序的成员按均衡大小切块（每块 ≤max）。例如 41 个节点、
+// max=40 切成 21+20 而不是 40+1（后者会留下一个小于 K 的残块）。
+func splitBlockChunks(ids []int64, max int) [][]int64 {
+	if max <= 0 || len(ids) <= max {
+		return [][]int64{ids}
+	}
+	parts := (len(ids) + max - 1) / max
+	base := len(ids) / parts
+	extra := len(ids) % parts
+	out := make([][]int64, 0, parts)
+	start := 0
+	for i := 0; i < parts; i++ {
+		size := base
+		if i < extra {
+			size++
+		}
+		out = append(out, ids[start:start+size])
+		start += size
+	}
+	return out
 }
 
 // blockSignature is the change-detection key (§5.3): a hash over the sorted

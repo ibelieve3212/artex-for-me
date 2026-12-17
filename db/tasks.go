@@ -665,6 +665,14 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
+	// Delete activity explicitly by exploration_id before cascading the exploration:
+	// activity is the largest child table and its node_id FK is ON DELETE SET NULL,
+	// so letting the cascade do it makes PostgreSQL probe activity once per node
+	// (minutes on a multi-million-row activity table). The exploration_id index
+	// deletes the whole partition in one pass.
+	if _, err := tx.Exec(`DELETE FROM activity WHERE exploration_id=$1`, expID); err != nil {
+		return result, err
+	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
 		return result, err
 	}
