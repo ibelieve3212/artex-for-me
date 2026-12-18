@@ -8,9 +8,10 @@ import (
 )
 
 // directTaskContextCTE is the current task plus exactly its explicitly related
-// source tasks. It is deliberately non-recursive.
+// source tasks. It is deliberately non-recursive. MATERIALIZED keeps PG from
+// re-evaluating the 2-branch UNION inside every downstream join.
 const directTaskContextCTE = `
-context_tasks AS (
+context_tasks AS MATERIALIZED (
   SELECT t.id AS task_id, t.exploration_id
   FROM tasks t
   WHERE t.id=$1 AND t.deleted_at IS NULL
@@ -21,35 +22,61 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
+// contextCoverageCTE splits the 5-way OR predicate on task_scope.kind into a
+// MATERIALIZED scoped CTE + per-kind UNION branches. PG previously scanned all
+// assets with a 5-way BitmapOr against task_scope (~23k+ buffers and JIT cost);
+// splitting lets each active scope kind hit its dedicated index directly while
+// skipping unused kinds (e.g. icp/ip/company) in zero rows.
 const contextCoverageCTE = directTaskContextCTE + `,
+scoped AS MATERIALIZED (
+  SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
+  FROM task_scope ts
+  WHERE ts.task_id IN (SELECT task_id FROM context_tasks)
+),
 target AS (
-  SELECT DISTINCT a.id, a.type,
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts
+  JOIN assets a ON ts.kind='company' AND a.company_id = ts.company_id
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts
+  JOIN assets a ON ts.kind='root_domain' AND a.root_domain = ts.domain
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts
+  JOIN assets a ON ts.kind='subdomain' AND a.domain = ts.domain
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts
+  JOIN assets a ON ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip)
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts
+  JOIN assets a ON ts.kind='icp' AND (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+    OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
+  )
+  UNION
+  SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
   FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+  WHERE a.id IN (
+    SELECT ea.asset_id
+    FROM exploration_nodes en
+    JOIN exploration_anchors ea ON ea.node_id=en.id
+    WHERE en.exploration_id IN (SELECT exploration_id FROM context_tasks)
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
-	UNION
-	SELECT a.id, a.type,
-	       COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-	FROM assets a
-	JOIN exploration_anchors ea ON ea.asset_id=a.id
-	JOIN exploration_nodes en ON en.id=ea.node_id
-	JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
-  FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
-  JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  FROM exploration_nodes en
+  JOIN exploration_anchors ea ON ea.node_id=en.id
+  WHERE en.exploration_id IN (SELECT exploration_id FROM context_tasks) AND en.kind='fact'
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
@@ -62,7 +89,7 @@ tested AS (
 // agent's list_assets so a query returns the task's relevant assets, not the
 // whole shared库.
 const scopeTargetCTE = `
-context_tasks AS (
+context_tasks AS MATERIALIZED (
   SELECT t.id AS task_id
   FROM tasks t
   WHERE t.id=$1 AND t.deleted_at IS NULL
@@ -72,20 +99,24 @@ context_tasks AS (
   JOIN tasks source ON source.id=relation.source_task_id AND source.deleted_at IS NULL
   WHERE relation.task_id=$1
 ),
+scoped AS MATERIALIZED (
+  SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
+  FROM task_scope ts
+  WHERE ts.task_id IN (SELECT task_id FROM context_tasks)
+),
 target AS (
-  SELECT DISTINCT a.id
-  FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='company' AND a.company_id = ts.company_id
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='root_domain' AND a.root_domain = ts.domain
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='subdomain' AND a.domain = ts.domain
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='icp' AND (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+    OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )`
 
 // ListTaskScopeWithSources returns the current task's scope followed by the
@@ -200,29 +231,33 @@ ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs..
 // narrower, task-owned behavior.
 func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`,
+scoped AS MATERIALIZED (
+  SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
+  FROM task_scope ts
+  WHERE ts.task_id IN (SELECT task_id FROM context_tasks)
+),
 context_assets AS (
-  SELECT DISTINCT a.id
+  SELECT a.id
   FROM assets a
   WHERE EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id=ANY(a.task_ids))
   UNION
   SELECT ea.asset_id
-  FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id
-  JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  FROM exploration_nodes en
+  JOIN exploration_anchors ea ON ea.node_id=en.id
+  WHERE en.exploration_id IN (SELECT exploration_id FROM context_tasks)
   UNION
-  SELECT DISTINCT a.id
-  FROM assets a
-  JOIN task_scope ts ON (
-       (ts.kind='company'     AND a.company_id=ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain=ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain=ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='company' AND a.company_id=ts.company_id
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='root_domain' AND a.root_domain=ts.domain
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='subdomain' AND a.domain=ts.domain
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip)
+  UNION
+  SELECT a.id FROM scoped ts JOIN assets a ON ts.kind='icp' AND (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+    OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
   )
-  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 )
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)

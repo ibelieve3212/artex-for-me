@@ -175,6 +175,13 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 	}
 	if status == "denied" {
 		a.EffectiveAction, a.ExecutionStatus = "deny", "not_executed"
+		// 规则直接拒绝（如批量命令拦截）发生频率极高；其命中依据都在 rule_name /
+		// initial_reason / tool_input 中完整体现，不需要每条再落 30~60KB 的完整对话快照。
+		// 仅保留非规则拒绝（模型审查拒绝或无规则名兜底）的完整回放上下文。
+		if dec.RuleName != "" && len(dec.ModelInput) == 0 {
+			a.UserMessage, a.UserTruncated = "", false
+			a.Context, a.ContextTruncated = nil, false
+		}
 	}
 	return &a
 }

@@ -28,6 +28,10 @@ services:
       - checkpoint_completion_target=0.9
       - -c
       - random_page_cost=1.1
+      - -c
+      - jit=off
+      - -c
+      - autovacuum_vacuum_cost_limit=600
     shm_size: 1g
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-artex}

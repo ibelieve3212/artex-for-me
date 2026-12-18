@@ -115,6 +115,8 @@ var deadIndexes = []struct {
 	{"idx_llm_usage_model", "与 idx_llm_usage_task 前缀重复，0 次使用"},
 	{"idx_llm_usage_exp", "只在任务归档时按 exploration_id 查，0 次使用"},
 	{"idx_tool_usage_task", "只在任务归档时按 task_id 查，0 次使用"},
+	{"idx_tool_usage_tool", "19MB，线上实测 idx_scan=0，ToolUsageCounts 按 tool_key 全表聚合不走它"},
+	{"idx_act_since", "71MB，与 idx_act_exp_id(exploration_id, id DESC) 完全重复（B-Tree 天然支持正倒序双向扫描）"},
 	{"idx_server_logs_id", "server_logs_pkey(id) 已覆盖，DESC 方向不需要第二个索引"},
 }
 
@@ -134,7 +136,6 @@ func (d *DB) EnsureHotPathIndexes(ctx context.Context) {
 			return
 		}
 		d.dropInvalidIndexes(ctx)
-		d.dropDeadIndexes(ctx)
 		for _, idx := range hotPathIndexes {
 			if ctx.Err() != nil {
 				return
@@ -151,6 +152,8 @@ func (d *DB) EnsureHotPathIndexes(ctx context.Context) {
 			}
 			log.Printf("[indexes] 已建 %s（%s）", idx.name, time.Since(start).Round(time.Millisecond))
 		}
+		// 先确保新热路径索引（如 idx_act_exp_id）已就绪，再删被其取代的冗余索引（如 idx_act_since）。
+		d.dropDeadIndexes(ctx)
 	}()
 }
 

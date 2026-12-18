@@ -126,3 +126,33 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 	}
 	return out, nil
 }
+
+// PruneServerLogs deletes persisted backend log rows older than before, and if
+// maxRows > 0 also trims excess oldest rows so server_logs stays bounded even
+// during bursty error storms.
+func (d *DB) PruneServerLogs(ctx context.Context, before time.Time, maxRows int) (int64, error) {
+	var total int64
+	if !before.IsZero() {
+		res, err := d.ExecContext(ctx, `DELETE FROM server_logs WHERE created_at < $1`, before)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total += n
+		}
+	}
+	if maxRows > 0 {
+		res, err := d.ExecContext(ctx, `
+DELETE FROM server_logs
+WHERE id < COALESCE((
+	SELECT id FROM server_logs ORDER BY id DESC OFFSET $1 LIMIT 1
+), 0)`, maxRows)
+		if err != nil {
+			return total, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			total += n
+		}
+	}
+	return total, nil
+}

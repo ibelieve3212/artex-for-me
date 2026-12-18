@@ -142,12 +142,26 @@ func (d *DB) SearchIntentRecords(ctx context.Context, query string, taskID int64
 		limit = 10
 	}
 	pattern := "%" + strings.TrimSpace(query) + "%"
-	rows, err := d.QueryContext(ctx, `SELECT `+intentRecordCols+`
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	// 显式拆成两条 SQL，避免 `($2 = 0 OR task_id = $2)` 诱导 PG 选 generic plan
+	// 放弃 idx_intent_records_task(task_id, intent_id DESC) 退回全表扫描。
+	if taskID > 0 {
+		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
 FROM intent_records
-WHERE missing=false
-  AND ($2 = 0 OR task_id = $2)
+WHERE task_id = $2
+  AND missing = false
   AND (summary ILIKE $1 OR search_text ILIKE $1)
-ORDER BY id DESC LIMIT $3`, pattern, taskID, limit)
+ORDER BY intent_id DESC LIMIT $3`, pattern, taskID, limit)
+	} else {
+		rows, err = d.QueryContext(ctx, `SELECT `+intentRecordCols+`
+FROM intent_records
+WHERE missing = false
+  AND (summary ILIKE $1 OR search_text ILIKE $1)
+ORDER BY id DESC LIMIT $2`, pattern, limit)
+	}
 	if err != nil {
 		return nil, err
 	}

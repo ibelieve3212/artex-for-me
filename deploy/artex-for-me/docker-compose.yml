@@ -42,6 +42,10 @@ services:
       - checkpoint_completion_target=0.9
       - -c
       - random_page_cost=1.1
+      - -c
+      - jit=off
+      - -c
+      - autovacuum_vacuum_cost_limit=600
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-artex}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置 POSTGRES_PASSWORD}
@@ -132,6 +136,8 @@ services:
       # 禁止 pip 落本地下载缓存：worker 临时 pip install 重型包（如 torch/easyocr）时，
       # 会在 /state/cache/pip 里额外再留一份数 GB 的 wheel 缓存，极易把宿主机盘打爆。
       PIP_NO_CACHE_DIR: "1"
+      # 共享浏览器页面数上限：小内存容器（2GiB）建议 3，避免多任务同时开重型 SPA/Turnstile 页面打爆 Swap。
+      BROWSER_GUARD_MAX_PAGES: ${BROWSER_GUARD_MAX_PAGES:-3}
       # ── 运行期策略：默认全部不设，让界面（系统 → 设置）可调 ────────────
       # 只要这几个键出现在容器环境里，config.RuntimeEnvLocks() 就判定「部署方钉死」，
       # 界面上对应开关永久禁用（哪怕值是 0）。确实要在部署期锁死时再取消注释。

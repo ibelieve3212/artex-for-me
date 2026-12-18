@@ -340,19 +340,33 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
 const covTargetCTE = `
+scoped AS MATERIALIZED (
+  SELECT ts.kind, ts.company_id, ts.domain, ts.net, ts.value
+  FROM task_scope ts
+  WHERE ts.task_id = $1
+),
 target AS (
-  SELECT DISTINCT a.id, a.type,
+  SELECT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
-  FROM assets a
-  JOIN task_scope ts ON ts.task_id = $1 AND (
-       (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
-    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
-    OR (ts.kind='icp' AND (
-         lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
-         OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
-       ))
+  FROM scoped ts JOIN assets a ON ts.kind='company' AND a.company_id = ts.company_id
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts JOIN assets a ON ts.kind='root_domain' AND a.root_domain = ts.domain
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts JOIN assets a ON ts.kind='subdomain' AND a.domain = ts.domain
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts JOIN assets a ON ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip)
+  UNION
+  SELECT a.id, a.type,
+         COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
+  FROM scoped ts JOIN assets a ON ts.kind='icp' AND (
+       lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
+    OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
   )
 ),
 tested AS (

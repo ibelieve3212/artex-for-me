@@ -328,7 +328,8 @@ ALTER TABLE activity ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{
 -- original session). Only worker='mainagent' rows carry it.
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS main_seg INTEGER;
 CREATE INDEX IF NOT EXISTS idx_act_node  ON activity(exploration_id, node_id, id);
-CREATE INDEX IF NOT EXISTS idx_act_since ON activity(exploration_id, id);
+-- idx_act_since(exploration_id, id) 已由 idx_act_exp_id(exploration_id, id DESC)
+-- 完全覆盖（PostgreSQL B-Tree 天然双向扫描），不再重复建；老库由 db/indexes.go 清理。
 CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, tool_use_id, id)
   WHERE kind IN ('tool_use', 'tool_result');
 -- Main/Plan history pages filter by worker (both carry NULL node_id, so idx_act_node
@@ -979,7 +980,8 @@ CREATE TABLE IF NOT EXISTS tool_usage (
     intent_id      BIGINT,
     session_id     TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
+-- idx_tool_usage_tool(tool_key, ts DESC) 实测 0 次命中（统计按 tool_key 全量 GROUP BY），
+-- 不再建；老库由 db/indexes.go 清理。
 
 -- =====================================================================
 -- H. 内置工具目录

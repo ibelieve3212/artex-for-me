@@ -1,5 +1,10 @@
 package db
 
+import (
+	"context"
+	"time"
+)
+
 // ToolUsage is one catalog tool invocation. It stores attribution dimensions only:
 // tool arguments and results are deliberately excluded from the ledger.
 type ToolUsage struct {
@@ -55,4 +60,14 @@ GROUP BY tool_key`)
 		}
 	}
 	return out, nil
+}
+
+// PruneToolUsage deletes tool_usage ledger rows older than before.
+func (d *DB) PruneToolUsage(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.ExecContext(ctx, `DELETE FROM tool_usage WHERE ts < $1`, before)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

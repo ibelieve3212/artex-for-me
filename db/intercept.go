@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -399,4 +400,18 @@ func (d *DB) listInterceptsPage(taskID string, page, size int, filter InterceptA
 		out = append(out, r)
 	}
 	return out, total, rows.Err()
+}
+
+// PruneDecidedIntercepts deletes decided (non-pending) intercept_pending rows older than before.
+// Rows with status='pending' are never deleted so awaiting user approvals are untouched.
+func (d *DB) PruneDecidedIntercepts(ctx context.Context, before time.Time) (int64, error) {
+	res, err := d.ExecContext(ctx, `
+DELETE FROM intercept_pending
+WHERE status <> 'pending'
+  AND COALESCE(decided_at, created_at) < $1`, before)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

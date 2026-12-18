@@ -76,6 +76,22 @@ const (
 	settingSideSnapshotHours          = "tasks.side_snapshot_retention_hours"
 	defaultSideSnapshotRetentionHours = 24
 
+	// settingInterceptRetentionDays 控制 intercept_pending 中已裁决记录（status <> 'pending'）
+	// 的保留天数。待审批记录（pending）永不自动删。0 = 关闭。默认 30 天。
+	settingInterceptRetentionDays = "tasks.intercept_retention_days"
+	defaultInterceptRetentionDays = 30
+
+	// settingServerLogsRetentionDays / settingServerLogsMaxRows 控制 server_logs 表的保留天数与行数封顶。
+	// 天数默认 14 天，行数默认 100000 条（任一设 0 表示不按该维度限制；都为 0 = 关闭）。
+	settingServerLogsRetentionDays = "tasks.server_logs_retention_days"
+	defaultServerLogsRetentionDays = 14
+	settingServerLogsMaxRows       = "tasks.server_logs_max_rows"
+	defaultServerLogsMaxRows       = 100000
+
+	// settingToolUsageRetentionDays 控制 tool_usage 账本的保留天数。0 = 关闭。默认 30 天。
+	settingToolUsageRetentionDays = "tasks.tool_usage_retention_days"
+	defaultToolUsageRetentionDays = 30
+
 	// 每 5 分钟扫一次。候选集已由 completed_at 在 SQL 里筛过，
 	// 频率更高才能在脚本狂 clone 时及时把已完成子目录滚掉。
 	workspaceRetentionInterval = 5 * time.Minute
@@ -584,6 +600,9 @@ func (m *Manager) startWorkspaceRetention() {
 		// 已终态意图的旁路会话快照（从未有过旁路提问的）：side_question_sessions 的
 		// 完整会话 JSONB 线上可占数 GB，意图收工后没人再续写，清掉给 PG 减负。
 		m.purgeTerminalSideSnapshots(context.Background())
+		// 辅助账本/审计表保留期清理（intercept_pending 已裁决行、server_logs、tool_usage），
+		// 防止长期运行下 PG 体积线性膨胀；每小时跑一次即可。
+		m.purgeAuxDBTables(context.Background())
 	}
 	sysPressure.RegisterDiskEmergencyHook(func(critical bool) {
 		clean(true, critical)
@@ -631,6 +650,72 @@ func (m *Manager) purgeTerminalSideSnapshots(ctx context.Context) int64 {
 		log.Printf("[workspace-retention] 已清理 %d 个终态意图的旁路会话快照（保留 %dh 以上、且从未有过旁路提问的）", n, hours)
 	}
 	return n
+}
+
+func (m *Manager) readRetentionInt(key string, def int) int {
+	if m == nil || m.pg == nil {
+		return def
+	}
+	v, ok, err := m.pg.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 {
+		return def
+	}
+	return n
+}
+
+var (
+	auxDBPruneMu   sync.Mutex
+	auxDBPruneLast time.Time
+)
+
+const auxDBPruneInterval = time.Hour
+
+// purgeAuxDBTables 按保留策略清理 intercept_pending（仅已裁决行）、server_logs 和 tool_usage，
+// 控制辅助表体积不随时间无限膨胀。节流为最多每小时执行一次。
+func (m *Manager) purgeAuxDBTables(ctx context.Context) {
+	if m == nil || m.pg == nil {
+		return
+	}
+	auxDBPruneMu.Lock()
+	if !auxDBPruneLast.IsZero() && time.Since(auxDBPruneLast) < auxDBPruneInterval {
+		auxDBPruneMu.Unlock()
+		return
+	}
+	auxDBPruneLast = time.Now()
+	auxDBPruneMu.Unlock()
+
+	now := time.Now()
+	if days := m.readRetentionInt(settingInterceptRetentionDays, defaultInterceptRetentionDays); days > 0 {
+		if n, err := m.pg.PruneDecidedIntercepts(ctx, now.AddDate(0, 0, -days)); err != nil {
+			log.Printf("[workspace-retention] 清理过期拦截记录失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 条已裁决的拦截记录（超过 %d 天）", n, days)
+		}
+	}
+	logDays := m.readRetentionInt(settingServerLogsRetentionDays, defaultServerLogsRetentionDays)
+	logMax := m.readRetentionInt(settingServerLogsMaxRows, defaultServerLogsMaxRows)
+	if logDays > 0 || logMax > 0 {
+		var before time.Time
+		if logDays > 0 {
+			before = now.AddDate(0, 0, -logDays)
+		}
+		if n, err := m.pg.PruneServerLogs(ctx, before, logMax); err != nil {
+			log.Printf("[workspace-retention] 清理过期服务日志失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 条过期/超额服务日志（保留 %d 天 / 最多 %d 条）", n, logDays, logMax)
+		}
+	}
+	if days := m.readRetentionInt(settingToolUsageRetentionDays, defaultToolUsageRetentionDays); days > 0 {
+		if n, err := m.pg.PruneToolUsage(ctx, now.AddDate(0, 0, -days)); err != nil {
+			log.Printf("[workspace-retention] 清理过期工具调用统计失败: %v", err)
+		} else if n > 0 {
+			log.Printf("[workspace-retention] 已清理 %d 条过期工具调用记录（超过 %d 天）", n, days)
+		}
+	}
 }
 
 // workerTranscriptRetentionDays 读取过期 worker 原始明细的保留天数（0 = 永久保留，默认 0）。

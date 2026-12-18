@@ -52,12 +52,24 @@ func TestAuditAllowDropsSnapshot(t *testing.T) {
 		t.Fatalf("allow lost decision metadata: %+v", a)
 	}
 
-	// A denial is rare and worth the full context, so it keeps its snapshot.
+	// A non-rule denial (e.g. model judge deny without rule name) keeps its snapshot.
 	denied := []byte(`{"path":"b"}`)
 	trace.Start("call-b", "Write", denied)
 	d := auditFor(WithCall(ctx, "Write", denied), Decision{Action: "deny"}, denied, "denied")
 	if len(d.Context) == 0 || d.Context[0].Text != "prior message" || d.UserMessage == "" {
-		t.Fatalf("deny lost the snapshot: %+v", d)
+		t.Fatalf("model/manual deny lost the snapshot: %+v", d)
+	}
+
+	// A pure rule denial (RuleName set, no ModelInput) drops the heavy replay snapshot
+	// to avoid bloating intercept_pending TOAST with tens of KB per denied Bash call.
+	ruleDenied := []byte(`{"command":"rm -rf /"}`)
+	trace.Start("call-c", "Bash", ruleDenied)
+	rd := auditFor(WithCall(ctx, "Bash", ruleDenied), Decision{Action: "deny", RuleName: "block-rm", Message: "blocked"}, ruleDenied, "denied")
+	if rd.UserMessage != "" || rd.UserTruncated || rd.Context != nil || rd.ContextTruncated {
+		t.Fatalf("rule deny kept the heavy replay snapshot: %+v", rd)
+	}
+	if rd.RuleName != "block-rm" || rd.EffectiveAction != "deny" || rd.ExecutionStatus != "not_executed" || rd.InitialReason != "blocked" {
+		t.Fatalf("rule deny lost decision metadata: %+v", rd)
 	}
 }
 
