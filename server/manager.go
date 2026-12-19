@@ -435,6 +435,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureTriggerRunsTable(); err != nil {
 		log.Printf("[trigger_runs] create table: %v", err)
 	}
+	if err := pg.BackfillConversationTaskIDs(); err != nil {
+		log.Printf("[conversations] backfill task_id: %v", err)
+	}
 	if err := pg.EnsureLLMRecordsTable(); err != nil {
 		log.Printf("[llmrec] create table: %v", err)
 	}

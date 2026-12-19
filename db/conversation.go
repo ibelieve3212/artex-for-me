@@ -185,6 +185,53 @@ func (d *DB) UpdateConversationProfile(id int64, llmProfileID *int64) error {
 	return tx.Commit()
 }
 
+// BackfillConversationTaskIDs fills historical conversations.task_id from
+// trigger_runs, finding_checks, finding_retests, and finding-titled kb_curator
+// rows so older agent-handled task conversations expose a task jump link.
+// Safe to call idempotently on startup.
+func (d *DB) BackfillConversationTaskIDs() error {
+	stmts := []string{
+		`UPDATE conversations c
+		 SET task_id = tr.task_id
+		 FROM (
+		     SELECT DISTINCT ON (conversation_id) conversation_id, task_id
+		     FROM trigger_runs
+		     WHERE conversation_id IS NOT NULL AND task_id > 0
+		     ORDER BY conversation_id, id DESC
+		 ) tr
+		 WHERE c.id = tr.conversation_id AND c.task_id IS NULL`,
+		`UPDATE conversations c
+		 SET task_id = f.task_id
+		 FROM finding_checks fc
+		 JOIN findings f ON f.id = fc.finding_id
+		 WHERE fc.conversation_id = c.id AND c.task_id IS NULL AND f.task_id IS NOT NULL AND f.task_id > 0`,
+		`UPDATE conversations c
+		 SET task_id = f.task_id
+		 FROM finding_retests fr
+		 JOIN findings f ON f.id = fr.finding_id
+		 WHERE fr.conversation_id = c.id AND c.task_id IS NULL AND f.task_id IS NOT NULL AND f.task_id > 0`,
+		`UPDATE conversations c
+		 SET task_id = f.task_id
+		 FROM findings f
+		 WHERE c.task_id IS NULL
+		   AND c.title ~ 'finding#[0-9]+'
+		   AND f.id = ((regexp_match(c.title, 'finding#([0-9]+)'))[1])::bigint
+		   AND f.task_id IS NOT NULL AND f.task_id > 0`,
+		`UPDATE conversations c
+		 SET task_id = t.id
+		 FROM tasks t
+		 WHERE c.task_id IS NULL
+		   AND c.title ~ 'task#[0-9]+'
+		   AND t.id = ((regexp_match(c.title, 'task#([0-9]+)'))[1])::bigint`,
+	}
+	for _, stmt := range stmts {
+		if _, err := d.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // ListConversations returns all threads, most-recently-updated first.
 func (d *DB) ListConversations() ([]*Conversation, error) {
 	rows, err := d.Query(`SELECT ` + convCols + ` FROM conversations

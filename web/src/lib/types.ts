@@ -765,6 +765,9 @@ export interface Conversation {
   running?: boolean; // live server state, returned with the conversation list
   agent_key: string;
   title: string;
+  task_id?: number;
+  webshell_session_id?: number;
+  c2_session_id?: number;
   llm_profile_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;

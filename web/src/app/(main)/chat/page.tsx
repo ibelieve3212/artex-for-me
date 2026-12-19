@@ -1,12 +1,14 @@
 "use client";
 
 import * as React from "react";
+import Link from "next/link";
 
 import {
   ArrowUpIcon,
   Bot,
   ChevronDownIcon,
   ChevronRightIcon,
+  ExternalLinkIcon,
   ListChecksIcon,
   Loader2Icon,
   MoreHorizontalIcon,
@@ -109,6 +111,14 @@ interface AgentGroup {
   runningCount: number;
 }
 
+function formatAgentLabel(agent: Agent | undefined, fallbackKey: string): string {
+  const key = agent?.key ?? fallbackKey;
+  if (key === "mainagent" && (!agent?.name || agent.name === "主")) {
+    return "主 Agent";
+  }
+  return agent?.name || key;
+}
+
 // groupByAgent buckets conversations by agent, preserving the incoming order
 // both inside a group and across groups. The server already sorts by updated_at
 // DESC, so first-appearance order == most-recently-active group first.
@@ -119,7 +129,7 @@ function groupByAgent(conversations: Conversation[], agentByKey: Map<string, Age
     if (!group) {
       group = {
         key: conversation.agent_key,
-        name: agentByKey.get(conversation.agent_key)?.name || conversation.agent_key,
+        name: formatAgentLabel(agentByKey.get(conversation.agent_key), conversation.agent_key),
         conversations: [],
         runningCount: 0,
       };
@@ -429,7 +439,7 @@ function DraftChat({
             <SelectItem key={a.key} value={a.key}>
               <span className="flex items-center gap-2">
                 <Bot className="size-3.5" />
-                {a.name}
+                {formatAgentLabel(a, a.key)}
                 {!a.builtin && (
                   <Badge variant="outline" className="px-1 py-0 text-[9px]">
                     自定义
@@ -450,7 +460,7 @@ function DraftChat({
         <div className="bg-primary/10 flex size-12 items-center justify-center rounded-full">
           <Bot className="text-primary size-6" />
         </div>
-        <div className="text-sm font-medium">开始和「{agent?.name ?? "Agent"}」对话</div>
+        <div className="text-sm font-medium">开始和「{agent ? formatAgentLabel(agent, agent.key) : "Agent"}」对话</div>
         {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
       </div>
 
@@ -759,18 +769,28 @@ function ChatView({
     }
   }
 
+  const agentLabel = formatAgentLabel(agent, conv.agent_key);
+
   return (
-    <SideQuestionWorkspace side={side} label={agent?.name ?? conv.agent_key} composerLayout="inline">
-      {/* header: which agent + live + token meta */}
+    <SideQuestionWorkspace side={side} label={agentLabel} composerLayout="inline">
+      {/* header: which agent + task link + live + token meta */}
       <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
         <Bot className="text-muted-foreground size-4 shrink-0" />
-        <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agent?.name ?? conv.agent_key}</span>
+        <span className="min-w-0 max-w-48 truncate text-sm font-medium">{agentLabel}</span>
         <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">{conv.agent_key}</span>
         {agent && !agent.builtin && (
           <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
             自定义
           </Badge>
         )}
+        {conv.task_id ? (
+          <Button variant="outline" size="sm" asChild className="h-6 shrink-0 gap-1 px-2 text-xs">
+            <Link href={`/function/tasks/detail?id=${conv.task_id}`} title={`跳转到任务 #${conv.task_id} 详情`}>
+              <span>任务 #{conv.task_id}</span>
+              <ExternalLinkIcon className="size-3" />
+            </Link>
+          </Button>
+        ) : null}
         {agent?.description && (
           <span className="text-muted-foreground min-w-0 truncate text-xs">{agent.description}</span>
         )}
@@ -797,7 +817,7 @@ function ChatView({
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
           {messages.length === 0 && !running ? (
             <div className="text-muted-foreground py-10 text-center text-sm">
-              开始和「{agent?.name ?? conv.agent_key}」对话
+              开始和「{agentLabel}」对话
             </div>
           ) : (
             <>
@@ -920,42 +940,61 @@ const ConversationItem = React.memo(function ConversationItem({
           className="border-input bg-background min-w-0 flex-1 rounded-md border px-2 py-1 text-sm"
         />
       ) : (
-        <button
-          type="button"
-          onClick={() => onSelect(conv.id)}
-          onDoubleClick={() => onStartRename(conv)}
-          title="双击重命名"
-          className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
-        >
-          <div className="flex min-w-0 items-center gap-1.5">
-            {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label="已置顶" />}
-            <div className="truncate text-sm">{conv.title || "新对话"}</div>
-            {conv.running ? (
-              <Badge variant="secondary" className="shrink-0 gap-1" title="Agent 正在运行">
-                <Spinner className="size-3" aria-hidden="true" />
-                运行中
-              </Badge>
-            ) : null}
-          </div>
-          <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-[11px]">
-            {showAgent && (
-              <>
-                <Bot className="size-3 shrink-0" />
-                <span className="min-w-0 truncate">{agent?.name ?? conv.agent_key}</span>
-                <span className="shrink-0">·</span>
-              </>
-            )}
-            <span className="shrink-0">
-              {new Date(conv.created_at).toLocaleDateString("zh-CN", {
-                month: "numeric",
-                day: "numeric",
-                hour: "2-digit",
-                minute: "2-digit",
-              })}
-            </span>
-            <span className="shrink-0 opacity-60">#{conv.id}</span>
-          </div>
-        </button>
+        <div className="flex min-w-0 flex-1 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={() => onSelect(conv.id)}
+            onDoubleClick={() => onStartRename(conv)}
+            title="双击重命名"
+            className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              {pinned && <PinIcon className="text-primary size-3 shrink-0" aria-label="已置顶" />}
+              <div className="truncate text-sm">{conv.title || "新对话"}</div>
+              {conv.running ? (
+                <Badge variant="secondary" className="shrink-0 gap-1" title="Agent 正在运行">
+                  <Spinner className="size-3" aria-hidden="true" />
+                  运行中
+                </Badge>
+              ) : null}
+            </div>
+            <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-[11px]">
+              {showAgent && (
+                <>
+                  <Bot className="size-3 shrink-0" />
+                  <span className="min-w-0 truncate">{formatAgentLabel(agent, conv.agent_key)}</span>
+                  <span className="shrink-0">·</span>
+                </>
+              )}
+              <span className="shrink-0">
+                {new Date(conv.created_at).toLocaleDateString("zh-CN", {
+                  month: "numeric",
+                  day: "numeric",
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+              </span>
+              {conv.task_id ? <span className="text-primary/80 shrink-0">任务#{conv.task_id}</span> : null}
+              <span className="shrink-0 opacity-60">#{conv.id}</span>
+            </div>
+          </button>
+          {conv.task_id ? (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              asChild
+              className="text-muted-foreground hover:text-primary shrink-0"
+              title={`跳转到任务 #${conv.task_id} 详情`}
+            >
+              <Link
+                href={`/function/tasks/detail?id=${conv.task_id}`}
+                aria-label={`跳转到任务 #${conv.task_id} 详情`}
+              >
+                <ExternalLinkIcon className="size-3.5" />
+              </Link>
+            </Button>
+          ) : null}
+        </div>
       )}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
@@ -970,6 +1009,14 @@ const ConversationItem = React.memo(function ConversationItem({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
           <DropdownMenuGroup>
+            {conv.task_id ? (
+              <DropdownMenuItem asChild>
+                <Link href={`/function/tasks/detail?id=${conv.task_id}`}>
+                  <ExternalLinkIcon />
+                  查看任务 #{conv.task_id}
+                </Link>
+              </DropdownMenuItem>
+            ) : null}
             <DropdownMenuItem onSelect={() => onStartRename(conv)}>
               <PencilIcon />
               重命名
@@ -1198,9 +1245,12 @@ export default function ChatPage() {
     [visibleConversations, agentByKey],
   );
   // conversation agents: custom agents + conversational built-ins (role=assistant,
-  // e.g. Auto / 渗透测试). The orchestration built-ins (goals/planner/mainagent/worker)
-  // are task-specific and stay hidden from the chat page.
-  const chatAgents = React.useMemo(() => agents.filter((a) => !a.builtin || a.role === "assistant"), [agents]);
+  // e.g. Auto / 渗透测试) + mainagent (role=main). Internal orchestration built-ins
+  // (goals/planner/worker) stay hidden from the chat page.
+  const chatAgents = React.useMemo(
+    () => agents.filter((a) => !a.builtin || a.role === "assistant" || a.role === "main" || a.key === "mainagent"),
+    [agents],
+  );
   const agentFilterOptions = React.useMemo(() => {
     const counts = new Map<string, number>();
     for (const conversation of convs) {
@@ -1210,7 +1260,7 @@ export default function ChatPage() {
     const keys = new Set([...chatAgents.map((agent) => agent.key), ...counts.keys()]);
     if (agentFilter !== null) keys.add(agentFilter);
     return [...keys]
-      .map((key) => ({ key, name: agentByKey.get(key)?.name || key, count: counts.get(key) ?? 0 }))
+      .map((key) => ({ key, name: formatAgentLabel(agentByKey.get(key), key), count: counts.get(key) ?? 0 }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
   }, [convs, chatAgents, agentByKey, agentFilter]);
   const conversationCountLabel =

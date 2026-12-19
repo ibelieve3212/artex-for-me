@@ -71,12 +71,13 @@ func (d *DB) CreateFindingCheck(ctx context.Context, findingID int64, kind strin
 	}
 	defer tx.Rollback()
 	var title string
+	var taskID sql.NullInt64
 	var snapshot []byte
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'),
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'), f.task_id,
 	jsonb_build_object('finding', to_jsonb(f),
 	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE a.id IN (SELECT (v)::bigint FROM jsonb_array_elements_text(f.asset_ids) AS v WHERE v ~ '^[0-9]+$')), '[]'::jsonb),
 	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
-	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot)
+	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &taskID, &snapshot)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -91,8 +92,8 @@ func (d *DB) CreateFindingCheck(ctx context.Context, findingID int64, kind strin
 	if runes := []rune(title); len(runes) > 100 {
 		title = string(runes[:100])
 	}
-	conv, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title) VALUES ($1,$2) RETURNING `+convCols,
-		FindingVerifierAgentKey, fmt.Sprintf("验证 #%d · %s", findingID, title)))
+	conv, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title,task_id) VALUES ($1,$2,NULLIF($3,0)::bigint) RETURNING `+convCols,
+		FindingVerifierAgentKey, fmt.Sprintf("验证 #%d · %s", findingID, title), taskID.Int64))
 	if err != nil {
 		return nil, nil, false, err
 	}

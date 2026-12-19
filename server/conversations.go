@@ -937,7 +937,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		}
 	}
 	if c == nil {
-		created, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+		created, err := pg.CreateTaskConversation(item.agentKey, firstLine(item.title, 60), item.taskID)
 		if err != nil {
 			log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 			reason = err.Error()
