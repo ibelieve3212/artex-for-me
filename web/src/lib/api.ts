@@ -99,6 +99,7 @@ import type {
   TaskConstraint,
   TaskGoal,
   TaskLLMResolutions,
+  TaskMainSession,
   PendingScopeRow,
   PendingScopeSummary,
   TaskNode,
@@ -1340,6 +1341,9 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
+  // Task-level main-agent conversation segments (stored in each task's activity stream).
+  taskMainSessions: () =>
+    get<{ items: TaskMainSession[] }>("/task-main-sessions").then((r) => arr(r.items)),
   createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
     post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
   updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>

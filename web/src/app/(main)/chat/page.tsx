@@ -60,7 +60,7 @@ import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
+import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile, TaskMainSession } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
@@ -856,6 +856,403 @@ function ChatView({
   );
 }
 
+// TaskMainSessionItem is one task-level 主 Agent conversation row in the left rail
+// (stored in the task's activity stream, not the conversations table).
+const TaskMainSessionItem = React.memo(function TaskMainSessionItem({
+  session,
+  active,
+  onSelect,
+}: {
+  session: TaskMainSession;
+  active: boolean;
+  onSelect: (session: TaskMainSession) => void;
+}) {
+  const title = session.task_title || `任务 #${session.task_id}`;
+  return (
+    <div
+      className={cn(
+        "group flex min-w-0 items-center gap-1 rounded-md pr-1 transition-colors",
+        active ? "bg-accent text-accent-foreground" : "hover:bg-accent/50",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => onSelect(session)}
+        className="min-w-0 flex-1 rounded-md px-2 py-1.5 text-left"
+        title={title}
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          <div className="truncate text-sm">
+            {title}
+            {session.seg > 0 ? ` · 会话 #${session.seg + 1}` : ""}
+          </div>
+          {session.running ? (
+            <Badge variant="secondary" className="shrink-0 gap-1" title="主 Agent 正在运行">
+              <Spinner className="size-3" aria-hidden="true" />
+              运行中
+            </Badge>
+          ) : null}
+        </div>
+        <div className="text-muted-foreground flex min-w-0 items-center gap-1 text-[11px]">
+          <span className="shrink-0">
+            {new Date(session.last_at).toLocaleDateString("zh-CN", {
+              month: "numeric",
+              day: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            })}
+          </span>
+          <span className="shrink-0">· {session.user_turns} 轮对话</span>
+          <span className="shrink-0 opacity-60">任务#{session.task_id}</span>
+        </div>
+      </button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        asChild
+        className="text-muted-foreground hover:text-primary shrink-0"
+        title={`跳转到任务 #${session.task_id} 详情`}
+      >
+        <Link
+          href={`/function/tasks/detail?id=${session.task_id}`}
+          aria-label={`跳转到任务 #${session.task_id} 详情`}
+        >
+          <ExternalLinkIcon className="size-3.5" />
+        </Link>
+      </Button>
+    </div>
+  );
+});
+
+// TaskMainChatView is the right pane for one task's main-agent conversation segment:
+// reads/writes the task's activity stream (worker="mainagent") and lets the user
+// continue the conversation exactly like the task detail 主 Agent console.
+function TaskMainChatView({
+  taskId,
+  seg,
+  taskTitle,
+}: {
+  taskId: number;
+  seg: number;
+  taskTitle?: string;
+}) {
+  const taskIdStr = String(taskId);
+  const sessionKey = `main:${seg}`;
+  const approvalFocus = useApprovalFocus({ taskId: taskIdStr });
+  const [messages, setMessages] = React.useState<Activity[]>([]);
+  const [running, setRunning] = React.useState(false);
+  const [input, setInput] = React.useState("");
+  const [sending, setSending] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
+  const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
+  const [uploading, setUploading] = React.useState(false);
+  const [historyLoaded, setHistoryLoaded] = React.useState(false);
+  const [hasMore, setHasMore] = React.useState(false);
+  const earliestRef = React.useRef(0);
+  const hasMoreRef = React.useRef(false);
+  const loadingMoreRef = React.useRef(false);
+  const side = useSideQuestions(`/api/tasks/${taskIdStr}/chat`);
+
+  const fetchDetail = React.useCallback(
+    (seq: number) => api.activityDetail(seq, taskIdStr).then((r) => r.detail ?? ""),
+    [taskIdStr],
+  );
+
+  const refreshLatest = React.useCallback(async () => {
+    try {
+      const r = await api.activityHistory(taskIdStr, sessionKey, 0, HISTORY_PAGE);
+      if (r.items.length) setMessages((prev) => mergeActivities(prev, r.items));
+      if (!earliestRef.current && r.items.length) earliestRef.current = r.items[0].seq;
+    } catch {
+      /* transient — next poll retries */
+    }
+  }, [taskIdStr, sessionKey]);
+
+  // Initial history load for this task/segment.
+  React.useEffect(() => {
+    let live = true;
+    earliestRef.current = 0;
+    hasMoreRef.current = false;
+    setHasMore(false);
+    setMessages([]);
+    setHistoryLoaded(false);
+    setRunning(false);
+    api
+      .activityHistory(taskIdStr, sessionKey, 0, HISTORY_PAGE)
+      .then((r) => {
+        if (!live) return;
+        setMessages((cur) => mergeActivities(r.items, cur));
+        earliestRef.current = r.items[0]?.seq ?? 0;
+        hasMoreRef.current = r.hasMore;
+        setHasMore(r.hasMore);
+        setHistoryLoaded(true);
+      })
+      .catch(() => {
+        if (live) setHistoryLoaded(true);
+      });
+    return () => {
+      live = false;
+    };
+  }, [taskIdStr, sessionKey]);
+
+  // Authoritative running state (task-level main-agent lock).
+  React.useEffect(() => {
+    let live = true;
+    const check = async () => {
+      try {
+        const { running: isRunning } = await api.chatStatus(taskIdStr);
+        if (live) setRunning(isRunning);
+      } catch {
+        /* keep last value */
+      }
+    };
+    void check();
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void check();
+    }, 3000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [taskIdStr]);
+
+  // While running, refresh the latest history page so streamed steps appear.
+  React.useEffect(() => {
+    if (!running) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      if (live) await refreshLatest();
+      if (live) timer = setTimeout(() => void tick(), 1000);
+    };
+    void tick();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [running, refreshLatest]);
+
+  const loadFocusPage = React.useCallback(
+    (before: number) => api.activityHistory(taskIdStr, sessionKey, before, HISTORY_PAGE),
+    [taskIdStr, sessionKey],
+  );
+  const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
+    setMessages((prev) => mergeActivities(page.items, prev));
+    earliestRef.current = page.items[0]?.seq ?? earliestRef.current;
+    hasMoreRef.current = page.hasMore;
+    setHasMore(page.hasMore);
+  }, []);
+  const focusHistory = useApprovalHistory(approvalFocus.state?.source, historyLoaded, messages, loadFocusPage, mergeFocusPage);
+
+  // Transcript auto-scroll + scroll-up older history (same behavior as ChatView).
+  const contentRef = React.useRef<HTMLDivElement | null>(null);
+  const atBottomRef = React.useRef(true);
+  const viewport = React.useCallback(
+    () => (contentRef.current?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null,
+    [],
+  );
+  const loadEarlier = React.useCallback(async () => {
+    if (loadingMoreRef.current || !hasMoreRef.current) return;
+    const vp = viewport();
+    if (!vp) return;
+    loadingMoreRef.current = true;
+    const prevH = vp.scrollHeight;
+    const prevTop = vp.scrollTop;
+    try {
+      const r = await api.activityHistory(taskIdStr, sessionKey, earliestRef.current, HISTORY_PAGE);
+      if (r.items.length) {
+        setMessages((prev) => mergeActivities(r.items, prev));
+        earliestRef.current = r.items[0].seq;
+      }
+      hasMoreRef.current = r.hasMore;
+      setHasMore(r.hasMore);
+      requestAnimationFrame(() => {
+        const v = viewport();
+        if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
+      });
+    } catch {
+      /* transient — a later scroll retries */
+    } finally {
+      loadingMoreRef.current = false;
+    }
+  }, [taskIdStr, sessionKey, viewport]);
+  React.useEffect(() => {
+    const vp = viewport();
+    if (!vp) return;
+    const onScroll = () => {
+      if (approvalFocus.state && !focusHistory.ready) return;
+      atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
+      if (vp.scrollTop <= 80) void loadEarlier();
+    };
+    vp.addEventListener("scroll", onScroll, { passive: true });
+    return () => vp.removeEventListener("scroll", onScroll);
+  }, [viewport, loadEarlier, approvalFocus.state, focusHistory.ready]);
+  React.useLayoutEffect(() => {
+    const vp = viewport();
+    if (vp) {
+      vp.scrollTop = vp.scrollHeight;
+      atBottomRef.current = true;
+    }
+  }, [taskIdStr, sessionKey, viewport]);
+  React.useLayoutEffect(() => {
+    if (approvalFocus.state || !atBottomRef.current) return;
+    const vp = viewport();
+    if (vp) vp.scrollTop = vp.scrollHeight;
+  }, [messages, running, viewport, approvalFocus.state]);
+
+  const tokenTotal = React.useMemo(() => {
+    let i = 0,
+      o = 0,
+      cr = 0;
+    let li = 0,
+      lo = 0,
+      lcr = 0;
+    let turns = 0;
+    for (const a of messages) {
+      if (a.kind === "result") {
+        i += a.input_tokens ?? 0;
+        o += a.output_tokens ?? 0;
+        cr += a.cache_read_tokens ?? 0;
+        li = lo = lcr = 0;
+      } else if (a.kind === "usage") {
+        turns += 1;
+        li = a.input_tokens ?? 0;
+        lo = a.output_tokens ?? 0;
+        lcr = a.cache_read_tokens ?? 0;
+      }
+    }
+    const I = i + li,
+      O = o + lo,
+      CR = cr + lcr;
+    return { i: I, o: O, cr: CR, turns, any: I + O + CR > 0 };
+  }, [messages]);
+
+  async function pickFiles(files: File[]) {
+    if (files.length === 0) return;
+    setUploading(true);
+    try {
+      const r = await api.chatUpload("task", taskIdStr, files);
+      setAttachments((prev) => [...prev, ...r.attachments]);
+    } catch (e) {
+      toast.error("上传失败：" + (e as Error).message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function send() {
+    const msg = input.trim();
+    const atts = attachments;
+    if (side.handleCommand(msg, () => setInput(""))) return;
+    if ((!msg && atts.length === 0) || sending || running) return;
+    setSending(true);
+    setInput("");
+    setAttachments([]);
+    try {
+      const { mode } = await api.chat(msg, taskIdStr, atts.length ? atts : undefined, seg);
+      if (mode === "llm") {
+        setRunning(true);
+      } else {
+        await refreshLatest();
+      }
+    } catch (e) {
+      toast.error("发送失败：" + (e as Error).message);
+      setInput(msg);
+      setAttachments(atts);
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function stop() {
+    if (stopping) return;
+    setStopping(true);
+    try {
+      await api.stopChat(taskIdStr);
+    } catch (e) {
+      toast.error("停止失败：" + (e as Error).message);
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  return (
+    <SideQuestionWorkspace side={side} label="主 Agent" composerLayout="inline">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+        <Bot className="text-muted-foreground size-4 shrink-0" />
+        <span className="min-w-0 max-w-48 truncate text-sm font-medium">主 Agent</span>
+        <span className="text-muted-foreground hidden shrink-0 font-mono text-xs sm:inline">mainagent</span>
+        <Button variant="outline" size="sm" asChild className="h-6 shrink-0 gap-1 px-2 text-xs">
+          <Link href={`/function/tasks/detail?id=${taskId}`} title={`跳转到任务 #${taskId} 详情`}>
+            <span>任务 #{taskId}</span>
+            <ExternalLinkIcon className="size-3" />
+          </Link>
+        </Button>
+        {seg > 0 && (
+          <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+            会话 #{seg + 1}
+          </Badge>
+        )}
+        {taskTitle && <span className="text-muted-foreground min-w-0 truncate text-xs">{taskTitle}</span>}
+        {running && <LiveBadge />}
+        <SideQuestionButton side={side} />
+        <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
+          {tokenTotal.turns > 0 && (
+            <span title="agent 循环轮次（模型调用次数）" className="tabular-nums">
+              {tokenTotal.turns} 轮
+            </span>
+          )}
+          {tokenTotal.any && (
+            <span title="input / cache(read) / output tokens" className="min-w-0 truncate tabular-nums">
+              input {fmtTokens(tokenTotal.i)} · cache {fmtTokens(tokenTotal.cr)} · output {fmtTokens(tokenTotal.o)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
+
+      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+        <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+          {messages.length === 0 && !running ? (
+            <div className="text-muted-foreground py-10 text-center text-sm">开始和「主 Agent」对话</div>
+          ) : (
+            <>
+              {hasMore && (
+                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">向上滚动加载更早的消息…</div>
+              )}
+              <Transcript
+                activity={messages}
+                live={running}
+                chat
+                fetchDetail={fetchDetail}
+                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+              />
+            </>
+          )}
+        </div>
+      </ScrollArea>
+
+      <Composer
+        value={input}
+        onChange={setInput}
+        onSend={send}
+        disabled={running || sending}
+        allowBtw
+        placeholder={running ? "主 Agent 正在回复，可输入 /btw 提问…" : "给主 Agent 发消息，@ 引用记录，Enter 发送"}
+        running={running}
+        onStop={stop}
+        stopDisabled={stopping}
+        attachments={attachments}
+        onPickFiles={pickFiles}
+        onRemoveAttachment={(path) => setAttachments((p) => p.filter((x) => x.path !== path))}
+        uploading={uploading}
+      />
+    </SideQuestionWorkspace>
+  );
+}
+
 // ConversationItem is one row in the left rail: title, agent subtitle, inline
 // rename, pin marker, and a compact action menu. Rows nested under an agent
 // group drop the agent subtitle (showAgent=false) — the header already says it.
@@ -1093,11 +1490,14 @@ export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
+  const [taskMainSessions, setTaskMainSessions] = React.useState<TaskMainSession[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
+  const [selectedTaskMain, setSelectedTaskMain] = React.useState<{ taskId: number; seg: number } | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
   const selectConversation = React.useCallback((id: number | null) => {
+    setSelectedTaskMain(null);
     if (id !== selectedId) {
       const url = new URL(window.location.href);
       url.searchParams.delete("approval");
@@ -1106,6 +1506,10 @@ export default function ChatPage() {
     }
     setSelectedId(id);
   }, [selectedId]);
+  const selectTaskMain = React.useCallback((session: TaskMainSession) => {
+    setSelectedId(null);
+    setSelectedTaskMain({ taskId: session.task_id, seg: session.seg });
+  }, []);
 
   const [renamingId, setRenamingId] = React.useState<number | null>(null);
   const [renameText, setRenameText] = React.useState("");
@@ -1150,6 +1554,29 @@ export default function ChatPage() {
       .catch(() => {
         /* The conversation remains usable without profile labels. */
       });
+  }, []);
+
+  // Task-level main-agent conversations (stored in each task's activity stream).
+  // Refreshed at a slower cadence than the generic conversation list.
+  React.useEffect(() => {
+    let disposed = false;
+    const reload = async () => {
+      try {
+        const items = await api.taskMainSessions();
+        if (!disposed) setTaskMainSessions(items);
+      } catch {
+        /* keep last known list on transient failure */
+      }
+    };
+    void reload();
+    const timer = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      void reload();
+    }, 10000);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
@@ -1256,15 +1683,30 @@ export default function ChatPage() {
     for (const conversation of convs) {
       counts.set(conversation.agent_key, (counts.get(conversation.agent_key) ?? 0) + 1);
     }
+    if (taskMainSessions.length > 0) {
+      counts.set("mainagent", (counts.get("mainagent") ?? 0) + taskMainSessions.length);
+    }
     // Include historical sources even if their Agent has since been disabled or deleted.
     const keys = new Set([...chatAgents.map((agent) => agent.key), ...counts.keys()]);
     if (agentFilter !== null) keys.add(agentFilter);
     return [...keys]
       .map((key) => ({ key, name: formatAgentLabel(agentByKey.get(key), key), count: counts.get(key) ?? 0 }))
       .sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
-  }, [convs, chatAgents, agentByKey, agentFilter]);
+  }, [convs, taskMainSessions, chatAgents, agentByKey, agentFilter]);
+  // Task main-agent sessions belong to the 主 Agent lane: show them on "all" or the
+  // explicit mainagent filter (hidden in multi-select mode, since they can't be bulk-deleted here).
+  const filteredTaskMainSessions = React.useMemo(
+    () =>
+      selectionMode || (agentFilter !== null && agentFilter !== "mainagent") ? [] : taskMainSessions,
+    [selectionMode, agentFilter, taskMainSessions],
+  );
+  const totalVisibleCount = convs.length + taskMainSessions.length;
   const conversationCountLabel =
-    agentFilter === null ? `共 ${convs.length} 个` : `${filteredConversations.length} / ${convs.length} 个`;
+    agentFilter === null
+      ? `共 ${totalVisibleCount} 个`
+      : agentFilter === "mainagent"
+        ? `${filteredConversations.length + filteredTaskMainSessions.length} / ${totalVisibleCount} 个`
+        : `${filteredConversations.length} / ${convs.length} 个`;
 
   function changeAgentFilter(key: string | null) {
     setAgentFilter(key);
@@ -1478,10 +1920,32 @@ export default function ChatPage() {
             className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
           >
             <div className="flex min-w-0 flex-col gap-0.5 p-2">
-              {filteredConversations.length === 0 && (
+              {filteredConversations.length === 0 && filteredTaskMainSessions.length === 0 && (
                 <p className="text-muted-foreground px-2 py-6 text-center text-xs">
                   {agentFilter === null ? "暂无对话" : "该 Agent 暂无对话"}
                 </p>
+              )}
+              {filteredTaskMainSessions.length > 0 && (
+                <>
+                  <div className="text-muted-foreground flex min-w-0 items-center gap-1.5 px-1.5 py-1 text-[11px] font-medium">
+                    <Bot className="size-3 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">主 Agent · 任务会话</span>
+                    <span className="shrink-0 tabular-nums opacity-60">{filteredTaskMainSessions.length}</span>
+                  </div>
+                  {filteredTaskMainSessions.map((session) => (
+                    <TaskMainSessionItem
+                      key={`${session.task_id}:${session.seg}`}
+                      session={session}
+                      active={
+                        selectedTaskMain?.taskId === session.task_id && selectedTaskMain?.seg === session.seg
+                      }
+                      onSelect={selectTaskMain}
+                    />
+                  ))}
+                  {(pinnedConversations.length > 0 || agentGroups.length > 0) && (
+                    <div className="bg-border my-1 h-px" />
+                  )}
+                </>
               )}
               {pinnedConversations.map((c) => (
                 <ConversationItem
@@ -1555,7 +2019,18 @@ export default function ChatPage() {
 
         {/* right: chat view */}
         <div className="bg-card flex min-w-0 flex-col overflow-hidden rounded-lg border">
-          {selected ? (
+          {selectedTaskMain ? (
+            <TaskMainChatView
+              key={`${selectedTaskMain.taskId}:${selectedTaskMain.seg}`}
+              taskId={selectedTaskMain.taskId}
+              seg={selectedTaskMain.seg}
+              taskTitle={
+                taskMainSessions.find(
+                  (s) => s.task_id === selectedTaskMain.taskId && s.seg === selectedTaskMain.seg,
+                )?.task_title
+              }
+            />
+          ) : selected ? (
             <ChatView
               key={selected.id}
               conv={selected}

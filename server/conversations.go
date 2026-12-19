@@ -51,6 +51,36 @@ type conversationListItem struct {
 	Running bool `json:"running"`
 }
 
+// taskMainSessionListItem adds the live busy flag to a task main-agent session.
+type taskMainSessionListItem struct {
+	db.TaskMainSession
+	Running bool `json:"running"`
+}
+
+// taskMainSessions lists every active task's main-agent conversation segments
+// (activity.worker='mainagent') so the chat page's 主 Agent filter can show them.
+func (s *Server) taskMainSessions(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	rows, err := pg.ListTaskMainSessions()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	items := make([]taskMainSessionListItem, 0, len(rows))
+	s.chatMu.Lock()
+	for _, row := range rows {
+		items = append(items, taskMainSessionListItem{
+			TaskMainSession: row,
+			Running:         s.chatBusy[strconv.FormatInt(row.TaskID, 10)],
+		})
+	}
+	s.chatMu.Unlock()
+	writeJSON(w, 200, map[string]any{"items": items})
+}
+
 func (s *Server) pgListConversations(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {

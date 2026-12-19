@@ -775,6 +775,16 @@ export interface Conversation {
   updated_at: string;
 }
 
+// Task-level main-agent conversation segment (task detail's 主 Agent console).
+export interface TaskMainSession {
+  task_id: number;
+  task_title: string;
+  seg: number;
+  user_turns: number;
+  last_at: string;
+  running?: boolean;
+}
+
 // ---- Backend logs (/logs page) ----
 export interface LogLine {
   seq: number;
