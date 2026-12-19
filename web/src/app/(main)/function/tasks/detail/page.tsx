@@ -212,6 +212,7 @@ function TaskDetailInner() {
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [scopePendingCount, setScopePendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
 
@@ -225,14 +226,24 @@ function TaskDetailInner() {
   React.useEffect(() => {
     let alive = true;
     const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
+      Promise.all([
+        api
+          .interceptTask(id)
+          .then((rows) => {
+            if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+          })
+          .catch(() => {
+            // Polling is best-effort; the next interval retries automatically.
+          }),
+        api
+          .pendingScopeSummary(id)
+          .then((sum) => {
+            if (alive) setScopePendingCount(sum.planner);
+          })
+          .catch(() => {
+            // Best-effort polling.
+          }),
+      ]);
     void load();
     const t = setInterval(load, 5000);
     return () => {
@@ -403,9 +414,14 @@ function TaskDetailInner() {
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
-                {t.value === "intercept" && interceptPendingCount > 0 && (
+                {t.value === "overview" && scopePendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
-                    {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
+                    {scopePendingCount > 99 ? "99+" : scopePendingCount}
+                  </span>
+                )}
+                {t.value === "intercept" && interceptPendingCount + scopePendingCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
+                    {interceptPendingCount + scopePendingCount > 99 ? "99+" : interceptPendingCount + scopePendingCount}
                   </span>
                 )}
               </TabsTrigger>

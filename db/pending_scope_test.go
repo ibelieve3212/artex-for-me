@@ -317,3 +317,39 @@ func TestUpsertPendingScopeHitsCapped(t *testing.T) {
 		t.Errorf("hits=%d，期望封顶 99", rows[0].Hits)
 	}
 }
+
+// TestNormalizePendingScopeSourceAndAutoApproveGuard 验证来源归一化与公共设施/类型护栏（无 DB 依赖）。
+func TestNormalizePendingScopeSourceAndAutoApproveGuard(t *testing.T) {
+	if got := NormalizePendingScopeSource("", "自动入范围时被归属校验拦下"); got != PendingSourceAutoGuard {
+		t.Fatalf("期望 auto_guard，实际 %q", got)
+	}
+	if got := NormalizePendingScopeSource("", "侦察发现范围外网段"); got != PendingSourceReconCIDR {
+		t.Fatalf("期望 recon_cidr，实际 %q", got)
+	}
+	if got := NormalizePendingScopeSource("", "同运营方关联域名"); got != PendingSourcePlanner {
+		t.Fatalf("期望 planner，实际 %q", got)
+	}
+	if !IsNoisePendingSource("", "自动入范围时被归属校验拦下") {
+		t.Fatal("自动归属拦截应识别为噪音")
+	}
+	if IsNoisePendingSource(PendingSourcePlanner, "同运营方关联域名") {
+		t.Fatal("Planner 主动申请不应识别为噪音")
+	}
+
+	var nilStore *AssetStore
+	if ok, _ := nilStore.ShouldAutoApprovePlannerScope(1, "root_domain", "example.com", ""); ok {
+		t.Fatal("空 reason 不应自动放行")
+	}
+	if ok, _ := nilStore.ShouldAutoApprovePlannerScope(1, "cidr", "10.0.3.0/24", "扫网段"); ok {
+		t.Fatal("cidr 网段不应自动放行")
+	}
+	if ok, _ := nilStore.ShouldAutoApprovePlannerScope(1, "ip", "10.0.3.0/24", "伪装 ip 的网段"); ok {
+		t.Fatal("带斜杠的 ip 网段不应自动放行")
+	}
+	if ok, _ := nilStore.ShouldAutoApprovePlannerScope(1, "subdomain", "foo.amazonaws.com", "公共云域名"); ok {
+		t.Fatal("公共基础设施域名不应自动放行")
+	}
+	if ok, _ := nilStore.ShouldAutoApprovePlannerScope(1, "company", "acme", "公司范围"); ok {
+		t.Fatal("company 类型不应自动放行")
+	}
+}

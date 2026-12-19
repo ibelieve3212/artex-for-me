@@ -122,10 +122,10 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 		// 比静默丢弃有用 —— 静默丢弃的话人永远不知道漏了什么。
 		// 域名类不登记：跨域的域名已经在 add_task_scope 那条路上有审批，
 		// 这里再登记一遍会重复刷。
-		if strings.TrimSpace(ip) != "" {
-			if seg := cSegment24(ip); seg != "" {
-				created, err := s.UpsertPendingScope(taskID, "cidr", seg, "自动入范围时被归属校验拦下")
-				if err == nil && created {
+			if strings.TrimSpace(ip) != "" {
+				if seg := cSegment24(ip); seg != "" {
+					created, err := s.UpsertPendingScopeWithSource(taskID, "cidr", seg, "自动入范围时被归属校验拦下", PendingSourceAutoGuard)
+					if err == nil && created {
 					// 首次登记才推卡：重复发现只累计 hits，不然扫描每轮都刷一条。
 					// 推卡失败不影响主流程 —— 登记已经落表了。
 					_ = s.InsertPendingScopeActivity(taskID, []string{seg})

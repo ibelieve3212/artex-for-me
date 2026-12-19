@@ -508,19 +508,42 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 					added = append(added, map[string]any{"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net, "value": ts.Value, "company_id": ts.CompanyID})
 					continue
 				}
-				created, err := t.as.UpsertPendingScope(t.taskID, kind, val, a.Reason)
-				if err != nil {
-					errs[strconv.Itoa(i)] = err.Error()
+				// 护栏式自动放行：Planner 主动提交且理由非空的非公共云域名 / 单 IP，
+				// 在未超单任务配额时直接写入 task_scope(source='auto_approved') 放行并留痕；
+				// CIDR 网段、公共设施域名或超额请求仍转人工审批。
+				if ok, skipReason := t.as.ShouldAutoApprovePlannerScope(t.taskID, kind, val, a.Reason); ok {
+					autoReason := "自动授权：" + strings.TrimSpace(a.Reason)
+					ts, err := t.as.AddAgentScope(t.taskID, kind, val, autoReason, "auto_approved")
+					if err != nil {
+						errs[strconv.Itoa(i)] = err.Error()
+						continue
+					}
+					_ = t.as.InsertScopeApprovedActivity(t.taskID, []string{val}, true, a.Reason)
+					added = append(added, map[string]any{
+						"kind": ts.Kind, "domain": ts.Domain, "net": ts.Net,
+						"value": ts.Value, "company_id": ts.CompanyID, "auto_approved": true,
+					})
 					continue
+				} else {
+					pendingReason := strings.TrimSpace(a.Reason)
+					if pendingReason == "" {
+						pendingReason = skipReason
+					}
+					created, err := t.as.UpsertPendingScopeWithSource(t.taskID, kind, val, pendingReason, db.PendingSourcePlanner)
+					if err != nil {
+						errs[strconv.Itoa(i)] = err.Error()
+						continue
+					}
+					if created {
+						// 首次登记推一张卡到任务动态，人不用翻任务详情也知道有东西在等。
+						_ = t.as.InsertPendingScopeActivity(t.taskID, []string{val})
+					}
+					pending = append(pending, map[string]any{
+						"kind": kind, "value": val, "new": created,
+						"skip_reason": skipReason,
+						"note":        "不在现有范围内且未满足自动放行护栏（" + skipReason + "），已提交人工审批（审批记录 / 任务详情 → 拦截审批或总览 → 待授权范围）。批准后才会生效。",
+					})
 				}
-				if created {
-					// 首次登记推一张卡到任务动态，人不用翻任务详情也知道有东西在等。
-					_ = t.as.InsertPendingScopeActivity(t.taskID, []string{val})
-				}
-				pending = append(pending, map[string]any{
-					"kind": kind, "value": val, "new": created,
-					"note": "不在现有范围内，已提交人工审批（任务详情 → 测试范围 → 待授权）。批准后才会生效。",
-				})
 			}
 			out := map[string]any{"added": added}
 			if len(pending) > 0 {

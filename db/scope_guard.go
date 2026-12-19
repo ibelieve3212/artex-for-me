@@ -72,16 +72,22 @@ func isPublicHost(domain string) bool {
 	return false
 }
 
+// IsPublicHost 判断域名是否属于公共基础设施（云厂商 / CDN / 代码托管 / 分析服务等）。
+// 供归属校验与 Planner 范围自动授权护栏共用，避免误把公共设施域名放进任务范围。
+func IsPublicHost(domain string) bool {
+	return isPublicHost(domain)
+}
+
 // baseScopes 取该任务的基线范围（非 auto 的那些）。
 //
-// 只有 agent / manual 算基线：前者是 planner 调 add_task_scope 登记的，
-// 后者是用户在界面上手填的。auto 是自己长出来的，不能拿它当判据 ——
-// 否则污染过的范围会自我确认。
+// 只有 agent / manual / auto_approved 算基线：agent 是 planner 调 add_task_scope 登记的，
+// manual 是用户在界面上手填或批准的，auto_approved 是经护栏自动放行的 planner 申请。
+// auto 是自己长出来的，不能拿它当判据 —— 否则污染过的范围会自我确认。
 func (s *AssetStore) baseScopes(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
 SELECT id, task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(source,''), COALESCE(company_id,0)
 FROM task_scope
-WHERE task_id=$1 AND source IN ('agent','manual')`, taskID)
+WHERE task_id=$1 AND source IN ('agent','manual','auto_approved')`, taskID)
 	if err != nil {
 		return nil, err
 	}

@@ -360,23 +360,33 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual";
+  source: "auto" | "agent" | "manual" | "auto_approved";
   reason?: string;
 }
 
 // 待授权范围：跨根域/跨网段的扩容不在 add_task_scope 里直接生效，等人批。
 // hits 是同一网段被重复发现的次数（内网扫描每轮都能摸到同一段）。
+export type PendingScopeSource = "planner" | "auto_guard" | "recon_cidr";
+
 export interface PendingScopeRow {
   id: number;
   task_id: number;
+  task_name?: string;
   kind: "cidr" | "root_domain" | "subdomain" | "ip";
   value: string;
   status: "pending" | "approved" | "dismissed";
   hits: number;
   reason?: string;
+  source?: PendingScopeSource;
   first_seen: string;
   last_seen: string;
   decided_at?: string;
+}
+
+export interface PendingScopeSummary {
+  total: number;
+  planner: number;
+  auto_noise: number;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
@@ -968,6 +978,8 @@ export interface Settings {
   brute_force_block?: boolean; // 暴力破解拦截（默认开，≤5 次样本放行）
   endless_run?: boolean; // 新建任务的无休止运行默认值（默认关）
   endless_allow?: boolean; // 全局熔断（false = 强制所有任务按有限预算跑，压过任务级设置）
+  scope_auto_approve_enabled?: boolean; // Planner 范围护栏式自动放行开关（默认开）
+  scope_auto_approve_max?: number; // 单任务自动放行上限（默认 10 条）
   runtime_env_locked?: Record<string, boolean>; // 哪些项由容器环境变量钉住（界面禁用编辑）
   cmd_lane?: {
     max: number;

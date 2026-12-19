@@ -100,6 +100,7 @@ import type {
   TaskGoal,
   TaskLLMResolutions,
   PendingScopeRow,
+  PendingScopeSummary,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
@@ -733,9 +734,35 @@ export const api = {
 
   // 待授权范围：跨域/跨网段的扩容要人批。all=true 连已处置的一起给。
   pendingScope: (id: string, all = false) =>
-    get<{ pending: PendingScopeRow[] }>(`/tasks/${id}/pending-scope${all ? "?all=1" : ""}`),
+    get<{ pending: PendingScopeRow[]; summary?: PendingScopeSummary }>(
+      `/tasks/${id}/pending-scope${all ? "?all=1" : ""}`,
+    ),
+  pendingScopeGlobal: (opts?: { all?: boolean; taskId?: string; source?: "all" | "planner" | "noise"; limit?: number }) => {
+    const p = new URLSearchParams();
+    if (opts?.all) p.set("all", "1");
+    if (opts?.taskId) p.set("task_id", opts.taskId);
+    if (opts?.source && opts.source !== "all") p.set("source", opts.source);
+    if (opts?.limit) p.set("limit", String(opts.limit));
+    const qs = p.toString();
+    return get<{ pending: PendingScopeRow[]; summary: PendingScopeSummary }>(
+      `/pending-scope${qs ? `?${qs}` : ""}`,
+    );
+  },
+  pendingScopeSummary: (taskId?: string) => {
+    const p = new URLSearchParams({ summary: "1" });
+    if (taskId) p.set("task_id", taskId);
+    return get<{ summary: PendingScopeSummary }>(`/pending-scope?${p.toString()}`).then(
+      (r) => r.summary ?? { total: 0, planner: 0, auto_noise: 0 },
+    );
+  },
   decidePendingScope: (id: number, action: "approve" | "dismiss") =>
     post<PendingScopeRow>(`/pending-scope/${id}/decide`, { action }),
+  decidePendingScopeBatch: (body: {
+    ids?: number[];
+    action: "approve" | "dismiss";
+    source?: "noise";
+    task_id?: number;
+  }) => post<{ updated: number; skipped: number }>(`/pending-scope/decide-batch`, body),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
   taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
 

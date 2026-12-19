@@ -858,6 +858,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/pending-scope", s.pendingScopeList)        // 待授权范围:跨域/跨网段的扩容等人批
+	mux.HandleFunc("GET /api/pending-scope", s.pendingScopeGlobalList)             // 全局待授权范围列表与计数（侧边栏红点/全局审批中心）
+	mux.HandleFunc("POST /api/pending-scope/decide-batch", s.pendingScopeDecideBatch) // 批量批准/驳回或一键清理自动 /24 噪音
 	mux.HandleFunc("POST /api/pending-scope/{id}/decide", s.pendingScopeDecide)    // 批准/驳回一条待授权范围
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // 目标管理:列出本任务全部目标
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // 目标管理:人工新增目标(复活任务)
@@ -3669,7 +3671,17 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		// Planner 范围护栏式自动放行策略（默认开启，单任务上限 10 条，仅放行非公共云域名/单 IP）。
+		"scope_auto_approve_enabled": s.m.pg.GetBool(db.SettingScopeAutoApproveEnabled, true),
+		"scope_auto_approve_max":     s.scopeAutoApproveMax(),
 	}
+}
+
+func (s *Server) scopeAutoApproveMax() int {
+	if s.m.assets != nil {
+		return s.m.assets.AutoApproveScopePolicy().MaxPerTask
+	}
+	return db.DefaultAutoApproveScopeMax
 }
 
 // notifyPublicBaseURL 读推送回链用的外部地址。
@@ -3750,6 +3762,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		BruteForceBlock *bool `json:"brute_force_block"`
 		EndlessRun      *bool `json:"endless_run"`
 		EndlessAllow    *bool `json:"endless_allow"`
+		// Planner 范围护栏式自动放行策略（即时生效，无需重启）。
+		ScopeAutoApproveEnabled *bool `json:"scope_auto_approve_enabled"`
+		ScopeAutoApproveMax     *int  `json:"scope_auto_approve_max"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3806,6 +3821,22 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ScopeAutoApproveEnabled != nil {
+		if err := s.m.pg.SetBool(db.SettingScopeAutoApproveEnabled, *req.ScopeAutoApproveEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ScopeAutoApproveMax != nil {
+		if *req.ScopeAutoApproveMax < 1 || *req.ScopeAutoApproveMax > 200 {
+			writeErr(w, 400, "单任务自动授权上限需在 1 到 200 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(db.SettingScopeAutoApproveMax, strconv.Itoa(*req.ScopeAutoApproveMax)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

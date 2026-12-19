@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { GaugeIcon, InfinityIcon, ShieldBanIcon } from "lucide-react";
+import { GaugeIcon, InfinityIcon, ShieldBanIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -29,8 +29,11 @@ export function RuntimePolicyCard({ settings, loaded, onUpdated }: Props) {
   const [bruteBlock, setBruteBlock] = React.useState(true);
   const [endlessRun, setEndlessRun] = React.useState(false);
   const [endlessAllow, setEndlessAllow] = React.useState(true);
+  const [scopeAutoApprove, setScopeAutoApprove] = React.useState(true);
+  const [scopeAutoMax, setScopeAutoMax] = React.useState("10");
   const [savingLimits, setSavingLimits] = React.useState(false);
   const [savingSwitch, setSavingSwitch] = React.useState(false);
+  const [savingScope, setSavingScope] = React.useState(false);
 
   const locked = settings?.runtime_env_locked ?? {};
   const lane = settings?.cmd_lane;
@@ -42,6 +45,12 @@ export function RuntimePolicyCard({ settings, loaded, onUpdated }: Props) {
     if (typeof settings.brute_force_block === "boolean") setBruteBlock(settings.brute_force_block);
     if (typeof settings.endless_run === "boolean") setEndlessRun(settings.endless_run);
     if (typeof settings.endless_allow === "boolean") setEndlessAllow(settings.endless_allow);
+    if (typeof settings.scope_auto_approve_enabled === "boolean") {
+      setScopeAutoApprove(settings.scope_auto_approve_enabled);
+    }
+    if (typeof settings.scope_auto_approve_max === "number") {
+      setScopeAutoMax(String(settings.scope_auto_approve_max));
+    }
   }, [settings]);
 
   const saveLimits = () => {
@@ -88,6 +97,31 @@ export function RuntimePolicyCard({ settings, loaded, onUpdated }: Props) {
         toast.error("保存失败：" + (e as Error).message);
       })
       .finally(() => setSavingSwitch(false));
+  };
+
+  const saveScopePolicy = (nextEnabled?: boolean) => {
+    const enabled = nextEnabled ?? scopeAutoApprove;
+    const maxN = Number(scopeAutoMax);
+    if (!Number.isInteger(maxN) || maxN < 1 || maxN > 200) {
+      toast.error("单任务自动授权上限需为 1 到 200 之间的整数");
+      return;
+    }
+    if (nextEnabled !== undefined) setScopeAutoApprove(nextEnabled);
+    setSavingScope(true);
+    api
+      .setSettings({
+        scope_auto_approve_enabled: enabled,
+        scope_auto_approve_max: maxN,
+      })
+      .then((s) => {
+        onUpdated(s);
+        toast.success("已保存 Planner 范围自动授权策略（即时生效）");
+      })
+      .catch((e) => {
+        if (nextEnabled !== undefined) setScopeAutoApprove(!nextEnabled);
+        toast.error("保存失败：" + (e as Error).message);
+      })
+      .finally(() => setSavingScope(false));
   };
 
   const EnvLockBadge = ({ field }: { field: string }) =>
@@ -234,6 +268,52 @@ export function RuntimePolicyCard({ settings, loaded, onUpdated }: Props) {
               disabled={!loaded || savingSwitch || !!locked.endless_allow}
               onCheckedChange={(v) => toggleBool("endless_allow", v, setEndlessAllow, "允许无休止运行")}
             />
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card className="mb-4 break-inside-avoid md:mb-6">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4" />
+            Planner 范围护栏式自动授权
+          </CardTitle>
+          <CardDescription>
+            默认开启。Planner 主动调用 <code>add_task_scope</code> 并给出理由时，对非公共云/CDN
+            的域名和单 IP 在单任务配额内自动放行（标记为「自动授权」，可随时在任务总览移出）。
+            CIDR 网段、公共设施域名、系统自动拦截的 /24 及超出上限的请求仍进入人工待授权队列。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-4">
+            <span className="text-sm text-muted-foreground">
+              {scopeAutoApprove ? "已开启 · 满足护栏条件的 Planner 申请直接放行" : "已关闭 · 跨基线范围申请全部走人工审批"}
+            </span>
+            <Switch
+              checked={scopeAutoApprove}
+              disabled={!loaded || savingScope}
+              onCheckedChange={(v) => saveScopePolicy(v)}
+            />
+          </div>
+          <div className="flex flex-wrap items-end justify-between gap-3 border-t pt-3">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="scope-auto-max" className="text-sm font-normal">
+                单任务自动放行上限（1–200）
+              </Label>
+              <Input
+                id="scope-auto-max"
+                type="number"
+                min={1}
+                max={200}
+                className="w-36 font-mono text-sm"
+                value={scopeAutoMax}
+                disabled={!loaded || savingScope}
+                onChange={(e) => setScopeAutoMax(e.target.value)}
+              />
+            </div>
+            <Button size="sm" onClick={() => saveScopePolicy()} disabled={!loaded || savingScope}>
+              保存上限
+            </Button>
           </div>
         </CardContent>
       </Card>

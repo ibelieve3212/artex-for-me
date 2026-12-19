@@ -55,7 +55,7 @@ func (s *Server) reconRegisterPendingScope(taskID int64, ips map[string]bool) {
 		}
 	}
 	for seg, exampleIP := range segExample {
-		created, err := as.UpsertPendingScope(taskID, "cidr", seg, "侦察发现范围外网段")
+		created, err := as.UpsertPendingScopeWithSource(taskID, "cidr", seg, "侦察发现范围外网段", db.PendingSourceReconCIDR)
 		if err != nil {
 			log.Printf("[pendingscope] 任务 %d 登记 %s 失败: %v", taskID, seg, err)
 			continue

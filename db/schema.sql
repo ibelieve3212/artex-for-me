@@ -757,7 +757,7 @@ CREATE TABLE IF NOT EXISTS task_scope (
     domain      TEXT,          -- root_domain / subdomain
     net         CIDR,          -- ip / cidr
     value       TEXT,          -- icp / keyword
-    source      TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','manual')),
+    source      TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','agent','manual','auto_approved')),
     reason      TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -766,6 +766,9 @@ ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword'));
+ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_source_check;
+ALTER TABLE task_scope ADD CONSTRAINT task_scope_source_check
+    CHECK (source IN ('auto','agent','manual','auto_approved'));
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等）。
 DROP INDEX IF EXISTS uq_task_scope;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
@@ -795,13 +798,17 @@ CREATE TABLE IF NOT EXISTS pending_scope (
                  CHECK (status IN ('pending','approved','dismissed')),
     hits       INTEGER NOT NULL DEFAULT 1,
     reason     TEXT,                      -- 登记理由（agent 提的会带上）
+    source     TEXT NOT NULL DEFAULT '',  -- planner | auto_guard | recon_cidr（空串=旧版，按 reason 兜底归类）
     first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen  TIMESTAMPTZ NOT NULL DEFAULT now(),
     decided_at TIMESTAMPTZ,
     UNIQUE (task_id, kind, value)
 );
+ALTER TABLE pending_scope ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_pending_scope_task
     ON pending_scope(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_pending_scope_status
+    ON pending_scope(status, last_seen DESC);
 
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录
